@@ -1458,8 +1458,15 @@ pub(crate) async fn run_configured(
                                         )
                                     });
                                     // Earlier calls index the old history, and the new
-                                    // model reads a cache of its own that is cold.
-                                    (calls, monitor) = (Vec::new(), CacheMonitor::default());
+                                    // model reads a cache of its own that is cold, so its
+                                    // first call evicts as a lapsed cache's would.
+                                    calls = Vec::new();
+                                    monitor = CacheMonitor::model_changed_to(prompt_tokens(
+                                        model.name(),
+                                        &prompt.text,
+                                        &tools,
+                                        &history,
+                                    ));
                                 } else {
                                     monitor.effort_change();
                                 }
@@ -2947,8 +2954,8 @@ async fn in_turn(
 
 /// Evict old tool outputs in place before the next call when the last call read past the
 /// trigger, so a long turn does not reach the window before it ends, or above
-/// `COLD_FLOOR` when the call misses the cache anyway: the cache has lapsed, or the
-/// effort changed on a model that caches per effort.
+/// `COLD_FLOOR` when the call misses the cache anyway: the cache has lapsed, the model
+/// changed, or the effort changed on a model that caches per effort.
 /// Every call in `history` has its output here, and only outputs and call arguments
 /// change, so no pair is split; folding waits for the turn's end.
 #[allow(clippy::too_many_arguments)]
@@ -2965,7 +2972,7 @@ fn evict_between_steps(
     let Some(size) = ledger
         .last()
         .map(|call| call.usage.input)
-        .or(monitor.resumed_input())
+        .or(monitor.estimated_input())
     else {
         return;
     };
@@ -2980,6 +2987,12 @@ fn evict_between_steps(
             "evict effort",
             "compaction: evict on an effort change",
             "on an effort change",
+        )
+    } else if missed && monitor.model_changed() {
+        (
+            "evict model",
+            "compaction: evict on a model change",
+            "on a model change",
         )
     } else if missed && monitor.cold(now) {
         (
@@ -10547,6 +10560,120 @@ mod tests {
                     assert!(notices.is_empty(), "{notices:?}");
                     assert!(reasons.is_empty(), "{reasons:?}");
                     assert_eq!(evicted, 0);
+                }
+            }
+            cancel.stop();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_switch_evicts_before_the_new_models_first_call() {
+        use crate::sessions::{self, Header};
+        use fake::{Fake, say};
+
+        for uncached in [false, true] {
+            let dir = tools::temp_dir();
+            let mut writer =
+                Writer::create(&dir, Header::new("sess", "general", "fake", "medium", &dir));
+            writer.append(&compact::user_message("go")).unwrap();
+            for id in 0..10 {
+                writer
+                    .append(
+                        &json!({"type": "function_call", "call_id": format!("c{id}"),
+                        "name": "bash", "arguments": "{}"}),
+                    )
+                    .unwrap();
+                writer
+                    .append(&json!({"type": "function_call_output",
+                        "call_id": format!("c{id}"), "output": "o".repeat(40_000)}))
+                    .unwrap();
+            }
+            writer.append(&say("done")).unwrap();
+            drop(writer);
+            let path = sessions::path(&dir, "sess");
+            let loaded = sessions::load(&path).unwrap();
+            let mut writer = Writer::resume(&dir, &loaded).unwrap();
+            // Written just now, so the cache is warm and only the switch makes it cold.
+            writer.last_written = Some(std::time::SystemTime::now());
+            let saved = Saved {
+                writer,
+                history: loaded.items,
+            };
+            // About 100k tokens of outputs: over the floor of 60k, under the trigger of 160k.
+            let limits = Limits {
+                window: Some(200_000),
+                ..Limits::default()
+            };
+            let mut fake = Fake::new(vec![vec![say("again")]]);
+            fake.uncached = uncached;
+            let cancel = Arc::new(Cancel::default());
+            let (tx_user, rx_user) = mpsc::channel(1);
+            let (tx_control, rx_control) = mpsc::channel(1);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tokio::spawn(run_with(
+                Arc::new(fake.clone()),
+                "sess".to_string(),
+                crate::prompt::system_prompt(&[], Vec::new()),
+                Arc::new(Policy::default()),
+                None,
+                None,
+                rx_user,
+                None,
+                rx_control,
+                tx,
+                Arc::clone(&cancel),
+                None,
+                None,
+                Some(saved),
+                limits,
+            ));
+            tx_control
+                .send(Control::Model {
+                    model: "fake-2".to_string(),
+                    effort: "medium".to_string(),
+                    window: None,
+                })
+                .await
+                .unwrap();
+            let events = drive(&tx_user, &mut rx, &cancel, "again", &[]).await;
+            let notices = events
+                .iter()
+                .filter(|e| {
+                    matches!(e, AgentEvent::Compacted { notice, .. }
+                    if notice.starts_with("compacted history on a model change"))
+                })
+                .count();
+            let bodies = fake.bodies.lock().unwrap();
+            let evicted = bodies[0].1["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["output"].as_str().is_some_and(compact::evicted))
+                .count();
+            let reasons: Vec<String> = fake
+                .resets
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, _, reason)| reason.clone())
+                .collect();
+            let text = std::fs::read_to_string(&path).unwrap();
+            match uncached {
+                false => {
+                    assert_eq!(notices, 1, "{events:?}");
+                    assert_eq!(evicted, 4);
+                    assert!(text.contains(r#""stage":"evict model""#));
+                    assert_eq!(
+                        reasons,
+                        ["the model changed", "compaction: evict on a model change"]
+                    );
+                }
+                // A backend with no cache has nothing to miss.
+                true => {
+                    assert_eq!(notices, 0, "{events:?}");
+                    assert_eq!(evicted, 0);
+                    assert!(!text.contains(r#""stage":"evict"#));
                 }
             }
             cancel.stop();

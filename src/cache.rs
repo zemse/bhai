@@ -244,10 +244,12 @@ pub struct CacheMonitor {
     /// resumed and how long the call had been idle by then. Kept as a span, not an
     /// earlier stamp, whose `Instant` may be before the clock's start.
     resumed: Option<(Stamp, Duration)>,
-    /// The input the resumed conversation's next call reads, before a call says.
-    resumed_input: Option<u64>,
+    /// The input a resumed or switched conversation's next call reads, before a call says.
+    estimated_input: Option<u64>,
     /// The effort changed on a model that caches per effort, so the next call misses.
     effort: bool,
+    /// The model changed, so the next call reads a cache of its own that is cold.
+    model: bool,
     /// Calls finished so far, including the ones too small to judge.
     calls: u64,
     misses: usize,
@@ -259,18 +261,19 @@ impl CacheMonitor {
         self.sent = Some((now, found.is_some()));
         self.last_sent = Some(now);
         self.effort = false;
+        self.model = false;
     }
 
     /// Note a conversation resumed at `now` whose last call was `idle` before, and which
     /// reads about `input` tokens.
     pub fn resumed(&mut self, idle: Duration, input: u64, now: Stamp) {
         self.resumed = Some((now, idle));
-        self.resumed_input = Some(input);
+        self.estimated_input = Some(input);
     }
 
-    /// The input a resumed conversation reads, until its first call reports one.
-    pub fn resumed_input(&self) -> Option<u64> {
-        self.resumed_input
+    /// The input a resumed or switched conversation reads, until its first call reports one.
+    pub fn estimated_input(&self) -> Option<u64> {
+        self.estimated_input
     }
 
     /// The effort changed on a model that caches per effort: the next call misses
@@ -283,6 +286,21 @@ impl CacheMonitor {
     /// Whether the next call misses because the effort changed.
     pub fn effort_changed(&self) -> bool {
         self.effort
+    }
+
+    /// A monitor for a conversation that moved to another model, whose next call misses
+    /// whatever it sends and reads about `input` tokens.
+    pub fn model_changed_to(input: u64) -> Self {
+        Self {
+            estimated_input: Some(input),
+            model: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the next call misses because the model changed.
+    pub fn model_changed(&self) -> bool {
+        self.model
     }
 
     /// When the latest call was sent, while what it cached is still the conversation's.
@@ -658,7 +676,7 @@ mod tests {
         let mut monitor = CacheMonitor::default();
         monitor.resumed(Duration::from_secs(7 * 24 * 3600), 50_000, t);
         assert!(monitor.cold(t));
-        assert_eq!(monitor.resumed_input(), Some(50_000));
+        assert_eq!(monitor.estimated_input(), Some(50_000));
         let mut monitor = CacheMonitor::default();
         monitor.resumed(CACHE_TTL - 2 * minute, 50_000, t);
         assert!(!monitor.cold(t + minute));
@@ -678,6 +696,17 @@ mod tests {
         assert!(monitor.last_sent().is_none(), "the next call is not judged");
         monitor.sent(None, t);
         assert!(!monitor.effort_changed());
+    }
+
+    #[test]
+    fn a_model_change_holds_until_the_next_call() {
+        let t = Stamp::now();
+        let mut monitor = CacheMonitor::model_changed_to(50_000);
+        assert!(monitor.model_changed());
+        assert_eq!(monitor.estimated_input(), Some(50_000));
+        assert!(!monitor.cold(t), "no call of this model cached anything");
+        monitor.sent(None, t);
+        assert!(!monitor.model_changed());
     }
 
     #[test]
