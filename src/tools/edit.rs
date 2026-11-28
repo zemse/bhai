@@ -123,7 +123,7 @@ fn edit_file(args: &Args) -> Result<String, String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let (updated, note) = apply(&content, args.old, args.new, args.replace_all)?;
-    std::fs::write(path, updated)
+    super::patch::replace(path, &updated)
         .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
     Ok(format!("Edited {}: {note}.", path.display()))
 }
@@ -260,6 +260,26 @@ mod tests {
         let args = parse(&args).unwrap();
         edit_file(&args).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello bhai\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_keeps_the_mode_and_goes_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::temp_dir();
+        let script = dir.join("run.sh");
+        std::fs::write(&script, "echo a\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join("link.sh");
+        std::os::unix::fs::symlink(&script, &link).unwrap();
+        let args = json!({"path": link, "old_string": "a", "new_string": "b"});
+        edit_file(&parse(&args).unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "echo b\n");
+        let mode = std::fs::metadata(&script).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

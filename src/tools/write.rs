@@ -93,7 +93,7 @@ fn write(path: &Path, content: &str) -> Result<String, String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
     }
-    std::fs::write(path, content)
+    super::patch::replace(path, content)
         .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
     Ok(format!(
         "Wrote {} bytes to {}.",
@@ -112,6 +112,60 @@ mod tests {
         let out = write(&path, "hello").unwrap();
         assert!(out.contains("5 bytes"), "{out}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaces_the_file_rather_than_truncating_it() {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::temp_dir();
+        let path = dir.join("run.sh");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let mut held = std::fs::File::open(&path).unwrap();
+        write(&path, "new").unwrap();
+        // A reader that opened it before still sees the whole old file.
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1, "no temp file left behind");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_stays_unwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::temp_dir();
+        let path = dir.join("locked.txt");
+        std::fs::write(&path, "kept").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(write(&path, "lost").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_through_a_link_even_a_dangling_one() {
+        let dir = super::super::temp_dir();
+        let (file, link) = (dir.join("file.txt"), dir.join("link.txt"));
+        std::os::unix::fs::symlink("file.txt", &link).unwrap();
+        write(&link, "made").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "made");
+        write(&link, "again").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "again");
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        // Not a regular file, so written in place rather than renamed over.
+        write(Path::new("/dev/null"), "x").unwrap();
+        assert!(!std::fs::metadata("/dev/null").unwrap().is_file());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

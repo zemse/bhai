@@ -354,9 +354,61 @@ fn resolve(cwd: &Path, raw: &str) -> PathBuf {
 }
 
 /// The file a path names once its links are followed, so two names for one file are seen
-/// as one.
+/// as one. A dangling link gives the path it points at, which a write then creates.
 fn real(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(path) = std::fs::canonicalize(path) {
+        return path;
+    }
+    let mut path = path.to_path_buf();
+    // The kernel's own limit on a chain of links, so a loop ends.
+    for _ in 0..40 {
+        let Ok(next) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = match path.parent() {
+            Some(dir) => dir.join(next),
+            None => next,
+        };
+    }
+    path
+}
+
+/// Replace the file at `path` with `text` the way `put` does, keeping its mode, so a reader
+/// sees the old file or the new one and never half of either. A path that is not a regular
+/// file (a device, a pipe) is written in place, as is a file in a directory that refuses the
+/// temp or the rename.
+pub(crate) fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+    let target = real(path);
+    let mode = match std::fs::metadata(&target) {
+        Ok(meta) if !meta.is_file() => return std::fs::write(&target, text),
+        Ok(meta) => {
+            // A rename would replace a file its own mode keeps from being written.
+            std::fs::OpenOptions::new().write(true).open(&target)?;
+            Some(meta.permissions())
+        }
+        Err(_) => None,
+    };
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return std::fs::write(&target, text);
+    };
+    let temp = beside(dir, name);
+    let Err(e) = swap(&temp, text, mode.as_ref(), &target) else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(&temp);
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => std::fs::write(&target, text),
+        _ => Err(e),
+    }
+}
+
+/// A fresh hidden name in `dir` for the temp file that replaces `name`.
+fn beside(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    dir.join(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4().simple()
+    ))
 }
 
 /// Every file's text before and after, read through `read`, or why the patch cannot apply.
@@ -615,11 +667,7 @@ fn put(change: &Change, text: Option<&str>, made: &mut Vec<PathBuf>) -> Result<(
         missing = missing.parent().unwrap_or(Path::new(""));
     }
     std::fs::create_dir_all(dir).map_err(failed)?;
-    let temp = dir.join(format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        uuid::Uuid::new_v4().simple()
-    ));
+    let temp = beside(dir, name);
     if let Err(e) = swap(&temp, text, change.mode.as_ref(), &target) {
         let _ = std::fs::remove_file(&temp);
         return Err(failed(e));
@@ -630,11 +678,12 @@ fn put(change: &Change, text: Option<&str>, made: &mut Vec<PathBuf>) -> Result<(
 /// Write `text` to `temp`, synced and with `mode`, then rename it over `target`.
 fn swap(temp: &Path, text: &str, mode: Option<&Permissions>, target: &Path) -> std::io::Result<()> {
     let mut file = std::fs::File::create(temp)?;
+    // Before the text, so a private file's content is never in a temp others can read.
+    if let Some(mode) = mode {
+        file.set_permissions(mode.clone())?;
+    }
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
-    if let Some(mode) = mode {
-        std::fs::set_permissions(temp, mode.clone())?;
-    }
     std::fs::rename(temp, target)
 }
 
