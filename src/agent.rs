@@ -6601,7 +6601,7 @@ mod tests {
         // Two turns: the one that started the child, and the one its report opened.
         let mut events = Vec::new();
         let mut ended = 0;
-        while let Some(event) = rx.recv().await {
+        while let Some(event) = next_event(&mut rx, &events).await {
             if matches!(event, AgentEvent::TurnEnd) {
                 ended += 1;
                 if ended == 2 {
@@ -6810,8 +6810,6 @@ mod tests {
         collect(rx, &cancel.flag(), message, answers).await
     }
 
-    /// Everything the loop says until the next turn ends, for a turn nobody started:
-    /// the one a detached child's report opens.
     #[tokio::test]
     async fn a_call_with_no_usage_is_logged_as_unknown_and_counts_nothing() {
         use crate::permissions::Rules;
@@ -6874,15 +6872,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Everything the loop says until the next turn ends, for a turn nobody started:
+    /// the one a detached child's report opens.
     async fn settle(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
         let mut events = Vec::new();
-        while let Some(event) = rx.recv().await {
+        while let Some(event) = next_event(rx, &events).await {
             if matches!(event, AgentEvent::TurnEnd) {
                 break;
             }
             events.push(event);
         }
         events
+    }
+
+    /// The loop's next event. The loop holds its sender while it waits for input, so a
+    /// `TurnEnd` that never comes would hang the test: fail instead, with what came.
+    async fn next_event(
+        rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
+        so_far: &[AgentEvent],
+    ) -> Option<AgentEvent> {
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+        tokio::time::timeout(PATIENCE, rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("no event in {PATIENCE:?}, waiting for TurnEnd after {so_far:?}")
+            })
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "waiting for TurnEnd after [Info(\"started\")]")]
+    async fn a_turn_that_never_ends_fails_the_wait_instead_of_hanging() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(AgentEvent::Info("started".to_string())).unwrap();
+        settle(&mut rx).await;
+        drop(tx);
     }
 
     /// An image the user attaches goes to the model after the text, and is kept in the
