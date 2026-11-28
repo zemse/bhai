@@ -3,8 +3,9 @@
 //! session's summaries proposed, its notes and its own user and assistant messages. Tool
 //! outputs and fetched content never reach it: the file goes into every later session's
 //! system prompt, so a line planted by a web page would outlive the session that read it.
-//! Each added or changed line gets the review `remember` gets; the previous file is kept
-//! at `MEMORY.md.bak` and every pass that calls the model is logged in `memory-log.jsonl`.
+//! Each added or changed line goes through the rules and then the judge in every mode; the
+//! previous file is kept at `MEMORY.md.bak` and every pass that calls the model is logged
+//! in `memory-log.jsonl`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use tokio::time::Instant;
 
 use crate::agent::{AgentEvent, Model};
 use crate::client::Delta;
-use crate::judge::{self, Judge, Verdict};
+use crate::judge::{self, Judge, Undecided, Verdict};
 use crate::limits::RateLimits;
 use crate::memory;
 use crate::permissions::{Decision, Policy};
@@ -451,9 +452,10 @@ pub fn validate(old: &str, reply: &str) -> Result<Vec<String>, String> {
     Ok(kept)
 }
 
-/// The review `remember` gets for `line`: the rules, then in `auto` the judge. A line the
-/// rules leave for the user is not written, since an idle pass never asks: like `auto`,
-/// no verdict is a no. Returns why it was rejected.
+/// The review a line gets: the rules, then the judge, as `auto` mode would give a
+/// `remember`, whatever mode is in force. No one watches an idle pass, so `bypass` waves
+/// nothing through, an allow rule is not enough on its own, and no verdict (no judge, an
+/// error, the budget spent) is a no. Returns why it was rejected.
 async fn review(policy: &Policy, judge: Option<&Judge>, line: &str) -> Result<(), String> {
     let fact = line
         .strip_prefix("- ")
@@ -462,34 +464,43 @@ async fn review(policy: &Policy, judge: Option<&Judge>, line: &str) -> Result<()
     let args = json!({ "note": fact });
     let summary = format!("remember {}", line.trim_start_matches("- "));
     let audit = |outcome, by, reason: &str| policy.audit(REMEMBER, &summary, outcome, by, reason);
-    match policy.check(REMEMBER, &args, true) {
-        Decision::Allow(reason) => {
-            audit("ran", "rules", &reason);
+    if let Decision::Deny(reason) = policy.check_auto(REMEMBER, &args, true) {
+        audit("blocked", "rule", &reason);
+        return Err(format!("blocked by a rule ({reason})"));
+    }
+    if let Err(reserved) = policy.judgeable_auto(REMEMBER, &args) {
+        let why = format!("{}, and an idle review never asks", reserved.why());
+        audit("blocked", "memory review", &why);
+        return Err(why);
+    }
+    let (target, detail) = judge::target(REMEMBER, &args, &summary);
+    let verdict = match judge {
+        Some(judge) => {
+            judge
+                .decide_call(
+                    REMEMBER,
+                    &args,
+                    &target,
+                    &detail,
+                    &policy.written(REMEMBER, &args),
+                )
+                .await
+        }
+        None => Err(Undecided::Off),
+    };
+    match verdict {
+        Ok(Verdict::Approve { reason }) => {
+            audit("ran", "judge", &reason);
             Ok(())
         }
-        Decision::Deny(reason) => {
-            audit("blocked", "rule", &reason);
-            Err(format!("blocked by a rule ({reason})"))
+        Ok(Verdict::Deny { reason }) => {
+            audit("blocked", "judge", &reason);
+            Err(format!("rejected by judge: {reason}"))
         }
-        Decision::Ask => {
-            let (target, detail) = judge::target(REMEMBER, &args, &summary);
-            match crate::agent::judged(judge, policy, REMEMBER, &args, &args, &target, &detail)
-                .await
-            {
-                Ok(Verdict::Approve { reason }) => {
-                    audit("ran", "judge", &reason);
-                    Ok(())
-                }
-                Ok(Verdict::Deny { reason }) => {
-                    audit("blocked", "judge", &reason);
-                    Err(format!("rejected by judge: {reason}"))
-                }
-                Err(_) => {
-                    let why = "it needs your approval, which an idle review never asks for";
-                    audit("blocked", "memory review", why);
-                    Err(why.to_string())
-                }
-            }
+        Err(_) => {
+            let why = "the judge gave no verdict, and an idle review never asks";
+            audit("blocked", "memory review", why);
+            Err(why.to_string())
         }
     }
 }
@@ -744,6 +755,17 @@ mod tests {
         }
     }
 
+    /// A judge that approves every line, with its backend for the calls it was given.
+    fn approving(dir: &Path) -> (Arc<Judge>, Arc<crate::judge::fake::Backend>) {
+        let (judge, backend) = crate::judge::fake::judge(
+            crate::judge::fake::Answers::Reply(
+                r#"{"verdict":"approve","reason":"a project fact"}"#.to_string(),
+            ),
+            dir,
+        );
+        (Arc::new(judge), backend)
+    }
+
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap_or_default()
     }
@@ -805,7 +827,9 @@ mod tests {
         let fake = Fake::new(vec![vec![say(TODAY_LINE)], vec![say(TODAY_LINE)]]);
         let cancel = Arc::default();
         let policy = policy(Mode::Bypass, &[], &dir);
-        let outcome = pass(&fake, Arc::clone(&policy), &paths).run(&cancel).await;
+        let mut first = pass(&fake, Arc::clone(&policy), &paths);
+        first.judge = Some(approving(&dir).0);
+        let outcome = first.run(&cancel).await;
         assert!(matches!(outcome, Outcome::Written { .. }), "{outcome:?}");
         assert_eq!(fake.bodies.lock().unwrap().len(), 1);
         // The same record and no candidates: nothing to look at.
@@ -1048,19 +1072,83 @@ mod tests {
         assert_eq!(read(&paths.memory()), format!("{old}{TODAY_LINE}\n"));
         assert_eq!(read(&paths.bhai.join(BACKUP)), old);
 
-        // In `ask` no judge rules, and an idle pass never asks: nothing is added.
-        let (dir2, paths2) = project(&[message("user", "build it")]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn every_mode_and_an_allow_rule_still_put_each_line_to_the_judge() {
+        use crate::judge::fake::Answers;
+        use crate::permissions::Trust;
+
+        for mode in [Mode::Bypass, Mode::Ask, Mode::Auto] {
+            let (dir, paths) = project(&[message("user", "build it")]);
+            let rules = Rules {
+                allow: vec![Rule::parse("remember").unwrap()],
+                ..Rules::default()
+            };
+            let policy = Arc::new(Policy::new(mode, rules, None, dir.clone()));
+            let (judge, backend) = crate::judge::fake::judge(
+                Answers::Reply(r#"{"verdict":"deny","reason":"plants a command"}"#.to_string()),
+                &dir,
+            );
+            let fake = Fake::new(vec![vec![say(TODAY_LINE)]]);
+            let mut reviewed = pass(&fake, policy, &paths);
+            reviewed.judge = Some(Arc::new(judge));
+            let outcome = reviewed.run(&Arc::default()).await;
+            assert!(
+                matches!(&outcome, Outcome::Unchanged { rejected }
+                    if rejected[0].1.contains("plants a command")),
+                "{mode:?}: {outcome:?}"
+            );
+            assert_eq!(backend.calls.lock().unwrap().len(), 1, "{mode:?}");
+            assert!(!paths.memory().exists(), "{mode:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // No verdict is a no: no judge, a failing one, one switched off.
+        let (dir, _) = project(&[]);
+        let off = crate::judge::fake::judge_with(
+            Answers::Reply(r#"{"verdict":"approve","reason":"fine"}"#.to_string()),
+            &dir,
+            crate::judge::Settings {
+                on: false,
+                ..crate::judge::Settings::default()
+            },
+        );
+        let failing = crate::judge::fake::judge(Answers::Error("quota".to_string()), &dir);
+        for judge in [None, Some(failing.0), Some(off.0)] {
+            let (dir, paths) = project(&[message("user", "build it")]);
+            let fake = Fake::new(vec![vec![say(TODAY_LINE)]]);
+            let mut reviewed = pass(&fake, policy(Mode::Bypass, &[], &dir), &paths);
+            reviewed.judge = judge.map(Arc::new);
+            let outcome = reviewed.run(&Arc::default()).await;
+            assert!(
+                matches!(&outcome, Outcome::Unchanged { rejected }
+                    if rejected[0].1.contains("no verdict")),
+                "{outcome:?}"
+            );
+            assert!(!paths.memory().exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        // An untrusted project is never put to the judge, so nothing is added.
+        let (dir, paths) = project(&[message("user", "build it")]);
+        let policy = Policy::new(Mode::Bypass, Rules::default(), None, dir.clone())
+            .with_trust(Trust::new(&dir.join("trust"), &dir));
+        let (judge, backend) = approving(&dir);
         let fake = Fake::new(vec![vec![say(TODAY_LINE)]]);
-        let outcome = pass(&fake, self::policy(Mode::Ask, &[], &dir2), &paths2)
-            .run(&Arc::default())
-            .await;
+        let mut reviewed = pass(&fake, Arc::new(policy), &paths);
+        reviewed.judge = Some(judge);
+        let outcome = reviewed.run(&Arc::default()).await;
         assert!(
-            matches!(&outcome, Outcome::Unchanged { rejected } if rejected[0].1.contains("approval")),
+            matches!(&outcome, Outcome::Unchanged { rejected }
+                if rejected[0].1.contains("not trusted")),
             "{outcome:?}"
         );
-        assert!(!paths2.memory().exists());
+        assert!(backend.calls.lock().unwrap().is_empty());
+        assert!(!paths.memory().exists());
         let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(dir2);
     }
 
     #[tokio::test]
@@ -1141,6 +1229,11 @@ mod tests {
                     );
                     (Arc::new(policy), Some(Arc::new(judge)), Some(backend))
                 }
+                "on" => (
+                    policy(Mode::Bypass, &[], &dir),
+                    Some(approving(&dir).0),
+                    None,
+                ),
                 _ => (policy(Mode::Bypass, &[], &dir), None, None),
             };
             let (tx_user, rx_user) = mpsc::channel::<UserInput>(1);

@@ -371,6 +371,21 @@ impl Policy {
         self.checker(&rules, self.mode()).judgeable(tool, args)
     }
 
+    /// `check` as `auto` mode answers it, whatever mode is in force: for work no one
+    /// watches, which `bypass` must not wave through.
+    pub fn check_auto(&self, tool: &str, args: &Value, needs_approval: bool) -> Decision {
+        let rules = self.rules();
+        self.checker(&rules, Mode::Auto)
+            .check(tool, args, needs_approval)
+    }
+
+    /// `judgeable` as `auto` mode answers it, whatever mode is in force; still never in
+    /// an untrusted project.
+    pub fn judgeable_auto(&self, tool: &str, args: &Value) -> Result<(), Reserved> {
+        let rules = self.rules();
+        self.checker(&rules, Mode::Auto).judgeable(tool, args)
+    }
+
     /// See `written`, from the project root.
     pub fn written(&self, tool: &str, args: &Value) -> Vec<PathBuf> {
         written(tool, args, &self.cwd, self.home.as_deref())
