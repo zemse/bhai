@@ -473,6 +473,8 @@ pub struct Client {
     /// Calls in flight per cache key, where `stagger` is on; shared by clones, children
     /// and forks, since those are what share a key.
     stagger: Option<Arc<cache::Stagger>>,
+    /// The cap on a call's output tokens, reasoning included; set only for the summary call.
+    max_output: Option<u64>,
 }
 
 /// Request fields the config may add to Codex calls. Unset, a request is what it was
@@ -542,6 +544,7 @@ impl Client {
             ws,
             tool_choice: None,
             stagger: choice.stagger.then(Arc::default),
+            max_output: None,
         })
     }
 
@@ -776,6 +779,14 @@ impl Client {
         }
         fork.tool_choice = Some(tool_choice);
         fork
+    }
+
+    /// The same conversation with each call's output capped at `tokens`. The cap is not
+    /// a field the cache guard holds fixed, so a capped call still reads the cached prefix.
+    pub fn capped(&self, tokens: u64) -> Self {
+        let mut capped = self.clone();
+        capped.max_output = Some(tokens);
+        capped
     }
 
     /// Start a turn: its calls are routed afresh rather than after the last turn's.
@@ -1057,29 +1068,35 @@ impl Client {
     /// The request body for one call, in whichever shape this client's backend reads.
     fn body(&self, instructions: &str, tools: &[Value], input: &[Value]) -> Value {
         match self.provider() {
-            Provider::Codex => with_tool_choice(
-                with_tier(
-                    with_controls(
-                        request_body(
-                            &self.model,
-                            &self.effort,
-                            &self.cache_key,
-                            instructions,
-                            tools,
-                            input,
+            Provider::Codex => with_output_cap(
+                with_tool_choice(
+                    with_tier(
+                        with_controls(
+                            request_body(
+                                &self.model,
+                                &self.effort,
+                                &self.cache_key,
+                                instructions,
+                                tools,
+                                input,
+                            ),
+                            &self.controls,
                         ),
-                        &self.controls,
+                        self.fast(),
                     ),
-                    self.fast(),
+                    self.tool_choice.as_ref(),
                 ),
-                self.tool_choice.as_ref(),
+                self.max_output,
             ),
-            Provider::Ollama => ollama::request_body(
-                &self.model,
-                instructions,
-                tools,
-                input,
-                self.window(&self.model),
+            Provider::Ollama => ollama::with_output_cap(
+                ollama::request_body(
+                    &self.model,
+                    instructions,
+                    tools,
+                    input,
+                    self.window(&self.model),
+                ),
+                self.max_output,
             ),
         }
     }
@@ -1883,6 +1900,20 @@ pub fn with_tool_choice(mut body: Value, tool_choice: Option<&Value>) -> Value {
         body["tool_choice"] = choice.clone();
     }
     body
+}
+
+/// `body` with its output capped at `cap` tokens, reasoning included, when there is a cap.
+pub fn with_output_cap(mut body: Value, cap: Option<u64>) -> Value {
+    if let Some(cap) = cap {
+        body["max_output_tokens"] = json!(cap);
+    }
+    body
+}
+
+/// Whether `e` is the backend refusing an output cap, which some deployments take no
+/// field for.
+pub fn cap_refused(e: &anyhow::Error) -> bool {
+    bad_request(e) && format!("{e:#}").contains("max_output_tokens")
 }
 
 /// `body` with whichever of `controls` are set.
@@ -2829,6 +2860,30 @@ mod tests {
             .with_overrides(Some("ollama:gemma4:e2b".to_string()), None)
             .body("i", &[], &[]);
         assert!(ollama.get("text").is_none() && ollama.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn an_output_cap_goes_only_on_the_capped_client_in_each_backends_field() {
+        let codex = Client::new(&Choice::default())
+            .unwrap()
+            .with_overrides(Some("gpt-5.5".to_string()), None);
+        assert!(codex.body("i", &[], &[]).get("max_output_tokens").is_none());
+        let capped = codex.capped(500);
+        assert_eq!(capped.body("i", &[], &[])["max_output_tokens"], 500);
+        // The clone shares the guard, so the capped call is checked against the last one.
+        assert!(Arc::ptr_eq(&capped.guard, &codex.guard));
+
+        let ollama = Client::new(&Choice::default())
+            .unwrap()
+            .with_overrides(Some("ollama:gemma4:e2b".to_string()), None);
+        assert!(
+            ollama.body("i", &[], &[])["options"]
+                .get("num_predict")
+                .is_none()
+        );
+        let body = ollama.capped(500).body("i", &[], &[]);
+        assert_eq!(body["options"]["num_predict"], 500);
+        assert!(body.get("max_output_tokens").is_none());
     }
 
     #[test]

@@ -77,6 +77,11 @@ project or its environment that a later session, starting without this conversat
 otherwise have to rediscover (setup, conventions, traps), each with why it holds; write `None.` \
 under it when there are none. Do not call any tools; reply with the summary only.";
 
+/// The cap on the summary call's output. Both backends count reasoning in it, so it
+/// leaves far more room than the summary's 1,000 tokens: a cap the reasoning reached
+/// would cut the summary off before its `## For future sessions` section.
+pub const SUMMARY_OUTPUT: u64 = 16_000;
+
 /// What follows the summary in a folded history, saying where the earlier turns went.
 const POINTER: &str = "The turns before this summary are in the session's record: \
 `recall` searches them, and returns earlier turns, exact tool outputs and errors.";

@@ -51,6 +51,15 @@ pub fn request_body(
     body
 }
 
+/// `body` with its output capped at `cap` tokens as `num_predict`, which counts thinking
+/// too, when there is a cap.
+pub fn with_output_cap(mut body: Value, cap: Option<u64>) -> Value {
+    if let Some(cap) = cap {
+        body["options"]["num_predict"] = json!(cap);
+    }
+    body
+}
+
 /// The history as chat messages: the instructions as a system message, then every item
 /// that carries something the model reads. Reasoning items are dropped, since the
 /// encrypted thinking they hold is the other backend's and cannot be replayed here.

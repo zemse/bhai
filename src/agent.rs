@@ -354,6 +354,12 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// The same conversation with each call's output capped at `tokens`, reasoning
+    /// included; `None` for a backend with no cap.
+    fn capped(&self, _tokens: u64) -> Option<Arc<dyn Model>> {
+        None
+    }
+
     /// The same backend on another model, for `/model`; `None` when it cannot switch.
     fn switch(&self, _model: &str, _effort: &str) -> Option<Arc<dyn Model>> {
         None
@@ -431,6 +437,10 @@ impl Model for Client {
     fn fork(&self, tool_choice: Value) -> Option<Arc<dyn Model>> {
         (self.provider() == crate::client::Provider::Codex)
             .then(|| Arc::new(self.for_fork(tool_choice)) as Arc<dyn Model>)
+    }
+
+    fn capped(&self, tokens: u64) -> Option<Arc<dyn Model>> {
+        Some(Arc::new(Client::capped(self, tokens)))
     }
 
     fn ollama_url(&self) -> &str {
@@ -3657,11 +3667,23 @@ impl Compaction<'_> {
     }
 
     /// One model call on `history` with a request for a summary appended. The facts it
-    /// proposes for later sessions go to the candidates file, not into the summary.
+    /// proposes for later sessions go to the candidates file, not into the summary. A
+    /// summary cut off at the output limit is an error, so it never replaces the history.
     async fn summarize(&self, history: &[Value]) -> anyhow::Result<String> {
         let mut input = history.to_vec();
         input.push(compact::request(self.asked.as_deref()));
-        let items = self.call(&input).await?;
+        let (items, cut) = match self.model.capped(compact::SUMMARY_OUTPUT) {
+            Some(capped) => match self.call_on(capped.as_ref(), &input).await {
+                Err(e) if crate::client::cap_refused(&e) => {
+                    self.call_on(self.model, &input).await?
+                }
+                called => called?,
+            },
+            None => self.call_on(self.model, &input).await?,
+        };
+        if cut {
+            return Err(anyhow!("the summary was cut off at the output limit"));
+        }
         let text = final_text(&items)
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty())
@@ -3723,7 +3745,18 @@ impl Compaction<'_> {
 
     /// One model call on `input`, reporting its usage and rate limits.
     async fn call(&self, input: &[Value]) -> anyhow::Result<Vec<Value>> {
+        Ok(self.call_on(self.model, input).await?.0)
+    }
+
+    /// [`Self::call`] on `model`, a variant of this conversation's, and whether the reply
+    /// stopped at the output limit.
+    async fn call_on(
+        &self,
+        model: &dyn Model,
+        input: &[Value],
+    ) -> anyhow::Result<(Vec<Value>, bool)> {
         let tx = self.tx;
+        let mut cut = false;
         let mut on_delta = |delta: Delta| match delta {
             Delta::Usage(usage) => {
                 let _ = tx.send(AgentEvent::Usage(usage));
@@ -3732,9 +3765,10 @@ impl Compaction<'_> {
                 let _ = tx.send(AgentEvent::RateLimits(limits));
             }
             Delta::Downgraded(tier) => downgraded(&tier, tx),
+            Delta::Truncated => cut = true,
             _ => {}
         };
-        self.model
+        let items = model
             .respond(
                 self.instructions,
                 self.tools,
@@ -3742,7 +3776,8 @@ impl Compaction<'_> {
                 &mut on_delta,
                 self.cancel,
             )
-            .await
+            .await?;
+        Ok((items, cut))
     }
 
     /// Replace `history` with `next`, reset the cache guard, record it and say so.
@@ -4835,6 +4870,8 @@ pub mod fake {
     pub const OVERFLOW: &str = "fake.overflow";
     /// A script step the backend refuses for an image in the request.
     pub const REFUSE_IMAGE: &str = "fake.refuse_image";
+    /// A script step the backend refuses for its output cap.
+    pub const REFUSE_CAP: &str = "fake.refuse_cap";
     /// Leads a script step that ends on `end_turn: false`.
     pub const CONTINUES: &str = "fake.continues";
     /// Leads a script step cut off at the output limit.
@@ -4878,6 +4915,8 @@ pub mod fake {
         pub uncached: bool,
         /// A fork's `tool_choice`, sent as the real client sends it.
         tool_choice: Option<Value>,
+        /// The output cap `capped` set, sent as the real client sends it.
+        max_output: Option<u64>,
     }
 
     impl Fake {
@@ -4901,6 +4940,7 @@ pub mod fake {
                 during: None,
                 uncached: false,
                 tool_choice: None,
+                max_output: None,
             }
         }
 
@@ -5001,16 +5041,19 @@ pub mod fake {
                     .filter_map(|t| t["name"].as_str().map(str::to_string))
                     .collect();
                 self.offered.lock().unwrap().push(names);
-                let body = crate::client::with_tool_choice(
-                    crate::client::request_body(
-                        &self.model,
-                        &self.effort,
-                        &self.key,
-                        instructions,
-                        tools,
-                        input,
+                let body = crate::client::with_output_cap(
+                    crate::client::with_tool_choice(
+                        crate::client::request_body(
+                            &self.model,
+                            &self.effort,
+                            &self.key,
+                            instructions,
+                            tools,
+                            input,
+                        ),
+                        self.tool_choice.as_ref(),
                     ),
-                    self.tool_choice.as_ref(),
+                    self.max_output,
                 );
                 let found = self.guard.lock().unwrap().check(&body)?;
                 self.breaks.lock().unwrap().extend(found.clone());
@@ -5078,6 +5121,10 @@ pub mod fake {
                         let refused = "400 Bad Request: Invalid value".to_string();
                         return Err(crate::client::BadRequest(refused).into());
                     }
+                    Some(REFUSE_CAP) => {
+                        let refused = "400 Bad Request: Unsupported parameter: max_output_tokens";
+                        return Err(crate::client::BadRequest(refused.to_string()).into());
+                    }
                     Some(REFUSE_IMAGE) => {
                         let refused = "400 Bad Request: Invalid image.".to_string();
                         return Err(crate::client::BadRequest(refused).into());
@@ -5135,6 +5182,13 @@ pub mod fake {
                 conversation,
                 is_child: true,
                 tool_choice: Some(tool_choice),
+                ..self.clone()
+            }))
+        }
+
+        fn capped(&self, tokens: u64) -> Option<Arc<dyn Model>> {
+            Some(Arc::new(Self {
+                max_output: Some(tokens),
                 ..self.clone()
             }))
         }
@@ -12560,6 +12614,54 @@ mod tests {
         let bodies = fake.bodies.lock().unwrap();
         let sent = bodies[2].1["input"].as_array().unwrap();
         assert_eq!(*sent.last().unwrap(), compact::request(Some("the names")));
+    }
+
+    #[tokio::test]
+    async fn the_summary_call_caps_its_output_drops_a_refused_cap_and_refuses_a_cut_one() {
+        use fake::{REFUSE_CAP, TRUNCATED, say};
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let history = vec![compact::user_message("first"), say("one")];
+        for (script, sent, summary) in [
+            (vec![vec![say("the summary")]], 1, Some("the summary")),
+            (
+                vec![
+                    vec![json!({ "type": REFUSE_CAP })],
+                    vec![say("the summary")],
+                ],
+                2,
+                Some("the summary"),
+            ),
+            (
+                vec![vec![json!({ "type": TRUNCATED }), say("the sum")]],
+                1,
+                None,
+            ),
+        ] {
+            let model = fake::Fake::new(script);
+            let pass = Compaction {
+                model: &model,
+                tools: &[],
+                instructions: "",
+                limits: Limits::default(),
+                tx: &tx,
+                cancel: &cancel,
+                asked: None,
+                plan: None,
+                candidates: None,
+                saved: false,
+            };
+            let summarized = pass.summarize(&history).await;
+            assert_eq!(summarized.ok().as_deref(), summary);
+            let bodies = model.bodies.lock().unwrap();
+            assert_eq!(bodies.len(), sent);
+            assert_eq!(bodies[0].1["max_output_tokens"], compact::SUMMARY_OUTPUT);
+            if sent == 2 {
+                assert!(bodies[1].1.get("max_output_tokens").is_none());
+            }
+            assert_eq!(*model.breaks.lock().unwrap(), []);
+        }
     }
 
     #[test]
