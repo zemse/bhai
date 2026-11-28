@@ -1983,7 +1983,7 @@ async fn cache_check(setup: Setup, wait: Option<Duration>) -> Result<bool> {
             current: Arc::new(client.clone()),
         });
     }
-    let tools = registry.schemas();
+    let tools = cache_check_tools(registry).schemas();
     // The cache matches on the prefix whatever the key, so without a prefix of its own a
     // waited call could find one that a concurrent check, or a session, kept warm.
     let instructions = match wait {
@@ -2033,6 +2033,17 @@ async fn cache_check(setup: Setup, wait: Option<Duration>) -> Result<bool> {
     }
     print!("{}", cache_table(&rows));
     Ok(cache_check_passed(&rows))
+}
+
+/// `registry` with `update_plan` and `update_notes`, which every main session offers past
+/// its identity's narrowing.
+fn cache_check_tools(registry: tools::Registry) -> tools::Registry {
+    registry
+        .with_plan(tools::plan::UpdatePlan {
+            plan: Default::default(),
+            tx: mpsc::unbounded_channel().0,
+        })
+        .with_notes(Default::default())
 }
 
 /// The input `--cache-check` starts from: empty, or one filler message when the
@@ -2987,6 +2998,16 @@ mod tests {
             row(1500, 0, None),
             row(1520, 0, Some(1408))
         ]));
+    }
+
+    #[test]
+    fn cache_check_offers_the_plan_and_notes_tools() {
+        let prompt = crate::prompt::SystemPrompt::default();
+        let tools = cache_check_tools(tools::Registry::for_prompt(&prompt)).schemas();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        for name in ["update_plan", "update_notes"] {
+            assert!(names.contains(&name), "{name} missing from {names:?}");
+        }
     }
 
     #[test]

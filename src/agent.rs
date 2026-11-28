@@ -3436,7 +3436,9 @@ impl Compaction<'_> {
 
     /// One call on `history` with a `compaction_trigger` after it, and the one
     /// `compaction` item it answered with. `None` where the backend does not compact, or
-    /// the user asked the summary to keep something, which only a written one can.
+    /// the user asked the summary to keep something, which only a written one can. It
+    /// proposes no memory candidates: the item is opaque, and the trigger carries no
+    /// request, so only an extra call could ask for them.
     async fn on_server(&self, history: &[Value]) -> Option<anyhow::Result<Value>> {
         if !self.model.compacts_on_server() || self.asked.is_some() {
             return None;

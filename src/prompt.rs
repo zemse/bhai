@@ -391,6 +391,10 @@ Goals have no token limit unless the user sets one.
 - When `update_title` is available, keep the terminal title relevant to the current \
 conversation. Change it only when it no longer represents the conversation, not for \
 every message or step. Use a few words for the topic, without a directory or state suffix.
+- When `update_notes` is available, use it on long or multi-step work to keep what the rest \
+of the session needs once earlier turns are compacted away: decisions and why, findings with \
+`file:line`, rejected approaches and open questions. Update it when one of those changes, not \
+every step, and skip it for short tasks. What later sessions need goes to `remember`.
 - When `monitor` is available, proactively create a lightweight observer for long-running \
 work with observable progress, such as benchmarks, downloads or batch processing, so the \
 user can follow it without asking. Prefer existing structured output; otherwise sample \
@@ -433,6 +437,13 @@ mod tests {
             assert!(text.contains(instruction), "{instruction}");
         }
         assert!(!text.contains("Never invent private entropy"));
+    }
+
+    #[test]
+    fn the_rules_say_when_to_keep_session_notes() {
+        let text = base(&crate::tools::NAMES);
+        assert!(text.contains("When `update_notes` is available, use it on long"));
+        assert!(text.contains("What later sessions need goes to `remember`."));
     }
 
     #[test]
