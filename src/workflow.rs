@@ -6,9 +6,11 @@
 //! A step runs once, or once per item an earlier step listed (`for_each`), which is the
 //! one part of the shape the file cannot fix, since the list is runtime data. A step
 //! that declares `output: json` is held to answering with one object, and the steps
-//! after it read its fields and gate themselves on them (`when`). One that declares an
-//! `output_contract` hands its object in through `submit_result`, which checks it
-//! against the schema while the child can still correct it.
+//! after it read its fields and gate themselves on them (`when`). A fan-out answers with
+//! one object per item, which the steps after it read as one array of them
+//! (`{{steps.<id>.items}}`) rather than as fields. One that declares an `output_contract`
+//! hands its object in through `submit_result`, which checks it against the schema while
+//! the child can still correct it.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -55,6 +57,8 @@ const DEFAULT_FANOUT: u64 = 20;
 const MAX_FANOUT: u64 = 100;
 /// What `retries` may be raised to. Each one is another child at a step's full cost.
 const MAX_RETRIES: u64 = 3;
+/// The one field a fan-out with `output: json` has: the array of its instances' objects.
+const ITEMS: &str = "items";
 
 /// What a step does when it fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,13 +424,15 @@ fn reachable(step: &Step, steps: &[Step], name: &str) -> Result<()> {
         }
         Some(Ref::Step(_)) => Ok(()),
         // A field is read off the one object a step answered with, so the step has to
-        // have said it answers with one, and has to be a step that answers once.
-        Some(Ref::Field(need, _)) => match named(need) {
+        // have said it answers with one. A fan-out has one per item, so all it leaves
+        // is the array of them.
+        Some(Ref::Field(need, field)) => match named(need) {
             Some(producer) if producer.output != Output::Json => {
                 bail!("step `{id}` uses `{{{{{name}}}}}` but `{need}` has no `output: json`")
             }
-            Some(producer) if producer.for_each.is_some() => bail!(
-                "step `{id}` uses `{{{{{name}}}}}` but `{need}` fans out, so it has no one object"
+            Some(producer) if producer.for_each.is_some() && field != ITEMS => bail!(
+                "step `{id}` uses `{{{{{name}}}}}` but `{need}` fans out, so it has no one \
+object; `{{{{steps.{need}.{ITEMS}}}}}` is the array of them"
             ),
             _ => Ok(()),
         },
@@ -490,6 +496,9 @@ struct Done {
     text: HashMap<String, String>,
     /// The object a step that declares `output: json` answered with.
     json: HashMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// What a fan-out that declares `output: json` answered with: one `{item, output}`
+    /// per instance that answered, in the order of the list.
+    arrays: HashMap<String, serde_json::Value>,
 }
 
 /// What `{{name}}` stands for now, or `None` when nothing has filled it: a step that
@@ -499,6 +508,7 @@ fn lookup(name: &str, input: &str, done: &Done, item: Option<&str>) -> Option<St
         Ref::Input => Some(input.to_string()),
         Ref::Item => item.map(str::to_string),
         Ref::Step(id) => done.text.get(id).cloned(),
+        Ref::Field(id, ITEMS) if done.arrays.contains_key(id) => done.arrays.get(id).map(scalar),
         Ref::Field(id, field) => done.json.get(id)?.get(field).map(scalar),
     }
 }
@@ -1139,6 +1149,25 @@ pub async fn run(run: Run<'_>) -> Report {
             if let Some(count) = &mut counts[index] {
                 count.ok = ok.len();
             }
+            // Each object beside the item it answered for, since an instance that failed
+            // is missing and the positions alone would not say which is which.
+            let objects = (step.for_each.is_some() && step.output == Output::Json).then(|| {
+                let objects = tasks
+                    .iter()
+                    .zip(&outcomes)
+                    .filter(|(task, _)| task.step == index)
+                    .filter_map(|(task, outcome)| match outcome {
+                        Some(Outcome::Ok {
+                            json: Some(json), ..
+                        }) => Some(serde_json::json!({
+                            "item": task.item.clone().unwrap_or_default(),
+                            "output": json,
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                serde_json::Value::Array(objects)
+            });
             // Only a step every instance of which was answered from the cache is
             // reported as cached: one that ran even a single child did not come free.
             cached[index] = !mine.is_empty()
@@ -1158,6 +1187,9 @@ pub async fn run(run: Run<'_>) -> Report {
                 // failed, so the steps that need it read an empty result and carry on.
                 (true, None, None) => {
                     done.text.insert(step.id.clone(), String::new());
+                    if let Some(objects) = objects {
+                        done.arrays.insert(step.id.clone(), objects);
+                    }
                     Status::Ok
                 }
                 (true, None, Some(reason)) => Status::Skipped(reason),
@@ -1172,7 +1204,10 @@ pub async fn run(run: Run<'_>) -> Report {
                     };
                     // A step that answers once and with an object leaves its fields for
                     // the steps after it to read and to gate themselves on; a fan-out
-                    // has one object per item, so it leaves only the text.
+                    // has one object per item, so it leaves the array of them.
+                    if let Some(objects) = objects {
+                        done.arrays.insert(step.id.clone(), objects);
+                    }
                     if step.for_each.is_none()
                         && let Some(Outcome::Ok {
                             json: Some(json), ..
@@ -2459,6 +2494,63 @@ prompt: summarise {{steps.review}}\n",
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A fan-out that answers in objects leaves them as one array, each beside the item
+    /// it ran on, so a reducer can read the objects rather than the joined text. An
+    /// instance that failed is missing from it, not a hole in it.
+    #[tokio::test]
+    async fn a_fan_out_of_objects_leaves_an_array_of_them() {
+        let workflow = workflow(
+            "steps:\n  - id: find\n    prompt: list them\n  - id: review\n    for_each: find\n    \
+output: json\n    on_fail: continue\n    prompt: review {{item}}\n  - id: sum\n    \
+needs: [review]\n    prompt: reduce {{steps.review.items}}\n",
+        );
+        let fake = Fake::new(vec![
+            vec![say("a.rs\nb.rs\nc.rs")],
+            vec![say("```json\n{\"risky\": false}\n```")],
+            fake::step(fake::FAIL),
+            vec![say("{\"risky\": true}")],
+            vec![say("one of two is risky")],
+        ]);
+        let (report, _, dir) = go(&workflow, "", &fake).await;
+        assert_eq!(
+            statuses(&report),
+            [
+                ("find", &Status::Ok),
+                ("review", &Status::Ok),
+                ("sum", &Status::Ok)
+            ]
+        );
+        assert_eq!(report.steps[1].items, Some(Items { ok: 2, found: 3 }));
+        let bodies = fake.bodies.lock().unwrap().clone();
+        let last = bodies.last().unwrap().1["input"].to_string();
+        assert!(
+            last.contains(
+                "reduce [{\\\"item\\\":\\\"a.rs\\\",\\\"output\\\":{\\\"risky\\\":false}},\
+{\\\"item\\\":\\\"c.rs\\\",\\\"output\\\":{\\\"risky\\\":true}}]"
+            ),
+            "{last}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// One that listed nothing leaves an empty array rather than an unfilled placeholder.
+    #[test]
+    fn an_empty_fan_out_of_objects_reads_as_an_empty_array() {
+        let mut done = Done::default();
+        done.arrays
+            .insert("review".to_string(), serde_json::Value::Array(Vec::new()));
+        assert_eq!(
+            render("reduce {{steps.review.items}}", "", &done, None),
+            "reduce []"
+        );
+        // A step that answers once keeps `items` as an ordinary field of its object.
+        let mut done = Done::default();
+        let object = serde_json::json!({"items": "three"});
+        done.json
+            .insert("triage".to_string(), object.as_object().unwrap().clone());
+        assert_eq!(render("{{steps.triage.items}}", "", &done, None), "three");
+    }
+
     #[test]
     fn a_fan_out_that_could_not_work_is_a_load_error() {
         let bad = |steps: &str| {
@@ -2957,7 +3049,20 @@ prompt: {{steps.a.risky}}\n"
                 "steps:\n  - id: a\n    prompt: one\n  - id: b\n    for_each: a\n    \
 output: json\n    prompt: {{item}}\n  - id: c\n    needs: [b]\n    prompt: {{steps.b.risky}}\n"
             )
-            .contains("but `b` fans out, so it has no one object"),
+            .contains("but `b` fans out, so it has no one object; `{{steps.b.items}}`"),
+        );
+        // The array of its objects is the one thing a fan-out leaves to read, and only
+        // when it answers in objects.
+        workflow(
+            "steps:\n  - id: a\n    prompt: one\n  - id: b\n    for_each: a\n    \
+output: json\n    prompt: {{item}}\n  - id: c\n    needs: [b]\n    prompt: {{steps.b.items}}\n",
+        );
+        assert!(
+            bad(
+                "steps:\n  - id: a\n    prompt: one\n  - id: b\n    for_each: a\n    \
+prompt: {{item}}\n  - id: c\n    needs: [b]\n    prompt: {{steps.b.items}}\n"
+            )
+            .contains("but `b` has no `output: json`"),
         );
         assert!(
             bad(
