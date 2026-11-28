@@ -2035,15 +2035,25 @@ async fn cache_check(setup: Setup, wait: Option<Duration>) -> Result<bool> {
     Ok(cache_check_passed(&rows))
 }
 
-/// `registry` with `update_plan` and `update_notes`, which every main session offers past
-/// its identity's narrowing.
+/// `registry` with `goal`, `update_plan`, `update_notes` and `update_title`, which every
+/// main session offers past its identity's narrowing, in the order it adds them.
 fn cache_check_tools(registry: tools::Registry) -> tools::Registry {
     registry
+        .with_goal(tools::goal::Goal {
+            children: Default::default(),
+            goal: Default::default(),
+            plan: Default::default(),
+            requested: Default::default(),
+        })
         .with_plan(tools::plan::UpdatePlan {
             plan: Default::default(),
             tx: mpsc::unbounded_channel().0,
         })
         .with_notes(Default::default())
+        .with_tool(Box::new(tools::title::UpdateTitle {
+            updated: Default::default(),
+            tx: mpsc::unbounded_channel().0,
+        }))
 }
 
 /// The input `--cache-check` starts from: empty, or one filler message when the
@@ -3001,11 +3011,11 @@ mod tests {
     }
 
     #[test]
-    fn cache_check_offers_the_plan_and_notes_tools() {
+    fn cache_check_offers_the_tools_past_the_narrowing() {
         let prompt = crate::prompt::SystemPrompt::default();
         let tools = cache_check_tools(tools::Registry::for_prompt(&prompt)).schemas();
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        for name in ["update_plan", "update_notes"] {
+        for name in ["goal", "update_plan", "update_notes", "update_title"] {
             assert!(names.contains(&name), "{name} missing from {names:?}");
         }
     }
