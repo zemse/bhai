@@ -76,6 +76,7 @@ pub struct Config {
     pub limits: Limits,
     /// `model`, `effort` and `ollama_url`: which backend the session talks to.
     /// `reasoning_context` and `verbosity`: Codex request fields, sent only when set.
+    /// `stagger`: hold a call while another on its cache key has not started answering.
     pub choice: crate::client::Choice,
     /// `statusline`: the status bar's template, or `None` for the built-in bar. Not
     /// checked here: a bar that does not parse is no reason to refuse to start.
@@ -227,6 +228,7 @@ struct Layer {
     reasoning_context: Option<String>,
     verbosity: Option<String>,
     websocket: Option<bool>,
+    stagger: Option<bool>,
     context_window: Option<u64>,
     compact_at: Option<f64>,
     statusline: Option<String>,
@@ -578,6 +580,7 @@ impl Config {
             &mut self.load_project_instructions,
             layer.load_project_instructions,
         );
+        set(&mut self.choice.stagger, layer.stagger);
         if let Some(window) = layer.context_window {
             self.limits.window = Some(window);
         }
@@ -1497,6 +1500,9 @@ compact_at = 0.9
             Some("all_turns")
         );
         assert_eq!(config.choice.verbosity.as_deref(), Some("high"));
+        assert!(!config.choice.stagger);
+        write(&cwd.join(".bhai/config.toml"), "stagger = true\n");
+        assert!(Config::load(Some(&home), &cwd).unwrap().choice.stagger);
         write(&cwd.join(".bhai/config.toml"), "verbosity = \"terse\"\n");
         let err = format!("{:#}", Config::load(Some(&home), &cwd).unwrap_err());
         assert!(err.contains("terse") && err.contains("medium"), "{err}");

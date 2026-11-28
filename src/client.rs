@@ -268,6 +268,10 @@ pub struct Choice {
     pub verbosity: Option<String>,
     /// `websocket`: a conversation's Codex calls go over the Responses WebSocket.
     pub websocket: bool,
+    /// `stagger`: a Codex call waits for another on its cache key to start answering.
+    /// Off by default: measured, the backend already served a concurrent second child
+    /// the prefix the first was writing, so the hold only added latency.
+    pub stagger: bool,
 }
 
 pub use crate::speed::{Input, Output};
@@ -463,6 +467,9 @@ pub struct Client {
     /// A fork's `tool_choice`, in place of `auto`: the parent's tools, of which it may call
     /// only some.
     tool_choice: Option<Value>,
+    /// Calls in flight per cache key, where `stagger` is on; shared by clones, children
+    /// and forks, since those are what share a key.
+    stagger: Option<Arc<cache::Stagger>>,
 }
 
 /// Request fields the config may add to Codex calls. Unset, a request is what it was
@@ -531,6 +538,7 @@ impl Client {
             },
             ws,
             tool_choice: None,
+            stagger: choice.stagger.then(Arc::default),
         })
     }
 
@@ -820,6 +828,23 @@ impl Client {
             };
             on_delta(Delta::Cache(found));
         }
+        let mut held = match &self.stagger {
+            Some(stagger) if self.provider() == Provider::Codex => {
+                match unless_cancelled(stagger.hold(&self.cache_key), cancel).await {
+                    Some(held) => Some(held),
+                    None => bail!("interrupted"),
+                }
+            }
+            _ => None,
+        };
+        let on_delta = &mut |delta: Delta| {
+            if let Some(held) = &mut held
+                && warms(&delta)
+            {
+                held.warm();
+            }
+            on_delta(delta)
+        };
 
         let mut backoff = BACKOFF;
         let mut attempt = 1;
@@ -1673,6 +1698,19 @@ fn metadata_turn_state(event: &Value) -> Option<&str> {
         .as_str()
 }
 
+/// Whether `delta` shows the model answering, which it does only once the prompt,
+/// and so the cached prefix, has been read in.
+fn warms(delta: &Delta) -> bool {
+    matches!(
+        delta,
+        Delta::Text(_)
+            | Delta::Reasoning(_)
+            | Delta::Commentary(_)
+            | Delta::Usage(_)
+            | Delta::Output(Output::Sample { .. })
+    )
+}
+
 /// Await `fut` unless the turn is cancelled first; `None` when it was. The flag is
 /// polled rather than awaited, since an `AtomicBool` has nothing to wake on, and what is
 /// waited on here has no idea an interrupt is pending.
@@ -2071,6 +2109,46 @@ mod tests {
             })
         );
         assert!(call.completed);
+    }
+
+    #[test]
+    fn only_an_answer_warms_the_prefix() {
+        let sample = Output::Sample {
+            elapsed: Duration::ZERO,
+            tokens: 1,
+            finished: false,
+        };
+        for delta in [
+            Delta::Text("a".to_string()),
+            Delta::Reasoning("a".to_string()),
+            Delta::Usage(Usage::default()),
+            Delta::Output(sample),
+        ] {
+            assert!(warms(&delta), "{delta:?}");
+        }
+        for delta in [
+            Delta::Output(Output::Waiting),
+            Delta::Output(Output::Stopped),
+            Delta::Cache(None),
+            Delta::Notice("x".to_string()),
+        ] {
+            assert!(!warms(&delta), "{delta:?}");
+        }
+    }
+
+    #[test]
+    fn the_stagger_is_off_unless_the_config_turns_it_on() {
+        assert!(Client::new(&Choice::default()).unwrap().stagger.is_none());
+        let on = Client::new(&Choice {
+            stagger: true,
+            ..Choice::default()
+        })
+        .unwrap();
+        let child = on.for_child(&crate::identity::Identity::default());
+        assert!(Arc::ptr_eq(
+            on.stagger.as_ref().unwrap(),
+            child.stagger.as_ref().unwrap()
+        ));
     }
 
     #[tokio::test]

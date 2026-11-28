@@ -434,6 +434,89 @@ fn difference(a: &str, b: &str) -> String {
     )
 }
 
+/// The longest a call waits for another call on its cache key to write the prefix.
+pub const STAGGER_CAP: Duration = Duration::from_secs(5);
+
+/// Calls in flight per prompt cache key, so a call that would write a prefix another
+/// call is still writing waits for that one to start answering instead. Children of one
+/// identity share a key, so a fan-out would otherwise write the same prefix cold N times.
+#[derive(Default)]
+pub struct Stagger {
+    keys: std::sync::Mutex<std::collections::HashMap<String, Slot>>,
+}
+
+#[derive(Default)]
+struct Slot {
+    in_flight: usize,
+    /// When a call on this key last started answering, by which point its prefix is written.
+    warm: Option<tokio::time::Instant>,
+    woken: std::sync::Arc<tokio::sync::Notify>,
+}
+
+/// One call's place in a [`Stagger`], given up when dropped.
+pub struct Held {
+    stagger: std::sync::Arc<Stagger>,
+    key: String,
+    warmed: bool,
+}
+
+impl Stagger {
+    /// Take a place for a call on `key`, first waiting up to [`STAGGER_CAP`] when another
+    /// call on it is in flight and nothing has warmed it yet.
+    pub async fn hold(self: &std::sync::Arc<Self>, key: &str) -> Held {
+        let woken;
+        let (held, notified) = {
+            let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = keys.entry(key.to_string()).or_default();
+            woken = slot.woken.clone();
+            // Made before the check, so a warm that lands after it still wakes this call.
+            let notified = woken.notified();
+            let fresh = slot.warm.is_some_and(|at| at.elapsed() < CACHE_TTL);
+            let cold = slot.in_flight > 0 && !fresh;
+            slot.in_flight += 1;
+            let held = Held {
+                stagger: self.clone(),
+                key: key.to_string(),
+                warmed: false,
+            };
+            (held, cold.then_some(notified))
+        };
+        if let Some(notified) = notified {
+            let _ = tokio::time::timeout(STAGGER_CAP, notified).await;
+        }
+        held
+    }
+
+    fn wake(&self, key: &str, warm: bool) {
+        let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = keys.get_mut(key) {
+            if warm {
+                slot.warm = Some(tokio::time::Instant::now());
+            } else {
+                slot.in_flight = slot.in_flight.saturating_sub(1);
+            }
+            slot.woken.notify_waiters();
+        }
+    }
+}
+
+impl Held {
+    /// The call started answering: whoever waits on its key can go.
+    pub fn warm(&mut self) {
+        if !std::mem::replace(&mut self.warmed, true) {
+            self.stagger.wake(&self.key, true);
+        }
+    }
+}
+
+impl Drop for Held {
+    // A call that failed before it warmed lets its waiters go rather than leave them to
+    // the cap.
+    fn drop(&mut self) {
+        self.stagger.wake(&self.key, false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,5 +902,70 @@ mod tests {
         guard.reset("compaction");
         assert_eq!(guard.check(&body("j", tools(), &[])).unwrap(), None);
         assert!(guard.check(&body("k", tools(), &[])).is_err());
+    }
+
+    /// When `stagger` lets a second call on `key` go, measured from now.
+    fn second(stagger: &std::sync::Arc<Stagger>, key: &str) -> tokio::task::JoinHandle<Duration> {
+        let stagger = stagger.clone();
+        let key = key.to_string();
+        let start = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            let _held = stagger.hold(&key).await;
+            start.elapsed()
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_waits_for_the_first_on_its_key_to_start_answering() {
+        let stagger = std::sync::Arc::new(Stagger::default());
+        let mut first = stagger.hold("s-worker").await;
+        let waiting = second(&stagger, "s-worker");
+        let other = second(&stagger, "s-reviewer");
+        assert_eq!(
+            other.await.unwrap(),
+            Duration::ZERO,
+            "another key is not held"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        first.warm();
+        assert_eq!(waiting.await.unwrap(), Duration::from_secs(2));
+        let after = second(&stagger, "s-worker");
+        assert_eq!(
+            after.await.unwrap(),
+            Duration::ZERO,
+            "a warm key holds no one"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hold_gives_up_at_the_cap() {
+        let stagger = std::sync::Arc::new(Stagger::default());
+        let _first = stagger.hold("s-worker").await;
+        let waiting = second(&stagger, "s-worker");
+        assert_eq!(waiting.await.unwrap(), STAGGER_CAP);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_call_that_fails_lets_its_waiters_go() {
+        let stagger = std::sync::Arc::new(Stagger::default());
+        let first = stagger.hold("s-worker").await;
+        let waiting = second(&stagger, "s-worker");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(first);
+        assert_eq!(waiting.await.unwrap(), Duration::from_secs(1));
+        let alone = second(&stagger, "s-worker");
+        assert_eq!(alone.await.unwrap(), Duration::ZERO, "nothing is in flight");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_older_than_the_cache_holds_again() {
+        let stagger = std::sync::Arc::new(Stagger::default());
+        stagger.hold("s-worker").await.warm();
+        tokio::time::advance(CACHE_TTL).await;
+        let mut first = stagger.hold("s-worker").await;
+        let waiting = second(&stagger, "s-worker");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        first.warm();
+        assert_eq!(waiting.await.unwrap(), Duration::from_millis(300));
     }
 }
