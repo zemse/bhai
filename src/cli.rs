@@ -1979,7 +1979,7 @@ async fn cache_check(setup: Setup, wait: Option<Duration>) -> Result<bool> {
             cancel: Arc::clone(&cancel),
             children: agent::Children::default(),
             judge: None,
-            results: mpsc::unbounded_channel().0,
+            results: agent::Results::new(mpsc::unbounded_channel().0, Default::default()),
             session: client.session_id().to_string(),
             notes: Default::default(),
         });

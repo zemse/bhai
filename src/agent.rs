@@ -266,6 +266,9 @@ enum Next {
     /// A child detached in an earlier turn finished while the session was idle. Its
     /// report opens a turn of its own, so the model reads it without being asked.
     Landed(ChildResult),
+    /// Commands this agent left running exited while it was idle; like a report, their
+    /// results open a turn.
+    Exited(Vec<tools::bash::Exit>),
     /// The session is idle with a goal active: a turn on it.
     Goal,
     Retry,
@@ -758,7 +761,27 @@ pub struct ChildResult {
 
 /// Where a detached child posts its report when it ends. The parent holds the other
 /// end for the life of the session, so a child that outlives its turn is still read.
-pub type Results = mpsc::UnboundedSender<ChildResult>;
+#[derive(Clone)]
+pub struct Results {
+    tx: mpsc::UnboundedSender<ChildResult>,
+    signal: Arc<tools::wait::Signal>,
+}
+
+impl Results {
+    pub fn new(tx: mpsc::UnboundedSender<ChildResult>, signal: Arc<tools::wait::Signal>) -> Self {
+        Self { tx, signal }
+    }
+
+    pub fn send(&self, result: ChildResult) {
+        let change = format!(
+            "child {} ({}) finished: {}",
+            result.id, result.identity, result.description
+        );
+        if self.tx.send(result).is_ok() {
+            self.signal.post(change, true);
+        }
+    }
+}
 
 /// The stop signal for a turn and for the children it started.
 ///
@@ -817,6 +840,14 @@ impl Cancel {
             }
             None => false,
         }
+    }
+
+    /// How many children are running.
+    pub fn running_children(&self) -> usize {
+        self.lock()
+            .iter()
+            .filter(|(_, flag)| Arc::strong_count(flag) > 1)
+            .count()
     }
 
     /// Whether child `id` is running.
@@ -997,7 +1028,12 @@ pub(crate) async fn run_configured(
     mut limits: Limits,
     registry_factory: Option<crate::runtime::RegistryFactory>,
 ) {
-    crate::privacy::CURRENT.scope(std::cell::RefCell::new(Arc::default()), async move {
+    // What `wait` wakes on: child reports, this agent's background commands exiting and
+    // the session's monitors changing. A command started on this task reports to `exits`.
+    let signal: Arc<tools::wait::Signal> = Arc::default();
+    let exits = tools::bash::Exits::new(Arc::clone(&signal));
+    let owner = Some(Arc::clone(&exits));
+    crate::privacy::CURRENT.scope(std::cell::RefCell::new(Arc::default()), tools::bash::OWNER.scope(owner, async move {
     // The loop reads the turn's flag; the `agent` tool needs the whole signal, so it can
     // hand each detached child a flag that an interrupt latches.
     let stop = cancel;
@@ -1006,6 +1042,10 @@ pub(crate) async fn run_configured(
     // Children run detached, so a report can arrive mid-turn or long after the turn
     // that started the child has ended. The receiver lives as long as the session.
     let (tx_results, mut rx_results) = mpsc::unbounded_channel::<ChildResult>();
+    let tx_results = Results::new(tx_results, Arc::clone(&signal));
+    if let Some(monitors) = delegation.as_ref().and_then(|d| d.monitors.as_ref()) {
+        monitors.signal(&signal);
+    }
     // Kept past the `agent` tool: workflows run children whatever the identity's tools are.
     let transcripts = delegation
         .as_ref()
@@ -1118,6 +1158,14 @@ pub(crate) async fn run_configured(
             registry = registry.with_tool(Box::new(tools::compact::Compact {
                 requested: Arc::clone(&compact_requested),
                 context: Arc::clone(&context_usage),
+            }));
+        }
+        if prompt.identity.allows_tool(tools::wait::NAME) {
+            registry = registry.with_tool(Box::new(tools::wait::Wait {
+                signal: Arc::clone(&signal),
+                children: Arc::clone(&stop),
+                exits: Arc::clone(&exits),
+                monitors: delegation.as_ref().and_then(|d| d.monitors.clone()),
             }));
         }
         registry
@@ -1339,6 +1387,10 @@ pub(crate) async fn run_configured(
                             continue;
                         }
                         let discarded = discard_results(&mut rx_results, &stop);
+                        // Their sessions stay for `write_stdin`; the new conversation is
+                        // not told of them.
+                        exits.take();
+                        signal.settle();
                         if let Some(writer) = writer.as_mut()
                             && let Err(error) = writer.child_receipts(&discarded)
                         {
@@ -1402,8 +1454,10 @@ pub(crate) async fn run_configured(
                             continue;
                         }
                         match &delegation {
+                            // Nothing tells a step its commands exited, so none report
+                            // to this agent either.
                             Some(delegation) => {
-                                workflow::run(workflow::Run {
+                                tools::bash::OWNER.scope(None, workflow::run(workflow::Run {
                                     workflow: &workflow,
                                     input: &input,
                                     delegation,
@@ -1415,7 +1469,7 @@ pub(crate) async fn run_configured(
                                     judge: judge.as_deref(),
                                     transcripts: transcripts.clone(),
                                     cache_root: cache_root.clone(),
-                                })
+                                }))
                                 .await;
                             }
                             None => {
@@ -1530,6 +1584,13 @@ pub(crate) async fn run_configured(
             // A message already typed is the turn to run, and it picks up every waiting
             // report on its way past `delivered`.
             Some(result) = rx_results.recv() => Next::Landed(result),
+            _ = exits.exited() => {
+                let reaped = reaped(&exits).await;
+                if reaped.is_empty() {
+                    continue;
+                }
+                Next::Exited(reaped)
+            }
             // Behind the user and the children, and a moment late, so a prompt the session
             // hands in as the last turn ends is the next turn rather than the goal.
             _ = tokio::time::sleep(GOAL_GRACE), if wake => Next::Goal,
@@ -1676,20 +1737,22 @@ pub(crate) async fn run_configured(
         let from = history.len();
         // A retry runs the turn the history already describes, so nothing is added to it
         // and the judge keeps the budget and the log of the attempt that failed.
-        let (landed, message, on_goal) = match next {
-            Next::Landed(result) => (Some(result), None, None),
-            Next::Turn(message) => (None, Some(message), None),
+        let (landed, exited, message, on_goal) = match next {
+            Next::Landed(result) => (Some(result), Vec::new(), None, None),
+            Next::Exited(exited) => (None, exited, None, None),
+            Next::Turn(message) => (None, Vec::new(), Some(message), None),
             Next::Goal => match lock_goal(&goal).clone().filter(Goal::active) {
-                Some(goal) => (None, None, Some(goal)),
+                Some(goal) => (None, Vec::new(), None, Some(goal)),
                 None => continue,
             },
             // A retry adds nothing: it runs the turn the history already describes.
             Next::Retry | Next::Compact | Next::Fork | Next::Forked(_) | Next::Consolidate => {
-                (None, None, None)
+                (None, Vec::new(), None, None)
             }
         };
+        let reported = landed.is_some() || !exited.is_empty();
         // Just before what opens the turn, which is where the API takes an update.
-        let opens = landed.is_some() || message.is_some() || on_goal.is_some();
+        let opens = reported || message.is_some() || on_goal.is_some();
         if opens
             && let Some(context) =
                 crate::environment::update(&history, &crate::environment::Environment::current())
@@ -1719,20 +1782,32 @@ pub(crate) async fn run_configured(
             update_at = Some(history.len());
             history.push(update);
         }
-        if let Some(result) = landed {
+        if reported {
             // An interrupted session does not start working again on its own. The report
             // still joins the history, so the next message the user sends reads it.
             let resume = !cancel.load(Ordering::Relaxed);
             // Sent before the report, so the session is marked working and what the user
             // types now queues behind this turn rather than racing it.
             if resume {
-                let _ = tx.send(AgentEvent::Resumed(format!(
-                    "on a child's report: {}",
-                    result.description
-                )));
+                let on = match &landed {
+                    Some(result) => format!("on a child's report: {}", result.description),
+                    None => format!(
+                        "on a command's exit: {}",
+                        exited.iter().map(|e| e.command.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
+                };
+                let _ = tx.send(AgentEvent::Resumed(on));
             }
-            let mut what = vec![land(result, resume, &mut history, &tx, Some(&stop))];
+            let mut what = Vec::new();
+            if let Some(result) = landed {
+                what.push(land(result, resume, &mut history, &tx, Some(&stop)));
+            }
+            what.extend(exited.into_iter().map(|exit| land_exit(exit, resume, &mut history, &tx)));
             what.extend(delivered(Some(&mut rx_results), resume, &mut history, &tx, Some(&stop)));
+            for exit in reaped(&exits).await {
+                what.push(land_exit(exit, resume, &mut history, &tx));
+            }
+            signal.settle();
             if !resume {
                 let mut sink = writer.as_mut().map_or(Sink::Discard, Sink::Session);
                 record(&mut sink, &history[from..], &tx);
@@ -1808,6 +1883,8 @@ pub(crate) async fn run_configured(
             compact_requested: &compact_requested,
             context_usage: &context_usage,
             quota: &quota,
+            exits: Some(exits.as_ref()),
+            signal: Some(signal.as_ref()),
         };
         // A root per turn; `session.id` is what ties a session's turns together.
         let span = info_span!(
@@ -2065,7 +2142,7 @@ pub(crate) async fn run_configured(
         sync(writer.as_ref(), &tx);
         let _ = tx.send(AgentEvent::TurnEnd);
     }
-    }).await;
+    })).await;
 }
 
 fn lock_goal(goal: &goal::Shared) -> std::sync::MutexGuard<'_, Option<Goal>> {
@@ -2173,6 +2250,10 @@ struct GoalContext<'a> {
     compact_requested: &'a tools::compact::Requested,
     context_usage: &'a tools::status::Context,
     quota: &'a tools::status::Quota,
+    /// This agent's background commands that exit, which join the history between steps.
+    exits: Option<&'a tools::bash::Exits>,
+    /// Settled between steps, once what it reported has joined the history.
+    signal: Option<&'a tools::wait::Signal>,
 }
 
 /// The update a model that takes them needs before the next turn: the effort it runs at,
@@ -2330,6 +2411,10 @@ async fn turn(
             return Turn::ended(step - 1, acted);
         }
         Span::current().record("steps", step);
+        // What `wait` reported, or could, is about to join the history below.
+        if let Some(signal) = goal_context.and_then(|context| context.signal) {
+            signal.settle();
+        }
         // Whatever was typed into this agent's pane, or queued for it, joins the history
         // before the call, so the next answer has it.
         if let Some(from) = steered(steer.as_mut(), history, tx, judge) {
@@ -2352,15 +2437,20 @@ async fn turn(
         // call, so this step reads it. Only between steps, never at the end of the turn,
         // which is what frees the session while the rest of the children run.
         let from = history.len();
-        if !delivered(
+        delivered(
             results.as_deref_mut(),
             false,
             history,
             tx,
             goal_context.and_then(|context| context.children),
-        )
-        .is_empty()
-        {
+        );
+        // So does a command it left running that has since exited.
+        if let Some(exits) = goal_context.and_then(|context| context.exits) {
+            for exit in reaped(exits).await {
+                land_exit(exit, false, history, tx);
+            }
+        }
+        if history.len() > from {
             record(sink, &history[from..], tx);
         }
         if monitor.tripped() {
@@ -3102,6 +3192,50 @@ fn land(
         });
     }
     result.description
+}
+
+/// The line that opens the message a background command's exit is carried in.
+pub const COMMAND_EXITED: &str = "A command you left running has exited.";
+
+/// Every session `exits` saw exit, collected in the order they did.
+async fn reaped(exits: &tools::bash::Exits) -> Vec<tools::bash::Exit> {
+    let mut reaped = Vec::new();
+    for id in exits.take() {
+        reaped.extend(tools::bash::reap(id).await);
+    }
+    reaped
+}
+
+/// Put a background command's exit into the history as a child's report is put there:
+/// what polling it would have returned, so nothing has to poll. Returns what it was.
+fn land_exit(
+    exit: tools::bash::Exit,
+    late: bool,
+    history: &mut Vec<Value>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> String {
+    let summary = format!("session {} exited: {}", exit.id, exit.command);
+    let _ = tx.send(AgentEvent::ToolStart {
+        tool: tools::bash::NAME.to_string(),
+        summary: summary.clone(),
+        preview: None,
+    });
+    let _ = tx.send(AgentEvent::ToolOutput(exit.result.clone()));
+    let late = if late { CHILD_RESULT_LATE } else { "" };
+    history.push(json!({
+        "type": "message",
+        "role": "user",
+        "bhai_automatic": true,
+        "content": [{
+            "type": "input_text",
+            "text": format!(
+                "{COMMAND_EXITED}{late}\n\nbash session {} ({}):\n{}",
+                exit.id, exit.command, exit.result
+            ),
+        }],
+    }));
+    let _ = tx.send(AgentEvent::Item(history.len() - 1));
+    summary
 }
 
 fn discard_results(
@@ -5422,6 +5556,8 @@ mod tests {
                 compact_requested: &requested,
                 context_usage: &context_usage,
                 quota: &quota,
+                exits: None,
+                signal: None,
             };
             let registry = Registry::new(Vec::new())
                 .with_tool(Box::new(tools::compact::Compact {
@@ -5949,6 +6085,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_command_left_running_reports_its_exit_mid_turn_and_while_idle() {
+        use crate::permissions::Rules;
+        use fake::{Fake, call, say};
+
+        let dir = tools::temp_dir();
+        let background = |marker: &str| {
+            call(
+                "bash",
+                json!({"command": format!("sleep 0.5; echo {marker}"), "yield_time_ms": 250}),
+            )
+        };
+        let fake = Fake::new(vec![
+            vec![background("first-exit")],
+            vec![call("wait", json!({"timeout_secs": 30}))],
+            vec![background("second-exit")],
+            vec![say("started it")],
+            // Only reached because the exit opens a turn of its own.
+            vec![say("it ended")],
+        ]);
+        let (tx_user, rx_user) = mpsc::channel(1);
+        let (_tx_control, rx_control) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_with(
+            Arc::new(fake.clone()),
+            "sess".to_string(),
+            SystemPrompt::default(),
+            Arc::new(Policy::new(
+                Mode::Bypass,
+                Rules::default(),
+                None,
+                dir.clone(),
+            )),
+            None,
+            None,
+            rx_user,
+            None,
+            rx_control,
+            tx,
+            Arc::default(),
+            None,
+            None,
+            None,
+            Limits::default(),
+        ));
+        tx_user.send("go".into()).await.unwrap();
+        settle(&mut rx).await;
+        let events = settle(&mut rx).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Resumed(on) if on.contains("echo second-exit"))),
+            "{events:?}"
+        );
+        let bodies = fake.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 5);
+        let input = |n: usize| bodies[n].1["input"].as_array().unwrap().clone();
+        // The wait said what ended, and the exit itself followed it, before the next call.
+        let mid = input(2);
+        let at = mid.len() - 1;
+        let waited = tools::output_text(&mid[at - 1]["output"]);
+        assert!(
+            waited.contains("exited: sleep 0.5; echo first-exit"),
+            "{waited}"
+        );
+        let exited = mid[at]["content"][0]["text"].as_str().unwrap();
+        assert!(exited.starts_with(COMMAND_EXITED), "{exited}");
+        assert!(exited.contains("exit code: 0\nfirst-exit"), "{exited}");
+        assert!(!exited.contains(CHILD_RESULT_LATE));
+        // The one still running when the turn ended opened a turn on its exit.
+        let last = input(4);
+        let exited = last.last().unwrap()["content"][0]["text"].as_str().unwrap();
+        assert!(
+            exited.starts_with(&format!("{COMMAND_EXITED}{CHILD_RESULT_LATE}")),
+            "{exited}"
+        );
+        assert!(exited.contains("second-exit"), "{exited}");
+    }
+
+    #[tokio::test]
     async fn an_interrupted_session_does_not_start_working_again_on_a_report() {
         use crate::permissions::Rules;
         use fake::{Fake, call, say};
@@ -6237,6 +6452,8 @@ mod tests {
             compact_requested: &requested,
             context_usage: &context_usage,
             quota: &quota,
+            exits: None,
+            signal: None,
         };
         let outcome = turn(
             &fake,
@@ -8024,6 +8241,8 @@ mod tests {
             compact_requested: &requested,
             context_usage: &context_usage,
             quota: &quota,
+            exits: None,
+            signal: None,
         };
         let mut writer = Writer::create(
             &store,

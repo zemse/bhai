@@ -37,7 +37,8 @@ impl Tool for WriteStdin {
         or `Process running with session ID N` again. With `chars` empty it reads output, \
         waiting until exit or the deadline, not returning for each output chunk. Typing \
         needs a session started with `tty: true`; one without a terminal only \
-        takes \"\\u0003\" (ctrl-c). Typed input goes through the permission policy.",
+        takes \"\\u0003\" (ctrl-c). Typed input goes through the permission policy. Where \
+        `wait` is offered, use it instead of polling only to learn that a session ended.",
             "strict": false,
             "parameters": {
                 "type": "object",

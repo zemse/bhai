@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -173,7 +173,8 @@ fn tool_schema() -> Value {
     running after `yield_time_ms` keeps running as a session: the result starts `Process running \
     with session ID N` and holds the output so far, and `write_stdin` polls it for more or, \
     for a `tty` session, types into it. Use that for dev servers, watchers, long builds and \
-    REPLs. A job sent to the background with `&` must redirect its output to a file, since \
+    REPLs. Where `wait` is offered, a session that exits unpolled arrives as a message with \
+    its result, so call `wait` rather than polling just to learn it ended. A job sent to the background with `&` must redirect its output to a file, since \
     it inherits this command's own. Temporary files belong in $BHAI_SCRATCH_DIR, also set \
     as TMPDIR; $BHAI_SESSION_DIR holds this session's state.{}{}{}",
         crate::sandbox::active().map_or("", Sandbox::describe),
@@ -1020,6 +1021,8 @@ struct Session {
     /// The proc's output, read here without waiting on a poll that holds the proc.
     shared: Arc<Mutex<Shared>>,
     proc: Arc<tokio::sync::Mutex<Proc>>,
+    /// The agent told when the command exits unpolled; `None` for one nobody is.
+    owner: Option<Weak<Exits>>,
 }
 
 #[derive(Default)]
@@ -1036,8 +1039,13 @@ fn sessions() -> std::sync::MutexGuard<'static, Sessions> {
     SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Keep `proc` as a session, making room by killing the one used least recently.
+/// Keep `proc` as a session, making room by killing the one used least recently. Kept on
+/// a task an agent owns, its exit is that agent's to hear about.
 fn keep(command: &str, proc: Proc) -> u32 {
+    let owner = OWNER
+        .try_with(|owner| owner.as_ref().map(Arc::downgrade))
+        .ok()
+        .flatten();
     let mut sessions = sessions();
     while sessions.live.len() >= MAX_SESSIONS {
         let Some(oldest) = sessions
@@ -1065,9 +1073,180 @@ fn keep(command: &str, proc: Proc) -> u32 {
             started: proc.started,
             shared: Arc::clone(&proc.shared),
             proc: Arc::new(tokio::sync::Mutex::new(proc)),
+            owner: owner.clone(),
         },
     );
+    drop(sessions);
+    if let Some(owner) = owner
+        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+        runtime.spawn(watch(id, owner));
+    }
     id
+}
+
+/// Where one agent's background commands go when they exit with nobody polling them, so
+/// it reads each result as a message rather than polling to find out.
+pub struct Exits {
+    exited: Mutex<Vec<u32>>,
+    ready: Notify,
+    signal: Arc<super::wait::Signal>,
+}
+
+tokio::task_local! {
+    /// The agent whose task this is: a session started here reports its exit to it.
+    pub static OWNER: Option<Arc<Exits>>;
+}
+
+impl Exits {
+    pub fn new(signal: Arc<super::wait::Signal>) -> Arc<Self> {
+        Arc::new(Self {
+            exited: Mutex::default(),
+            ready: Notify::new(),
+            signal,
+        })
+    }
+
+    /// The sessions seen to exit since the last take, in the order they did.
+    pub fn take(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.exited.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Returns once a session has exited and not been taken. Cancel safe: the list is
+    /// what it reads, so a wake lost to a dropped future is found on the next call.
+    pub async fn exited(&self) {
+        loop {
+            let notified = self.ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self
+                .exited
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn post(&self, id: u32, command: &str) {
+        self.exited
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(id);
+        self.ready.notify_one();
+        let command = crate::redact::apply(command.lines().next().unwrap_or_default())
+            .chars()
+            .take(80)
+            .collect::<String>();
+        self.signal
+            .post(format!("bash session {id} exited: {command}"), true);
+    }
+}
+
+/// How often a session an agent owns is looked at for an exit nobody polled.
+const WATCH: Duration = Duration::from_millis(250);
+
+/// Tell `owner` once session `id` exits. A poll that holds the proc is waiting on it, so
+/// the session counts as running until that poll lets go; a poll that reads the exit, a
+/// stop or an eviction takes it out of the table, which ends the watch.
+async fn watch(id: u32, owner: Weak<Exits>) {
+    loop {
+        tokio::time::sleep(WATCH).await;
+        let Some(exits) = owner.upgrade() else {
+            return;
+        };
+        let command = {
+            let sessions = sessions();
+            let Some(session) = sessions.live.get(&id) else {
+                return;
+            };
+            if !exited(&session.proc) {
+                continue;
+            }
+            session.command.clone()
+        };
+        exits.post(id, &command);
+        return;
+    }
+}
+
+/// The sessions `exits`'s agent started that are still kept, oldest first.
+pub fn owned(exits: &Arc<Exits>) -> Vec<u32> {
+    sessions()
+        .live
+        .iter()
+        .filter(|(_, s)| {
+            s.owner
+                .as_ref()
+                .is_some_and(|owner| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(exits)))
+        })
+        .map(|(&id, _)| id)
+        .collect()
+}
+
+/// A background command that exited while nobody polled it, with what its poll would
+/// have returned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Exit {
+    pub id: u32,
+    /// Known secrets blanked.
+    pub command: String,
+    pub result: String,
+}
+
+/// How long collecting an exited session may drain its pipes, well past [`DRAIN`].
+const REAP: Duration = Duration::from_secs(1);
+
+/// Collect session `id`, which its watch saw exit, as a poll would, and drop it. `None`
+/// when a poll, a stop or an eviction got to it first. Run on the owner's task, which
+/// knows whether the conversation is private.
+pub async fn reap(id: u32) -> Option<Exit> {
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    let live = Live {
+        progress: &|_| {},
+        cancel: &NEVER,
+        conversation: None,
+    };
+    let (command, proc, owner) = {
+        let sessions = sessions();
+        let session = sessions.live.get(&id)?;
+        (
+            session.command.clone(),
+            Arc::clone(&session.proc),
+            session.owner.clone(),
+        )
+    };
+    let mut proc = proc.lock().await;
+    let waited = match proc.status.is_some() || proc.child.id().is_some_and(zombie) {
+        true => proc.wait(tokio::time::Instant::now() + REAP, live).await,
+        false => Ok(None),
+    };
+    let status = match waited {
+        Ok(Some(status)) => Ok(status),
+        Err(e) => Err(e),
+        // Not gone after all: watched again, its output left for the next read.
+        Ok(None) => {
+            drop(proc);
+            if let Some(owner) = owner {
+                tokio::spawn(watch(id, owner));
+            }
+            return None;
+        }
+    };
+    let taken = proc.take();
+    sessions().live.remove(&id)?;
+    let result = match status {
+        Ok(status) => format_output(&taken, status, proc.started.elapsed()),
+        Err(e) => format!("Could not wait for session {id}: {e}"),
+    };
+    Some(Exit {
+        id,
+        command: crate::redact::apply(&command).into_owned(),
+        result,
+    })
 }
 
 /// The command a session runs and whether it has a terminal, or `None` when there is no

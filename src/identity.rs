@@ -96,6 +96,10 @@ impl Identity {
         if name == tools::stdin::NAME {
             return self.allows_tool(tools::bash::NAME);
         }
+        // It only waits on what `bash` or `agent` started, or a monitor.
+        if name == tools::wait::NAME {
+            return self.allows_tool(tools::bash::NAME) || self.allows_tool(tools::agent::NAME);
+        }
         let mcp = [tools::mcp::SEARCH, tools::mcp::CALL].contains(&name);
         self.tools.as_ref().is_none_or(|tools| {
             tools.iter().any(|t| {

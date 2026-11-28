@@ -110,7 +110,8 @@ impl Tool for Status {
         Commands include running sessions and exited ones with next: collect (use write_stdin with that id). \
         Children include running assignments and report_queued outcomes not yet consumed by the parent. Monitors include state and a short summary. \
         Empty sections are omitted. A read that finds nothing changed since the last one says so briefly. \
-        Reads do not wait, collect results or change anything; push updates arrive separately.",
+        Reads do not wait, collect results or change anything; push updates arrive separately. \
+        To block until any of it changes, call `wait` rather than reading this again.",
             "strict": true,
             "parameters": {
                 "type": "object",

@@ -38,6 +38,7 @@ pub mod stdin;
 pub mod submit;
 pub mod title;
 pub mod view_image;
+pub mod wait;
 pub mod web;
 pub mod write;
 

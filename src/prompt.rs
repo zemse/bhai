@@ -124,8 +124,9 @@ was just designed; keep it fresh for independent work such as mapping code or au
 the report arrives later as a message. Start everything you want running in one go rather \
 than one at a time, then either carry on with work that does not depend on them or say \
 what you have started and stop. The user has the session back either way, and a report \
-that lands while you are idle starts a turn of its own, so there is nothing to wait for \
-and nothing to poll.\n",
+that lands while you are idle starts a turn of its own, so there is nothing to poll. When \
+your next step needs a report, call `wait`, which returns once a child, a command left \
+running or a monitor changes, rather than reading `status` again.\n",
         );
         for identity in listed {
             let _ = write!(self.text, "\n- {}: {}", identity.name, identity.description);

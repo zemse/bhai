@@ -1019,7 +1019,7 @@ fn publish(
         event: Box::new(AgentEvent::Phase(agent::Phase::AwaitingReport)),
     });
     // A disk failure must not suppress the live outcome.
-    let _ = results.send(result);
+    results.send(result);
 }
 
 /// Settle a child's worktree, off the runtime's threads, and say what became of it as a
@@ -1237,7 +1237,7 @@ mod tests {
             },
             children: Children::default(),
             judge: None,
-            results: tx_results,
+            results: Results::new(tx_results, Default::default()),
             transcripts: super::super::temp_dir(),
             session: "session-1".to_string(),
             notes: Default::default(),

@@ -260,6 +260,24 @@ struct Data {
     edges: Vec<Edge>,
 }
 
+impl Data {
+    fn state(&self) -> &'static str {
+        if self.stopped {
+            "stopped"
+        } else if self.paused {
+            "paused"
+        } else if self.error.is_some() {
+            "stale"
+        } else {
+            match self.snapshot.as_ref().map(|s| s.status) {
+                Some(Status::Done) => "done",
+                Some(Status::Failed) => "failed",
+                _ => "running",
+            }
+        }
+    }
+}
+
 struct Record {
     id: String,
     spec: Spec,
@@ -272,6 +290,8 @@ pub struct Monitors {
     session: Weak<Session>,
     rows: Mutex<BTreeMap<String, Arc<Record>>>,
     last_wake: Mutex<Option<Instant>>,
+    /// Told when a monitor's state changes or a hook wakes the session, for `wait`.
+    signal: Mutex<Weak<crate::tools::wait::Signal>>,
 }
 
 impl Monitors {
@@ -280,7 +300,26 @@ impl Monitors {
             session,
             rows: Mutex::default(),
             last_wake: Mutex::default(),
+            signal: Mutex::default(),
         })
+    }
+
+    pub(crate) fn signal(&self, signal: &Arc<crate::tools::wait::Signal>) {
+        *self.signal.lock().unwrap() = Arc::downgrade(signal);
+    }
+
+    fn post(&self, text: String, delivered: bool) {
+        let signal = self.signal.lock().unwrap().upgrade();
+        if let Some(signal) = signal {
+            signal.post(text, delivered);
+        }
+    }
+
+    /// Whether the session has a prompt or a hook's wake waiting for the agent.
+    pub(crate) fn queued(&self) -> bool {
+        self.session
+            .upgrade()
+            .is_some_and(|session| !session.queued().is_empty())
     }
 
     pub fn add(self: &Arc<Self>, spec: Spec) -> Result<String, String> {
@@ -385,19 +424,7 @@ impl Monitors {
             .values()
             .map(|row| {
                 let data = row.data.lock().unwrap();
-                let state = if data.stopped {
-                    "stopped"
-                } else if data.paused {
-                    "paused"
-                } else if data.error.is_some() {
-                    "stale"
-                } else {
-                    match data.snapshot.as_ref().map(|s| s.status) {
-                        Some(Status::Done) => "done",
-                        Some(Status::Failed) => "failed",
-                        _ => "running",
-                    }
-                };
+                let state = data.state();
                 let mut detail = format!(
                     "command: {}\nworkdir: {}\nsample: every {}s, timeout {}s",
                     clean(&row.spec.command),
@@ -551,6 +578,11 @@ impl Monitors {
             .is_ok()
         {
             *last = Some(now);
+            drop((last, data));
+            self.post(
+                format!("monitor {} hook {} fired", row.id, clean(&hook.condition)),
+                true,
+            );
             true
         } else {
             false
@@ -602,7 +634,7 @@ async fn run(store: Weak<Monitors>, row: Arc<Record>) {
         };
         let now = Instant::now();
         let mut ready = Vec::new();
-        let (ended, delay) = {
+        let (ended, delay, was, is) = {
             let mut data = row.data.lock().unwrap();
             if data.stopped {
                 return;
@@ -610,6 +642,7 @@ async fn run(store: Weak<Monitors>, row: Arc<Record>) {
             if data.paused {
                 continue;
             }
+            let was = data.state();
             match sample {
                 Ok(snapshot) => {
                     for (i, (hook, edge)) in row.spec.hooks.iter().zip(&mut data.edges).enumerate()
@@ -649,8 +682,14 @@ async fn run(store: Weak<Monitors>, row: Arc<Record>) {
                 .interval_secs
                 .saturating_mul(1 << data.failures.min(4))
                 .min(3600);
-            (ended, delay)
+            (ended, delay, was, data.state())
         };
+        if was != is {
+            manager.post(
+                format!("monitor {} ({}) is now {is}", row.id, clean(&row.spec.name)),
+                false,
+            );
+        }
         for i in ready {
             let snapshot = row.data.lock().unwrap().snapshot.clone();
             if let Some(snapshot) = snapshot
