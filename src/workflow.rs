@@ -8,9 +8,9 @@
 //! that declares `output: json` is held to answering with one object, and the steps
 //! after it read its fields and gate themselves on them (`when`). A fan-out answers with
 //! one object per item, which the steps after it read as one array of them
-//! (`{{steps.<id>.items}}`) rather than as fields. One that declares an `output_contract`
-//! hands its object in through `submit_result`, which checks it against the schema while
-//! the child can still correct it.
+//! (`{{steps.<id>.items}}`) rather than as fields. A step that declares an
+//! `output_contract` hands its object in through `submit_result`, which checks it against
+//! the schema while the child can still correct it.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
