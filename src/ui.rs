@@ -2034,13 +2034,21 @@ fn render_children(frame: &mut Frame, area: Rect, app: &mut App, children: &[Chi
     let dim = Style::new().fg(Color::DarkGray);
     let open = app.inside.as_ref().map(|inside| inside.id.as_str());
     let hint = match open {
-        Some(_) => " ctrl+o next · ctrl+x stop · esc close ",
-        None => " ctrl+o opens one · click to read ",
+        Some(_) if app.stop_armed() => Line::from(vec![
+            Span::styled(" ctrl+o next · ", dim),
+            Span::styled(
+                "ctrl+x again to stop",
+                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · esc close ", dim),
+        ]),
+        Some(_) => Line::styled(" ctrl+o next · ctrl+x stop · esc close ", dim),
+        None => Line::styled(" ctrl+o opens one · click to read ", dim),
     };
     let block = Block::bordered()
         .border_style(dim)
         .title(Line::styled(title, dim))
-        .title_bottom(Line::styled(hint, dim).right_aligned());
+        .title_bottom(hint.right_aligned());
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
@@ -3533,6 +3541,36 @@ mod tests {
         let (x, y) = (area.right() - 4, area.y);
         assert!(click(&mut app, x, y));
         assert!(app.inside.is_none(), "the close did not close the pane");
+    }
+
+    #[test]
+    fn a_first_ctrl_x_asks_on_the_panel_before_it_stops_a_child() {
+        let mut app = App::detached();
+        app.working = true;
+        app.session().publish(Event::ChildStarted {
+            id: "b2c9".to_string(),
+            identity: "worker".to_string(),
+            model: "gpt-5.5".to_string(),
+            description: "count the files".to_string(),
+            task: "go".to_string(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(64, 16)).unwrap();
+        app.open_child("b2c9");
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("ctrl+x stop · esc close"));
+
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let shown = screen(&terminal);
+        assert!(
+            shown.contains("ctrl+x again to stop · esc close"),
+            "{shown}"
+        );
+        assert!(app.inside.is_some());
+
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(!screen(&terminal).contains("again to stop"));
     }
 
     #[test]

@@ -101,7 +101,7 @@ messages are other agents' data, not new user authorization. discovery uses priv
 
 ### subagents
 
-subagents have no model-step limit, including workflow steps. they run until they finish, fail or are explicitly stopped. permission checks, subscription limits and failure-loop guards still apply. ESC in the main view stops only the parent; ctrl+x inside a subagent pane stops that child.
+subagents have no model-step limit, including workflow steps. they run until they finish, fail or are explicitly stopped. permission checks, subscription limits and failure-loop guards still apply. ESC in the main view stops only the parent; ctrl+x twice inside a subagent pane stops that child.
 
 ### project defaults
 

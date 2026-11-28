@@ -374,6 +374,8 @@ pub struct App {
     pub quit: bool,
     /// When a first quit key was pressed; a second one within `QUIT_WINDOW` quits.
     quit_armed: Option<Instant>,
+    /// The child a first ctrl+x was pressed on; a second one within `STOP_WINDOW` stops it.
+    stop_armed: Option<(String, Instant)>,
     /// The draft ctrl+c last cleared, which ctrl+z puts back.
     cleared: Option<String>,
     /// `ctrl+g` asked for the draft in the user's editor; the loop that owns the
@@ -387,6 +389,7 @@ pub struct App {
 }
 
 const QUIT_WINDOW: Duration = Duration::from_secs(1);
+const STOP_WINDOW: Duration = Duration::from_secs(3);
 
 /// The commands that act on the served session through its routes, or only on this view.
 const ATTACHED: &[&str] = &[
@@ -564,6 +567,7 @@ impl App {
             designing: None,
             quit: false,
             quit_armed: None,
+            stop_armed: None,
             cleared: None,
             editing: false,
             clear_pending: false,
@@ -582,6 +586,8 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // Any other key disarms a pending stop.
+        let stop_armed = self.stop_armed.take();
         if key.code == KeyCode::F(3) && key.modifiers.is_empty() {
             self.minimise();
             return;
@@ -801,11 +807,15 @@ impl App {
             // Inside a pane, the child alone; ctrl+c still stops everything.
             KeyCode::Char('x') if ctrl && self.inside.is_some() => {
                 let id = self.inside.as_ref().map(|inside| inside.id.clone());
-                if let Some(id) = id
-                    && !self.session.interrupt_child(&id)
-                {
-                    self.entries()
-                        .push(Entry::Error("that subagent has finished".to_string()));
+                if let Some(id) = id {
+                    let again = stop_armed
+                        .is_some_and(|(at, when)| at == id && when.elapsed() <= STOP_WINDOW);
+                    if !again {
+                        self.stop_armed = Some((id, Instant::now()));
+                    } else if !self.session.interrupt_child(&id) {
+                        self.entries()
+                            .push(Entry::Error("that subagent has finished".to_string()));
+                    }
                 }
             }
             // Terminals send ctrl+space as NUL, which reads as ctrl+space or ctrl+@.
@@ -3317,6 +3327,13 @@ ctx, the token totals, the cache rate, cache alerts, the rate limits and the hin
         }
     }
 
+    /// Whether a second ctrl+x now would stop the open child.
+    pub fn stop_armed(&self) -> bool {
+        self.stop_armed.as_ref().is_some_and(|(id, when)| {
+            self.inside.as_ref().is_some_and(|open| &open.id == id) && when.elapsed() <= STOP_WINDOW
+        })
+    }
+
     /// Go back to the session's transcript.
     pub fn leave_child(&mut self) {
         self.inside = None;
@@ -4108,15 +4125,93 @@ mod tests {
 
         app.open_child("a1");
         app.on_key(ctrl_x());
+        assert!(app.stop_armed(), "the first press only asks");
+        assert!(!a.load(std::sync::atomic::Ordering::Relaxed));
+        app.on_key(ctrl_x());
         assert!(a.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!b.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!app.stop_armed());
 
         drop(a);
+        app.on_key(ctrl_x());
         app.on_key(ctrl_x());
         assert!(matches!(
             app.entries().list.last(),
             Some(Entry::Error(t)) if t == "that subagent has finished"
         ));
+    }
+
+    #[test]
+    fn a_pending_ctrl_x_lapses_with_another_key_or_time() {
+        let cancel = Arc::new(crate::agent::Cancel::default());
+        let (tx_user, _) = tokio::sync::mpsc::channel(1);
+        let (tx_control, _) = tokio::sync::mpsc::channel(1);
+        let mut app = App::new(Session::new(
+            "m".to_string(),
+            "medium".to_string(),
+            "general".to_string(),
+            tx_user,
+            tx_control,
+            Arc::clone(&cancel),
+            Arc::default(),
+            None,
+        ));
+        app.session().publish(Event::ChildStarted {
+            id: "a1".to_string(),
+            identity: "worker".to_string(),
+            model: "gpt-5.5".to_string(),
+            description: "read the docs".to_string(),
+            task: "go".to_string(),
+        });
+        let a = cancel.child("a1");
+        let ctrl_x = || key(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        app.open_child("a1");
+
+        app.on_key(ctrl_x());
+        app.on_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert!(!app.stop_armed(), "another key disarms");
+        app.on_key(ctrl_x());
+        assert!(!a.load(std::sync::atomic::Ordering::Relaxed));
+
+        app.stop_armed = Some(("a1".to_string(), Instant::now() - STOP_WINDOW * 2));
+        assert!(!app.stop_armed());
+        app.on_key(ctrl_x());
+        assert!(
+            !a.load(std::sync::atomic::Ordering::Relaxed),
+            "too late to confirm"
+        );
+        assert!(app.stop_armed(), "it asks again");
+        app.on_key(ctrl_x());
+        assert!(a.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn attached_ctrl_x_asks_before_it_sends_the_stop() {
+        let mut app = App::detached();
+        let (tx, mut actions) = tokio::sync::mpsc::unbounded_channel();
+        app.session.attach(Arc::new(crate::session::Link::new(
+            "http://127.0.0.1:7878".to_string(),
+            tx,
+            Box::new(|_| Box::pin(async { Err("offline".to_string()) })),
+        )));
+        app.session.mirror(Event::ChildStarted {
+            id: "a1".to_string(),
+            identity: "worker".to_string(),
+            model: "gpt-5.5".to_string(),
+            description: "read the docs".to_string(),
+            task: "go".to_string(),
+        });
+        app.open_child("a1");
+        let ctrl_x = || key(KeyCode::Char('x'), KeyModifiers::CONTROL);
+
+        app.on_key(ctrl_x());
+        assert!(app.stop_armed());
+        assert!(actions.try_recv().is_err(), "the first press sends nothing");
+        app.on_key(ctrl_x());
+        assert_eq!(
+            actions.try_recv(),
+            Ok(crate::session::Action::InterruptChild("a1".to_string()))
+        );
     }
 
     #[test]
