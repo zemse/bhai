@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::read::Seen;
 use super::{BoxFuture, Tool, string_arg};
 
 pub const NAME: &str = "apply_patch";
@@ -44,7 +45,11 @@ eof_line: "*** End of File" LF
 %import common.LF
 "#;
 
-pub struct ApplyPatch;
+#[derive(Default)]
+pub struct ApplyPatch {
+    /// Stamped after a patch, so an `edit` that follows needs no `read` between.
+    pub seen: Seen,
+}
 
 #[derive(Debug, PartialEq)]
 enum Hunk {
@@ -145,7 +150,7 @@ impl Tool for ApplyPatch {
                 Ok(cwd) => cwd,
                 Err(e) => return (format!("Could not read the working directory: {e}"), false),
             };
-            match input(args).and_then(|input| apply(input, &cwd)) {
+            match input(args).and_then(|input| apply(input, &cwd, &self.seen)) {
                 Ok(output) => (output, true),
                 Err(e) => (format!("The patch was not applied: {e}"), false),
             }
@@ -588,7 +593,7 @@ function or class, until they match one.",
 }
 
 /// Plan the patch, write it, and say what changed.
-fn apply(input: &str, cwd: &Path) -> Result<String, String> {
+fn apply(input: &str, cwd: &Path, seen: &Seen) -> Result<String, String> {
     let hunks = parse(input)?;
     let changes = plan(&hunks, cwd, &|path| {
         if !std::fs::metadata(path)?.is_file() {
@@ -597,6 +602,9 @@ fn apply(input: &str, cwd: &Path) -> Result<String, String> {
         std::fs::read_to_string(path)
     })?;
     commit(&changes)?;
+    for change in changes.iter().filter(|c| c.after.is_some()) {
+        seen.record(&change.path);
+    }
     let summary = summary(&hunks, |raw| {
         let path = resolve(cwd, raw);
         changes
@@ -739,12 +747,12 @@ mod tests {
     }
 
     fn run(dir: &Path, body: &str) -> Result<String, String> {
-        apply(&patch(body), dir)
+        apply(&patch(body), dir, &Seen::default())
     }
 
     #[test]
     fn the_schema_is_a_custom_tool_with_the_lark_grammar() {
-        let schema = ApplyPatch.schema();
+        let schema = ApplyPatch::default().schema();
         assert_eq!(schema["type"], "custom");
         assert_eq!(schema["name"], NAME);
         assert_eq!(schema["format"]["syntax"], "lark");

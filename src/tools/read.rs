@@ -1,7 +1,10 @@
 //! Read a file as numbered lines. Needs no approval.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
@@ -16,7 +19,56 @@ const DEFAULT_LIMIT: usize = 2000;
 /// there, which on a file of a few hundred lines is a hole in an ordinary read.
 const BUDGET: usize = MAX_OUTPUT - 1024;
 
-pub struct Read;
+#[derive(Default)]
+pub struct Read {
+    pub seen: Seen,
+}
+
+/// Each file's modification time and length as the model last saw it, through `read` or
+/// its own `write`, `edit` and `apply_patch`. Shared by one registry's file tools, and keyed
+/// by the file a path names once its links are followed.
+#[derive(Clone, Default)]
+pub struct Seen(Arc<Mutex<HashMap<PathBuf, Stamp>>>);
+
+type Stamp = (Option<SystemTime>, u64);
+
+fn stamp(meta: &std::fs::Metadata) -> Stamp {
+    (meta.modified().ok(), meta.len())
+}
+
+fn key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+impl Seen {
+    /// Remembers `path` as it is on disk now.
+    pub fn record(&self, path: &Path) {
+        if let Ok(meta) = std::fs::metadata(path) {
+            self.record_meta(path, &meta);
+        }
+    }
+
+    fn record_meta(&self, path: &Path, meta: &std::fs::Metadata) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(key(path), stamp(meta));
+    }
+
+    /// An error when `path` changed on disk since it was last seen. A file never seen
+    /// passes, and so does one that is gone, which the edit itself reports.
+    pub fn check(&self, path: &Path) -> Result<(), String> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(seen) = map.get(&key(path)) else {
+            return Ok(());
+        };
+        match std::fs::metadata(path) {
+            Ok(meta) if stamp(&meta) != *seen => Err(format!(
+                "{} changed on disk since it was last read. Read it again before editing.",
+                path.display()
+            )),
+            _ => Ok(()),
+        }
+    }
+}
 
 impl Tool for Read {
     fn name(&self) -> &str {
@@ -74,7 +126,7 @@ impl Tool for Read {
         Box::pin(async move {
             let result = path_arg(args).and_then(|path| {
                 let (offset, limit) = range(args)?;
-                read(path, offset, limit.unwrap_or(DEFAULT_LIMIT))
+                read(path, offset, limit.unwrap_or(DEFAULT_LIMIT), &self.seen)
             });
             match result {
                 Ok(output) => (truncate(&crate::redact::apply(&output)), true),
@@ -97,7 +149,7 @@ fn range(args: &Value) -> Result<(usize, Option<usize>), String> {
     Ok((number("offset")?.unwrap_or(1), number("limit")?))
 }
 
-fn read(path: &Path, offset: usize, limit: usize) -> Result<String, String> {
+fn read(path: &Path, offset: usize, limit: usize, seen: &Seen) -> Result<String, String> {
     let fail = |e: &dyn std::fmt::Display| format!("Could not read {}: {e}", path.display());
     let meta = std::fs::metadata(path).map_err(|e| fail(&e))?;
     // A directory is not a file to read, and a fifo or `/dev/zero` never ends.
@@ -105,6 +157,8 @@ fn read(path: &Path, offset: usize, limit: usize) -> Result<String, String> {
         return Err(format!("{} is not a regular file.", path.display()));
     }
     let mut file = BufReader::new(std::fs::File::open(path).map_err(|e| fail(&e))?);
+    // Stamped before the read, so a write racing it leaves a stale stamp, never a fresh one.
+    seen.record_meta(path, &meta);
 
     // The last line of the window. Saturating: the model may send any positive u64, and
     // `offset - 1 + limit` overflows on one large enough.
@@ -162,13 +216,13 @@ mod tests {
 
     #[test]
     fn returns_numbered_lines() {
-        let out = read(&file(3), 1, DEFAULT_LIMIT).unwrap();
+        let out = read(&file(3), 1, DEFAULT_LIMIT, &Seen::default()).unwrap();
         assert_eq!(out, "     1\tline 1\n     2\tline 2\n     3\tline 3\n");
     }
 
     #[test]
     fn offset_and_limit_select_a_window() {
-        let out = read(&file(10), 4, 2).unwrap();
+        let out = read(&file(10), 4, 2, &Seen::default()).unwrap();
         assert!(out.starts_with("     4\tline 4\n     5\tline 5\n"), "{out}");
         assert!(!out.contains("line 6"), "{out}");
         assert!(
@@ -179,7 +233,7 @@ mod tests {
 
     #[test]
     fn offset_past_the_end_is_an_error() {
-        let err = read(&file(2), 5, 1).unwrap_err();
+        let err = read(&file(2), 5, 1, &Seen::default()).unwrap_err();
         assert!(err.contains("has 2 lines"), "{err}");
     }
 
@@ -187,7 +241,7 @@ mod tests {
     /// naming a line that is not in it, so the budget stops at a real last line.
     #[test]
     fn a_window_too_big_to_return_stops_at_a_line_the_footer_names() {
-        let out = read(&file(2000), 1, DEFAULT_LIMIT).unwrap();
+        let out = read(&file(2000), 1, DEFAULT_LIMIT, &Seen::default()).unwrap();
         assert!(out.len() <= MAX_OUTPUT, "{}", out.len());
         let footer = out.lines().last().unwrap();
         let last = out
@@ -212,14 +266,14 @@ mod tests {
 
     #[test]
     fn a_limit_that_would_overflow_the_last_line_is_still_a_window() {
-        let out = read(&file(3), 2, usize::MAX).unwrap();
+        let out = read(&file(3), 2, usize::MAX, &Seen::default()).unwrap();
         assert_eq!(out, "     2\tline 2\n     3\tline 3\n");
     }
 
     #[test]
     fn what_is_not_a_regular_file_is_refused() {
         let dir = super::super::temp_dir();
-        let err = read(&dir, 1, DEFAULT_LIMIT).unwrap_err();
+        let err = read(&dir, 1, DEFAULT_LIMIT, &Seen::default()).unwrap_err();
         assert!(err.ends_with("is not a regular file."), "{err}");
     }
 
@@ -235,7 +289,9 @@ mod tests {
         crate::redact::register("read-test-secret-value");
         let path = super::super::temp_dir().join("secret.txt");
         std::fs::write(&path, "key=read-test-secret-value\n").unwrap();
-        let (out, ok) = Read.execute(&json!({"path": path.to_str().unwrap()})).await;
+        let (out, ok) = Read::default()
+            .execute(&json!({"path": path.to_str().unwrap()}))
+            .await;
         assert!(ok, "{out}");
         assert!(out.contains("key=[REDACTED]"), "{out}");
         assert!(!out.contains("read-test-secret-value"), "{out}");
@@ -245,7 +301,7 @@ mod tests {
     async fn a_missing_file_fails() {
         let path = super::super::temp_dir().join("missing");
         let args = json!({"path": path.to_str().unwrap()});
-        let (out, ok) = Read.execute(&args).await;
+        let (out, ok) = Read::default().execute(&args).await;
         assert!(!ok);
         assert!(out.contains("Could not read"), "{out}");
     }

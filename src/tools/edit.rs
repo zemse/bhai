@@ -1,15 +1,20 @@
 //! Replace text in a file, after permission-policy approval. Tries an exact match first, then a
-//! unique match that ignores indentation and trailing whitespace on each line.
+//! unique match that ignores indentation and trailing whitespace on each line. A file
+//! changed on disk since the model last read it is refused.
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::read::Seen;
 use super::{BoxFuture, Tool, path_arg, string_arg};
 
 pub const NAME: &str = "edit";
 
-pub struct Edit;
+#[derive(Default)]
+pub struct Edit {
+    pub seen: Seen,
+}
 
 struct Args<'a> {
     path: &'a Path,
@@ -86,7 +91,7 @@ impl Tool for Edit {
 
     fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, (String, bool)> {
         Box::pin(async move {
-            match parse(args).and_then(|args| edit_file(&args)) {
+            match parse(args).and_then(|args| edit_file(&args, &self.seen)) {
                 Ok(output) => (output, true),
                 Err(e) => (e, false),
             }
@@ -118,13 +123,15 @@ fn parse(args: &Value) -> Result<Args<'_>, String> {
     })
 }
 
-fn edit_file(args: &Args) -> Result<String, String> {
+fn edit_file(args: &Args, seen: &Seen) -> Result<String, String> {
     let path = args.path;
+    seen.check(path)?;
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let (updated, note) = apply(&content, args.old, args.new, args.replace_all)?;
     super::patch::replace(path, &updated)
         .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    seen.record(path);
     Ok(format!("Edited {}: {note}.", path.display()))
 }
 
@@ -258,7 +265,7 @@ mod tests {
             "new_string": "bhai",
         });
         let args = parse(&args).unwrap();
-        edit_file(&args).unwrap();
+        edit_file(&args, &Seen::default()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello bhai\n");
     }
 
@@ -273,13 +280,92 @@ mod tests {
         let link = dir.join("link.sh");
         std::os::unix::fs::symlink(&script, &link).unwrap();
         let args = json!({"path": link, "old_string": "a", "new_string": "b"});
-        edit_file(&parse(&args).unwrap()).unwrap();
+        edit_file(&parse(&args).unwrap(), &Seen::default()).unwrap();
         assert_eq!(std::fs::read_to_string(&script).unwrap(), "echo b\n");
         let mode = std::fs::metadata(&script).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
         assert!(link.symlink_metadata().unwrap().is_symlink());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_file_changed_since_it_was_read() {
+        let path = super::super::temp_dir().join("s.rs");
+        std::fs::write(&path, "one\n").unwrap();
+        let seen = Seen::default();
+        let read = super::super::read::Read { seen: seen.clone() };
+        let edit = Edit { seen };
+        let (_, ok) = read.execute(&json!({"path": path})).await;
+        assert!(ok);
+
+        let args =
+            |old: &str, new: &str| json!({"path": path, "old_string": old, "new_string": new});
+        // Its own edit keeps the stamp current, so a second edit needs no read between.
+        let (out, ok) = edit.execute(&args("one", "two")).await;
+        assert!(ok, "{out}");
+        let (out, ok) = edit.execute(&args("two", "three")).await;
+        assert!(ok, "{out}");
+
+        std::fs::write(&path, "three\nfour\n").unwrap();
+        let (out, ok) = edit.execute(&args("four", "five")).await;
+        assert!(!ok);
+        assert!(
+            out.contains("changed on disk since it was last read"),
+            "{out}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "three\nfour\n");
+
+        let (_, ok) = read.execute(&json!({"path": path})).await;
+        assert!(ok);
+        let (out, ok) = edit.execute(&args("four", "five")).await;
+        assert!(ok, "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_patch_keeps_the_stamp_and_a_link_names_the_same_file() {
+        let dir = super::super::temp_dir();
+        let path = dir.join("t.rs");
+        std::fs::write(&path, "one\n").unwrap();
+        let link = dir.join("l.rs");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let seen = Seen::default();
+        let read = super::super::read::Read { seen: seen.clone() };
+        let patch = super::super::patch::ApplyPatch { seen: seen.clone() };
+        let edit = Edit { seen };
+        let (_, ok) = read.execute(&json!({"path": link})).await;
+        assert!(ok);
+
+        let input = format!(
+            "*** Begin Patch\n*** Update File: {}\n-one\n+two\n*** End Patch\n",
+            path.display()
+        );
+        let (out, ok) = patch.execute(&json!({"input": input})).await;
+        assert!(ok, "{out}");
+        let args = json!({"path": link, "old_string": "two", "new_string": "three"});
+        let (out, ok) = edit.execute(&args).await;
+        assert!(ok, "{out}");
+
+        std::fs::write(&path, "four\n").unwrap();
+        let args = json!({"path": link, "old_string": "four", "new_string": "five"});
+        let (out, ok) = edit.execute(&args).await;
+        assert!(!ok, "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_never_read_is_not_checked() {
+        let dir = super::super::temp_dir();
+        let path = dir.join("n.rs");
+        std::fs::write(&path, "a\n").unwrap();
+        let other = dir.join("other.rs");
+        std::fs::write(&other, "x\n").unwrap();
+        let seen = Seen::default();
+        seen.record(&other);
+        let args = json!({"path": path, "old_string": "a", "new_string": "b"});
+        edit_file(&parse(&args).unwrap(), &seen).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
     }
 
     #[test]
@@ -292,7 +378,7 @@ mod tests {
             "new_string": "2",
         });
         assert_eq!(
-            Edit.preview(&args).unwrap(),
+            Edit::default().preview(&args).unwrap(),
             "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
@@ -302,14 +388,14 @@ mod tests {
             "old_string": "four",
             "new_string": "4",
         });
-        assert_eq!(Edit.preview(&missing), None);
+        assert_eq!(Edit::default().preview(&missing), None);
     }
 
     #[cfg(unix)]
     #[test]
     fn previews_nothing_for_a_path_that_is_not_a_regular_file() {
         let args = json!({"path": "/dev/zero", "old_string": "\0", "new_string": "a"});
-        assert_eq!(Edit.preview(&args), None);
+        assert_eq!(Edit::default().preview(&args), None);
     }
 
     #[test]
@@ -321,10 +407,15 @@ mod tests {
             "replace_all": true,
         });
         assert_eq!(
-            Edit.describe(&args).unwrap(),
+            Edit::default().describe(&args).unwrap(),
             "edit /tmp/f.rs (2 lines -> 1 lines, all matches)"
         );
         let relative = json!({"path": "f.rs", "old_string": "a", "new_string": "b"});
-        assert!(Edit.describe(&relative).unwrap_err().contains("absolute"));
+        assert!(
+            Edit::default()
+                .describe(&relative)
+                .unwrap_err()
+                .contains("absolute")
+        );
     }
 }

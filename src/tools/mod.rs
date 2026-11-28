@@ -341,13 +341,14 @@ impl Registry {
 
     /// Every built-in tool, including `register_skills` for startup and on-demand repo skills.
     pub fn new(skills: Vec<crate::skills::Skill>) -> Self {
+        let seen = read::Seen::default();
         let mut tools: Vec<Box<dyn Tool>> = vec![
             Box::new(bash::Bash),
             Box::new(aws_instance::AwsInstance::default()),
-            Box::new(read::Read),
-            Box::new(write::Write),
-            Box::new(edit::Edit),
-            Box::new(patch::ApplyPatch),
+            Box::new(read::Read { seen: seen.clone() }),
+            Box::new(write::Write { seen: seen.clone() }),
+            Box::new(edit::Edit { seen: seen.clone() }),
+            Box::new(patch::ApplyPatch { seen }),
             Box::new(view_image::ViewImage),
             Box::new(stdin::WriteStdin),
             Box::new(fetch::Fetch::default()),
