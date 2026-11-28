@@ -967,6 +967,8 @@ async fn attach(
     );
     let signals = shutdown::take_ending(false);
     let events = session.subscribe();
+    // The served session's, which `run` puts in front of the view.
+    let skills = session.skills();
     let result = run(
         terminal,
         modes,
@@ -975,7 +977,7 @@ async fn attach(
         events,
         None,
         notices,
-        Vec::new(),
+        skills,
         None,
         None,
         &[],
