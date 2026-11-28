@@ -1347,6 +1347,8 @@ pub(crate) async fn run_configured(
                     }
                     Control::Private(privacy) => {
                         crate::privacy::set(Arc::clone(&privacy));
+                        // Kept sessions write on between polls, into a directory about to go.
+                        tools::bash::close_spills(&session_id);
                         drop_fork(&mut fork, &tx);
                         namer = None;
                         if let Some(task) = title_task.take() { task.abort(); let _ = task.await; }

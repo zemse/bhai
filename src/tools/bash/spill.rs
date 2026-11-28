@@ -124,15 +124,25 @@ impl Spill {
         self.file = None;
     }
 
+    /// The directory the file goes in.
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Remove the file and keep every later result inline.
+    pub(super) fn close(&mut self) {
+        if let Some((path, _)) = self.file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        self.stop();
+    }
+
     /// The output since the last take, when it is long enough to be summarised and is
-    /// saved. `private` removes the file and keeps every later result inline.
+    /// saved. `private` closes it.
     pub(super) fn take(&mut self, private: bool) -> Option<Portion> {
         let (start, before) = std::mem::replace(&mut self.mark, (self.total, self.newlines));
         if private {
-            if let Some((path, _)) = self.file.take() {
-                let _ = std::fs::remove_file(path);
-            }
-            self.stop();
+            self.close();
             return None;
         }
         if self.off || self.total - start <= SPILL_AT {
@@ -150,6 +160,43 @@ impl Spill {
             ring: [front, back].concat(),
         })
     }
+}
+
+/// Bytes of one terminal line held before it is cleaned without its newline.
+const SCREEN_LINE: usize = 16 * 1024;
+
+/// Terminal output as plain lines, for a file `sed` and `rg` can read. A line is cleaned
+/// once its newline arrives, since a carriage return can redraw it until then.
+#[derive(Default)]
+pub(super) struct Screen {
+    line: Vec<u8>,
+}
+
+impl Screen {
+    /// The plain text of the lines `bytes` completes.
+    pub(super) fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.line.extend_from_slice(bytes);
+        let end = match self.line.iter().rposition(|&b| b == b'\n') {
+            Some(at) => at + 1,
+            // A character the cut would split waits for the rest of it.
+            None if self.line.len() > SCREEN_LINE => match std::str::from_utf8(&self.line) {
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                _ => self.line.len(),
+            },
+            None => return Vec::new(),
+        };
+        let rest = self.line.split_off(end);
+        clean(&std::mem::replace(&mut self.line, rest))
+    }
+
+    /// The plain text of what is left, at the end of the output.
+    pub(super) fn finish(&mut self) -> Vec<u8> {
+        clean(&std::mem::take(&mut self.line))
+    }
+}
+
+fn clean(bytes: &[u8]) -> Vec<u8> {
+    super::plain(&String::from_utf8_lossy(bytes)).into_bytes()
 }
 
 /// A new output file in `dir`, readable only by the user, the oldest ones past
@@ -425,6 +472,18 @@ mod tests {
                 false => format!("   Compiling crate-{n} v0.1.0 (/some/fairly/long/path)\n"),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_terminal_line_is_cleaned_once_it_is_whole() {
+        let mut screen = Screen::default();
+        assert_eq!(screen.push(b"\x1b[1m50%\r"), b"");
+        assert_eq!(screen.push(b"done\x1b[0m\nnext \xc3"), b"done\n");
+        assert_eq!(screen.push(b"\xa9"), b"");
+        assert_eq!(screen.finish(), "next \u{e9}".as_bytes());
+        let long = vec![b'x'; SCREEN_LINE];
+        assert_eq!(screen.push(&[&long[..], b"\xc3"].concat()), long);
+        assert_eq!(screen.finish(), b"\xef\xbf\xbd");
     }
 
     #[test]

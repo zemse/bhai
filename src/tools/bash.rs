@@ -542,7 +542,7 @@ struct Shared {
     /// Release a polling wait so the user's stop can acquire the proc.
     stopping: bool,
     /// Everything both streams printed, redacted, for a result too long to show whole;
-    /// `None` without a session to save it in, in private mode, and on a terminal.
+    /// `None` without a session to save it in, and in private mode.
     spill: Option<spill::Spill>,
 }
 
@@ -672,7 +672,7 @@ impl Proc {
             .env("BHAI_SCRATCH_DIR", &scratch)
             .env("TMPDIR", &scratch);
             // A captured command already saves all of it.
-            if !tty && capture.is_none() && !crate::privacy::active() {
+            if capture.is_none() && !crate::privacy::active() {
                 spill = Some(spill::Spill::new(scratch.join(spill::OUTPUT)));
             }
         }
@@ -736,6 +736,7 @@ impl Proc {
                 read_into(
                     pipe,
                     err,
+                    tty,
                     Arc::clone(&shared),
                     Arc::clone(&closed),
                     capture.clone(),
@@ -840,6 +841,7 @@ impl Proc {
 fn read_into(
     mut pipe: Pipe,
     stderr: bool,
+    tty: bool,
     shared: Arc<Mutex<Shared>>,
     closed: Arc<Notify>,
     capture: Option<Capture>,
@@ -854,15 +856,17 @@ fn read_into(
             .unwrap_or_else(|e| e.into_inner())
             .spill
             .is_some();
+        // Saved from a terminal as the text it shows, cleaned before it is redacted as
+        // [`Kept::text`] does.
+        let mut screen = (tty && spilling).then(spill::Screen::default);
         let mut capture = capture;
         loop {
             let n = pipe.read(&mut buf).await.unwrap_or(0);
-            let text = (capturing || spilling).then(|| {
-                if n == 0 {
-                    redactor.finish()
-                } else {
-                    redactor.push(&buf[..n])
-                }
+            let text = (capturing || spilling).then(|| match (n, &mut screen) {
+                (0, Some(screen)) => redactor.push(&screen.finish()) + &redactor.finish(),
+                (0, None) => redactor.finish(),
+                (_, Some(screen)) => redactor.push(&screen.push(&buf[..n])),
+                (_, None) => redactor.push(&buf[..n]),
             });
             let bytes = match capturing {
                 true => text.as_deref().map(str::as_bytes).unwrap_or_default(),
@@ -1481,6 +1485,35 @@ pub fn stop(id: u32) -> bool {
     true
 }
 
+/// Close and remove the output files of the sessions conversation `session` and its
+/// children keep, when it turns private: their later results stay inline.
+pub fn close_spills(session: &str) {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let own = crate::sessions::state_dir(&cwd, session);
+    // A child's conversation id, and so its state directory, is the session's and a suffix.
+    let child = format!("{session}-");
+    let owned = |dir: &std::path::Path| {
+        let Some(state) = dir.parent().and_then(std::path::Path::parent) else {
+            return false;
+        };
+        state.parent() == own.parent()
+            && state.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name == session || name.starts_with(&child)
+            })
+    };
+    for live in sessions().live.values() {
+        let mut shared = live.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(spill) = &mut shared.spill
+            && owned(spill.dir())
+        {
+            spill.close();
+        }
+    }
+}
+
 /// Kill every session, when bhai exits: a session's process group is its own, so
 /// nothing else would end a dev server left running.
 pub fn kill_all() {
@@ -1862,6 +1895,50 @@ mod tests {
         assert!(!result.contains("is saved in"), "{result}");
         assert!(!dir.exists());
         std::fs::remove_dir_all(dir.ancestors().nth(2).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn long_terminal_output_is_saved_as_the_text_it_shows() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let live = Live {
+            conversation: Some(super::super::Conversation {
+                id: &id,
+                model: "test",
+                history: &[],
+                ..Default::default()
+            }),
+            ..quiet()
+        };
+        let command =
+            "for i in $(seq 1 1000); do printf '\\033[1mbold %s\\033[0m\\rline %s\\n' $i $i; done";
+        let result = start(command, None, YIELD, true, live).await;
+        assert_eq!(outcome(&result), Some(Outcome::Succeeded), "{result}");
+        let saved = std::fs::read_to_string(saved_path(&result)).unwrap();
+        assert_eq!(saved.lines().count(), 1000, "{saved}");
+        assert_eq!(saved.lines().nth(499), Some("line 500"));
+        assert!(!saved.contains('\u{1b}') && !saved.contains('\r'));
+        assert!(result.contains("\n1000: line 1000\n"), "{result}");
+        let cwd = std::env::current_dir().unwrap();
+        std::fs::remove_dir_all(crate::sessions::state_dir(&cwd, &id)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn turning_private_closes_a_kept_sessions_file_at_once() {
+        let command = "seq 1 2000; sleep 30";
+        let (result, dir) = in_session(command, Duration::from_millis(300)).await;
+        let id = session_id(&result);
+        let path = saved_path(&result);
+        assert!(path.exists(), "{result}");
+        let state = dir.ancestors().nth(2).unwrap();
+        let session = state.file_name().unwrap().to_string_lossy().into_owned();
+        // Another conversation's file stays.
+        close_spills(&uuid::Uuid::new_v4().to_string());
+        assert!(path.exists());
+        close_spills(&session);
+        assert!(!path.exists());
+        let result = write(id, "\u{3}", Duration::from_secs(5), quiet()).await;
+        assert!(!result.contains("is saved in"), "{result}");
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
