@@ -1975,6 +1975,12 @@ impl Session {
         self.policy.trusted()
     }
 
+    /// Run `write`, the user's own edit of a project file trust covers, keeping a trusted
+    /// project trusted across it.
+    pub fn keep_trust<T>(&self, write: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        self.policy.keep_trust(write)
+    }
+
     /// Run a command typed after `!` or `$`, with its output kept outside model context.
     pub fn shell(self: &Arc<Self>, command: &str, session_id: &str) {
         let _inner = self.lock();

@@ -31,6 +31,9 @@ use serde::Deserialize;
 use crate::compact::Limits;
 use crate::permissions::{Mode, Rule, Rules};
 
+/// The project file, under the working directory.
+pub const PROJECT: &str = ".bhai/config.toml";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// `~/.claude/CLAUDE.md`.
@@ -315,7 +318,7 @@ impl Config {
     /// Read the global file under `home` (if any), then the project file under `cwd`.
     pub fn load(home: Option<&Path>, cwd: &Path) -> Result<Self> {
         let mut config = Self::load_global(home)?;
-        config.apply_file(&cwd.join(".bhai/config.toml"), false)?;
+        config.apply_file(&cwd.join(PROJECT), false)?;
         Ok(config)
     }
 

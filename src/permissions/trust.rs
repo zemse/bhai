@@ -1,5 +1,6 @@
-//! Trust in the allow rules a repo supplies: `trust.json` in bhai's config directory maps
-//! each project root to a hash of the files those rules come from.
+//! Trust in what a repo supplies: `trust.json` in bhai's config directory maps each
+//! project root to a hash of the files trust gates, so a change to any of them, from a
+//! `git pull` as much as an edit, has to be trusted again.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,15 @@ const FILE: &str = "trust.json";
 
 /// The project files whose allow rules need trust.
 const SOURCES: [&str; 2] = [settings::LOCAL, settings::CLAUDE_LOCAL];
+
+/// Every project file trust gates: the allow rules, then `[bash] env` and `path`, then
+/// the hooks. `.mcp.json` servers are approved one by one in `~/.claude.json` instead.
+const COVERED: [&str; 4] = [
+    SOURCES[0],
+    SOURCES[1],
+    crate::config::PROJECT,
+    crate::hooks::PROJECT,
+];
 
 /// One project's entry in the trust store.
 #[derive(Debug, Clone)]
@@ -47,6 +57,15 @@ impl Trust {
         read(&self.store).is_ok_and(|entries| entries.get(&self.root) == Some(&snapshot.hash()))
     }
 
+    /// Whether the project was trusted with files other than those in `snapshot`.
+    pub fn changed(&self, snapshot: &Snapshot) -> bool {
+        read(&self.store).is_ok_and(|entries| {
+            entries
+                .get(&self.root)
+                .is_some_and(|hash| *hash != snapshot.hash())
+        })
+    }
+
     /// Record the files as they are now, and return what was recorded.
     pub fn trust(&self) -> Result<Snapshot> {
         let snapshot = self.snapshot();
@@ -66,7 +85,7 @@ impl Trust {
 
     /// The files as they are now, each read once.
     pub fn snapshot(&self) -> Snapshot {
-        let files = SOURCES.map(|source| std::fs::read(self.cwd.join(source)).ok());
+        let files = COVERED.map(|file| std::fs::read(self.cwd.join(file)).ok());
         Snapshot {
             cwd: self.cwd.clone(),
             claude: self.claude,
@@ -80,8 +99,8 @@ impl Trust {
 pub struct Snapshot {
     cwd: PathBuf,
     claude: bool,
-    /// Each of [`SOURCES`]; `None` if it could not be read.
-    files: [Option<Vec<u8>>; 2],
+    /// Each of [`COVERED`], [`SOURCES`] first; `None` if it could not be read.
+    files: [Option<Vec<u8>>; 4],
 }
 
 impl Snapshot {
@@ -94,6 +113,12 @@ impl Snapshot {
                     .map(move |rule| (source, rule))
             })
             .collect()
+    }
+
+    /// Whether the files give trust nothing to gate: no allow rules, no project config
+    /// and no hooks.
+    pub fn is_empty(&self) -> bool {
+        self.allow_rules().is_empty() && self.files[SOURCES.len()..].iter().all(Option::is_none)
     }
 
     /// The allow rules the files hold, parsed as startup loads them.
@@ -180,6 +205,29 @@ mod tests {
         assert!(trust.matches(&trust.snapshot()));
         assert!(trust.untrust().unwrap());
         assert!(!trust.matches(&trust.snapshot()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_change_to_any_covered_file_needs_trust_again() {
+        let dir = std::env::temp_dir().join(format!("bhai-trust-{}", uuid::Uuid::new_v4()));
+        let (config, repo) = (dir.join("config"), dir.join("repo"));
+        std::fs::create_dir_all(repo.join(".bhai")).unwrap();
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        let trust = Trust::new(&config, &repo);
+        assert!(!trust.changed(&trust.snapshot()));
+        for file in COVERED {
+            trust.trust().unwrap();
+            assert!(trust.matches(&trust.snapshot()));
+            // Reading the files again, unchanged, keeps the trust.
+            assert!(trust.matches(&trust.snapshot()));
+            assert!(!trust.changed(&trust.snapshot()));
+            std::fs::write(repo.join(file), "x").unwrap();
+            assert!(!trust.matches(&trust.snapshot()), "{file}");
+            assert!(trust.changed(&trust.snapshot()), "{file}");
+        }
+        trust.untrust().unwrap();
+        assert!(!trust.changed(&trust.snapshot()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

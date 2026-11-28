@@ -91,7 +91,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "trust",
         args: "",
-        help: "trust this project's settings files",
+        help: "trust this project's settings, config and hooks",
     },
     Command {
         name: "untrust",

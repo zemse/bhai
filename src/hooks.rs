@@ -12,6 +12,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const OUTPUT_LIMIT: u64 = 64 * 1024;
 
+/// The project's hook file, under the working directory.
+pub const PROJECT: &str = ".bhai/hooks.json";
+
 /// Lifecycle points understood by the hook configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub enum Event {
@@ -141,7 +144,7 @@ impl Hooks {
             paths.push(home.join(".config/bhai/hooks.json"));
         }
         if trusted {
-            paths.push(cwd.join(".bhai/hooks.json"));
+            paths.push(cwd.join(PROJECT));
         }
         let mut loaded = Self {
             settings: Vec::new(),

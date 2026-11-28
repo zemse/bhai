@@ -2830,7 +2830,13 @@ ctx, the token totals, the cache rate, cache alerts, the rate limits and the hin
         }
         let mut keys = vec![("model", Some(model))];
         keys.extend(effort.map(|e| ("effort", Some(e))));
-        if let Err(e) = crate::config::save(&path, &keys) {
+        let saved = match project {
+            true => self
+                .session
+                .keep_trust(|| crate::config::save(&path, &keys)),
+            false => crate::config::save(&path, &keys),
+        };
+        if let Err(e) = saved {
             self.note(Entry::Error(format!("could not save the default: {e:#}")));
             return;
         }

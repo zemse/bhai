@@ -451,10 +451,10 @@ impl Policy {
         }
         if let Some(store) = &self.store {
             // The user's own approvals keep a trusted project trusted, and make a
-            // project with no repo-supplied allow rules trusted.
+            // project that ships nothing trust gates trusted.
             let keep = self.trust.as_ref().filter(|t| {
                 let snapshot = t.snapshot();
-                t.matches(&snapshot) || snapshot.allow_rules().is_empty()
+                t.matches(&snapshot) || snapshot.is_empty()
             });
             settings::remember(store, text)?;
             if let Some(trust) = keep {
@@ -462,6 +462,20 @@ impl Policy {
             }
         }
         Ok(self.store.as_deref())
+    }
+
+    /// Run `write`, the user's own edit of a file trust covers, keeping a trusted project
+    /// trusted across it.
+    pub fn keep_trust<T>(&self, write: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let keep = self
+            .trust
+            .as_ref()
+            .filter(|t| self.trusted() && t.matches(&t.snapshot()));
+        let out = write()?;
+        if let Some(trust) = keep {
+            self.set_trusted(&trust.trust()?);
+        }
+        Ok(out)
     }
 
     /// Honour the repo-supplied allow rules as the files are now, for `/trust`.
@@ -496,12 +510,28 @@ impl Policy {
         })
     }
 
-    /// The startup notice when the repo ships allow rules that are not trusted.
+    /// The startup notice when the repo ships allow rules that are not trusted, or
+    /// changed what trust covers since it was trusted.
     pub fn trust_notice(&self) -> Option<String> {
-        let trust = self.trust.as_ref()?;
-        let count = trust.snapshot().allow_rules().len();
-        (count > 0 && !self.trusted())
-            .then(|| format!("this repo ships {count} allow rules; /trust to honour them"))
+        let trust = self.trust.as_ref().filter(|_| !self.trusted())?;
+        let snapshot = trust.snapshot();
+        if trust.changed(&snapshot) {
+            return Some(
+                "this project's settings, config or hooks changed since it was trusted, so \
+                 its allow rules, [bash] env and path, and hooks are off; /trust to honour \
+                 them as they are now"
+                    .to_string(),
+            );
+        }
+        let count = snapshot.allow_rules().len();
+        (count > 0).then(|| format!("this repo ships {count} allow rules; /trust to honour them"))
+    }
+
+    /// Whether the project was trusted, and has changed what trust covers since.
+    pub fn trust_changed(&self) -> bool {
+        self.trust
+            .as_ref()
+            .is_some_and(|trust| !self.trusted() && trust.changed(&trust.snapshot()))
     }
 
     /// Honour the repo-supplied allow rules, replacing the loaded ones with those in
@@ -2980,11 +3010,15 @@ mod tests {
         );
         let reloaded = repo_policy(&dir, &repo);
         assert!(!reloaded.trusted());
+        assert!(reloaded.trust_changed());
+        let notice = reloaded.trust_notice().unwrap();
+        assert!(notice.contains("changed since it was trusted"), "{notice}");
+        reloaded.untrust().unwrap();
+        assert!(!reloaded.trust_changed());
         assert_eq!(
             reloaded.trust_notice().unwrap(),
             "this repo ships 3 allow rules; /trust to honour them"
         );
-        reloaded.untrust().unwrap();
         policy.untrust().unwrap();
         assert_eq!(bash(&policy, "make all"), Decision::Ask);
         std::fs::remove_dir_all(dir).unwrap();
@@ -3061,6 +3095,51 @@ mod tests {
         policy.remember("Bash(ls)").unwrap();
         assert!(policy.trusted());
         assert!(repo_policy(&dir, &fresh).trusted());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn project_config_and_hooks_are_trusted_with_the_rules() {
+        let dir = std::env::temp_dir().join(format!("bhai-policy-{}", uuid::Uuid::new_v4()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".bhai")).unwrap();
+        let hooks = repo.join(crate::hooks::PROJECT);
+        std::fs::write(&hooks, r#"{"hooks": {}}"#).unwrap();
+
+        // Hooks with no allow rules: an approval does not vouch for them.
+        let policy = repo_policy(&dir, &repo);
+        policy.remember("Bash(ls)").unwrap();
+        assert!(!policy.trusted());
+        assert!(!policy.hook_roots().2);
+
+        policy.trust().unwrap();
+        assert!(policy.hook_roots().2);
+        // A pull that changes the project config untrusts it, and says why.
+        let config = repo.join(crate::config::PROJECT);
+        std::fs::write(&config, "[bash]\npath = [\"bin\"]\n").unwrap();
+        let reloaded = repo_policy(&dir, &repo);
+        assert!(!reloaded.trusted());
+        assert!(!reloaded.hook_roots().2);
+        assert!(
+            reloaded
+                .trust_notice()
+                .unwrap()
+                .contains("changed since it was trusted")
+        );
+
+        // The user's own edit through bhai keeps it trusted.
+        reloaded.trust().unwrap();
+        reloaded
+            .keep_trust(|| crate::config::save(&config, &[("model", Some("gpt-5"))]))
+            .unwrap();
+        assert!(reloaded.trusted());
+        assert!(repo_policy(&dir, &repo).trusted());
+        // An untrusted project stays untrusted across it.
+        reloaded.untrust().unwrap();
+        reloaded
+            .keep_trust(|| crate::config::save(&config, &[("model", Some("gpt-5.1"))]))
+            .unwrap();
+        assert!(!repo_policy(&dir, &repo).trusted());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -463,7 +463,7 @@ async fn command(
         rules: policy.repo_rules(),
         mode: policy.wanted(),
     });
-    if trust_gate.is_none() {
+    if trust_gate.is_none() || policy.trust_changed() {
         notices.extend(policy.trust_notice());
     }
     // Before the session starts, so the bash tool's description never changes under the
@@ -2258,7 +2258,7 @@ async fn run(
     app.config_path = std::env::var_os("HOME").map(|home| config::global_path(home.as_ref()));
     app.project_config_path = std::env::current_dir()
         .ok()
-        .map(|cwd| cwd.join(".bhai/config.toml"));
+        .map(|cwd| cwd.join(config::PROJECT));
     app.defaults = defaults;
     app.designer = designer;
     {
