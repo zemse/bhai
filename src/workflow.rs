@@ -53,6 +53,8 @@ const DEFAULT_FANOUT: u64 = 20;
 /// What `max_fanout` may be raised to. The budget is the real backstop, but a run
 /// still has a bound the definition cannot talk its way out of.
 const MAX_FANOUT: u64 = 100;
+/// What `retries` may be raised to. Each one is another child at a step's full cost.
+const MAX_RETRIES: u64 = 3;
 
 /// What a step does when it fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +107,9 @@ pub struct Step {
     pub effort: Option<String>,
     /// The schema its object must match, handed in through `submit_result`.
     pub contract: Option<Arc<Contract>>,
+    /// Launches after the first that a failed instance gets, from the step or else the
+    /// definition.
+    pub retries: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -195,6 +200,7 @@ pub fn parse(text: &str, source: &str) -> Result<Workflow> {
     let max_parallel = usize::try_from(number("max_parallel", 1)?.max(1))
         .context("`max_parallel` is too large")?;
     let max_fanout = number("max_fanout", DEFAULT_FANOUT)?.clamp(1, MAX_FANOUT);
+    let retries = number("retries", 0)?.min(MAX_RETRIES);
     let cache = match value("cache").as_deref() {
         None | Some("false") => false,
         Some("true") => true,
@@ -242,6 +248,13 @@ pub fn parse(text: &str, source: &str) -> Result<Workflow> {
             Some(text) => Some(condition(&text).with_context(|| format!("step `{id}`"))?),
             None => None,
         };
+        let retries = match value("retries") {
+            Some(text) => text
+                .parse::<u64>()
+                .with_context(|| format!("step `{id}` has a bad `retries` `{text}`"))?
+                .min(MAX_RETRIES),
+            None => retries,
+        };
         steps.push(Step {
             id,
             identity: value("identity").unwrap_or_else(|| identity::DEFAULT.to_string()),
@@ -254,6 +267,7 @@ pub fn parse(text: &str, source: &str) -> Result<Workflow> {
             model: value("model"),
             effort,
             contract,
+            retries: retries as usize,
         });
     }
     if steps.is_empty() {
@@ -664,6 +678,43 @@ pub enum Status {
     Skipped(String),
 }
 
+/// One child about to run for a task, and the key its answer is stored under.
+struct Launch {
+    task: usize,
+    /// The prompt as rendered, which the key is made from.
+    prompt: String,
+    /// What the child is sent: the prompt, and on a retry why the last answer failed.
+    sent: String,
+    key: Option<String>,
+    /// Earlier launches of this task, all of which failed.
+    tried: usize,
+}
+
+impl Launch {
+    fn new(task: usize, prompt: String, key: Option<String>) -> Self {
+        Self {
+            task,
+            sent: prompt.clone(),
+            prompt,
+            key,
+            tried: 0,
+        }
+    }
+
+    /// The launch after one that failed for `reason`. The child is a fresh one with no
+    /// memory of the last, so it is told what was wrong.
+    fn again(self, reason: &str) -> Self {
+        Self {
+            sent: format!(
+                "{}\n\nAn earlier attempt at this was refused: {reason}.",
+                self.prompt
+            ),
+            tried: self.tried + 1,
+            ..self
+        }
+    }
+}
+
 /// One launch: a whole step, or one item of a `for_each` step.
 struct Task {
     /// Its index in the workflow's steps.
@@ -704,6 +755,8 @@ pub struct StepReport {
     pub cached: bool,
     /// What a `for_each` step ran on; `None` for a step that runs once.
     pub items: Option<Items>,
+    /// Launches that retried an instance which had failed.
+    pub retried: usize,
 }
 
 /// What a finished run spent, step by step.
@@ -728,10 +781,15 @@ impl Report {
             self.name, self.usage.input, self.usage.output, self.budget
         );
         for step in &self.steps {
+            let after = match step.retried {
+                0 => String::new(),
+                1 => " after 1 retry".to_string(),
+                n => format!(" after {n} retries"),
+            };
             let status = match &step.status {
                 Status::Ok if step.cached => "ok, from cache".to_string(),
-                Status::Ok => "ok".to_string(),
-                Status::Failed(e) => format!("failed: {e}"),
+                Status::Ok => format!("ok{after}"),
+                Status::Failed(e) => format!("failed{after}: {e}"),
                 Status::Skipped(reason) => format!("did not run: {reason}"),
             };
             let items = match &step.items {
@@ -827,6 +885,7 @@ pub async fn run(run: Run<'_>) -> Report {
     let mut usage = vec![Usage::default(); workflow.steps.len()];
     let mut cached = vec![true; workflow.steps.len()];
     let mut counts: Vec<Option<Items>> = vec![None; workflow.steps.len()];
+    let mut retried = vec![0; workflow.steps.len()];
     let cache = Cache::open(&run);
     // Once a wave holds a step the cache does not have, every later wave runs cold and
     // is not asked about. A changed result changes the prompts rendered after it, so
@@ -935,9 +994,8 @@ pub async fn run(run: Run<'_>) -> Report {
                 }
                 continue;
             }
-            // The key, kept beside each launched task so the result can be stored under
-            // it. A cold run still stores what it produces; it only stops reading.
-            let mut launched: Vec<(usize, String, Option<String>)> = Vec::new();
+            // A cold run still stores what it produces; it only stops reading.
+            let mut launched: Vec<Launch> = Vec::new();
             for &task in chunk {
                 let Task { step: index, item } = &tasks[task];
                 let step = &workflow.steps[*index];
@@ -946,57 +1004,112 @@ pub async fn run(run: Run<'_>) -> Report {
                     render(&step.prompt, run.input, &done, item.as_deref()),
                 );
                 let Some(cache) = &cache else {
-                    launched.push((task, prompt, None));
+                    launched.push(Launch::new(task, prompt, None));
                     continue;
                 };
                 let key = key(step, &identities[*index], &prompt);
                 match (!cold).then(|| cache.read(&key)).flatten() {
-                    Some(output) => {
-                        replay(&run, step, &identities[*index], item.as_deref(), &output);
-                        outcomes[task] = Some(answered(step, output, true));
-                    }
+                    Some(output) => match answered(step, output.clone(), true) {
+                        // A stored answer the step now refuses, such as one from before
+                        // its contract changed, is a failed first attempt like any other.
+                        Outcome::Failed(reason) if step.retries > 0 => {
+                            missed = true;
+                            launched.push(Launch::new(task, prompt, Some(key)).again(&reason));
+                        }
+                        outcome => {
+                            replay(&run, step, &identities[*index], item.as_deref(), &output);
+                            outcomes[task] = Some(outcome);
+                        }
+                    },
                     None => {
                         missed = true;
-                        launched.push((task, prompt, Some(key)));
+                        launched.push(Launch::new(task, prompt, Some(key)));
                     }
                 }
             }
-            let finished = join_all(launched.iter().map(|(task, prompt, _)| {
-                let Task { step: index, item } = &tasks[*task];
-                step(
-                    &run,
-                    &workflow.steps[*index],
-                    &identities[*index],
-                    item.as_deref(),
-                    prompt,
-                )
-            }))
-            .await;
-            for ((task, _, key), answer) in launched.iter().zip(finished) {
-                let index = tasks[*task].step;
-                let step = &workflow.steps[index];
-                add(&mut usage[index], answer.usage);
-                add(&mut report.usage, answer.usage);
-                worst = worst.max(spent(&answer.usage));
-                let outcome = match answer.result {
-                    Ok(text) => answered(step, text, false),
-                    Err(e) => Outcome::Failed(format!("{e:#}")),
+            // A chunk is one `join_all`, so its failures go round again together, each
+            // while its step allows another and the budget covers the lot.
+            while !launched.is_empty() {
+                let finished = join_all(launched.iter().map(|launch| {
+                    let Task { step: index, item } = &tasks[launch.task];
+                    step(
+                        &run,
+                        &workflow.steps[*index],
+                        &identities[*index],
+                        item.as_deref(),
+                        &launch.sent,
+                    )
+                }))
+                .await;
+                let mut again: Vec<(Launch, String)> = Vec::new();
+                for (launch, answer) in launched.drain(..).zip(finished) {
+                    let index = tasks[launch.task].step;
+                    let step = &workflow.steps[index];
+                    add(&mut usage[index], answer.usage);
+                    add(&mut report.usage, answer.usage);
+                    worst = worst.max(spent(&answer.usage));
+                    retried[index] += usize::from(launch.tried > 0);
+                    let outcome = match answer.result {
+                        Ok(text) => answered(step, text, false),
+                        Err(e) => Outcome::Failed(format!("{e:#}")),
+                    };
+                    // Only what the step said it would answer with, so neither a failure
+                    // nor an answer of the wrong shape is stored and the next run asks
+                    // again. A retry that answers is stored under the first attempt's
+                    // key, the one the next run renders and looks up.
+                    if let (Some(cache), Some(key), Outcome::Ok { output, .. }) =
+                        (&cache, &launch.key, &outcome)
+                    {
+                        cache.write(key, step, &identities[index], output);
+                    }
+                    if let Outcome::Failed(reason) = &outcome
+                        && launch.tried < step.retries
+                    {
+                        again.push((launch, reason.clone()));
+                        continue;
+                    }
+                    if matches!(outcome, Outcome::Failed(_))
+                        && step.on_fail == OnFail::Stop
+                        && stopped.is_none()
+                    {
+                        stopped = Some(format!("step `{}` failed", step.id));
+                    }
+                    outcomes[launch.task] = Some(outcome);
+                }
+                let ahead = worst * again.len() as u64;
+                // A sibling that failed under `on_fail: stop` has ended the launching, and
+                // a retry is a launch.
+                let refused = if again.is_empty() {
+                    None
+                } else if let Some(reason) = &stopped {
+                    Some(format!("the run stopped as {reason}"))
+                } else if run.cancel.load(Ordering::Relaxed) {
+                    Some("the run was interrupted".to_string())
+                } else if spent(&report.usage) + ahead >= workflow.budget_tokens {
+                    Some(format!(
+                        "the {} token budget would not cover a retry",
+                        workflow.budget_tokens
+                    ))
+                } else {
+                    None
                 };
-                // Only what the step said it would answer with, so neither a failure
-                // nor an answer of the wrong shape is stored and the next run asks
-                // again.
-                if let (Some(cache), Some(key), Outcome::Ok { output, .. }) =
-                    (&cache, key, &outcome)
-                {
-                    cache.write(key, step, &identities[index], output);
+                for (launch, reason) in again {
+                    let Task { step: index, item } = &tasks[launch.task];
+                    let step = &workflow.steps[*index];
+                    let Some(why) = &refused else {
+                        let _ = run.tx.send(AgentEvent::Info(format!(
+                            "workflow {}: step {} failed ({reason}), retrying",
+                            workflow.name,
+                            label(&step.id, item.as_deref())
+                        )));
+                        launched.push(launch.again(&reason));
+                        continue;
+                    };
+                    if step.on_fail == OnFail::Stop && stopped.is_none() {
+                        stopped = Some(format!("step `{}` failed", step.id));
+                    }
+                    outcomes[launch.task] = Some(Outcome::Failed(format!("{reason}, and {why}")));
                 }
-                if matches!(outcome, Outcome::Failed(_))
-                    && step.on_fail == OnFail::Stop
-                    && stopped.is_none()
-                {
-                    stopped = Some(format!("step `{}` failed", step.id));
-                }
-                outcomes[*task] = Some(outcome);
             }
         }
         cold |= missed;
@@ -1087,6 +1200,7 @@ pub async fn run(run: Run<'_>) -> Report {
             usage: usage[index],
             cached: cached[index],
             items: counts[index].clone(),
+            retried: retried[index],
         })
         .collect();
     let _ = run.tx.send(AgentEvent::Info(report.text()));
@@ -1156,7 +1270,16 @@ fn plan(workflow: &Workflow, identities: &[Identity]) -> String {
                 ),
                 None => String::new(),
             };
-            format!("{} ({}{over}{when})", s.id, running_as(&s.identity, i))
+            let retries = match s.retries {
+                0 => String::new(),
+                1 => ", 1 retry".to_string(),
+                n => format!(", {n} retries"),
+            };
+            format!(
+                "{} ({}{over}{when}{retries})",
+                s.id,
+                running_as(&s.identity, i)
+            )
         })
         .collect();
     format!(
@@ -2573,6 +2696,230 @@ needs: [triage]\n    when: {{steps.triage.risky}} == true\n    prompt: fix {{ste
             [("triage", &Status::Ok), ("fix", &Status::Ok)]
         );
         assert_eq!(fake.bodies.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn retries_come_from_the_step_or_else_the_definition() {
+        let defined = workflow(
+            "retries: 1\nsteps:\n  - id: a\n    prompt: one\n  - id: b\n    retries: 0\n    \
+prompt: two\n  - id: c\n    retries: 9\n    prompt: three\n",
+        );
+        let retries: Vec<usize> = defined.steps.iter().map(|s| s.retries).collect();
+        assert_eq!(retries, [1, 0, MAX_RETRIES as usize]);
+        assert!(
+            plan(
+                &defined,
+                &[
+                    Identity::default(),
+                    Identity::default(),
+                    Identity::default()
+                ]
+            )
+            .contains("a (general, 1 retry), b (general), c (general, 3 retries)")
+        );
+        assert_eq!(
+            workflow("steps:\n  - id: a\n    prompt: one\n").steps[0].retries,
+            0
+        );
+        let bad = parse(
+            "---\nname: w\nsteps:\n  - id: a\n    retries: twice\n    prompt: one\n---\n",
+            "./t",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{bad:#}").contains("step `a` has a bad `retries` `twice`"),
+            "{bad:#}"
+        );
+    }
+
+    /// The case retries are for: a child that wrapped its object in prose gets another
+    /// go, told why, and only the answer that passed is stored.
+    #[tokio::test]
+    async fn a_refused_answer_is_retried_and_only_the_retry_is_cached() {
+        let workflow = workflow(
+            "cache: true\nsteps:\n  - id: triage\n    output: json\n    retries: 1\n    \
+prompt: triage it\n  - id: fix\n    needs: [triage]\n    prompt: fix {{steps.triage}}\n",
+        );
+        let fake = Fake::new(vec![
+            vec![say("Here it is: {\"risky\": true}")],
+            vec![say("{\"risky\": true}")],
+            vec![say("fixed")],
+        ]);
+        let (report, seen, dir) = go(&workflow, "", &fake).await;
+        assert_eq!(
+            statuses(&report),
+            [("triage", &Status::Ok), ("fix", &Status::Ok)]
+        );
+        assert_eq!(report.steps[0].retried, 1);
+        assert!(report.text().contains("triage (general) ok after 1 retry"));
+        assert!(
+            seen.iter().any(|line| line
+                == "info: workflow w: step triage failed (did not answer with one JSON object), \
+retrying"),
+            "{seen:?}"
+        );
+        let inputs: Vec<String> = fake
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, b)| b["input"].to_string())
+            .collect();
+        assert_eq!(inputs.len(), 3);
+        assert!(!inputs[0].contains("An earlier attempt"), "{}", inputs[0]);
+        assert!(
+            inputs[1].contains(
+                "An earlier attempt at this was refused: did not answer with one JSON object."
+            ),
+            "{}",
+            inputs[1]
+        );
+        assert!(
+            inputs[2].contains("fix {\\\"risky\\\": true}"),
+            "{}",
+            inputs[2]
+        );
+
+        // The retry was stored under the key the next run renders, and it is the
+        // object, not the prose the first pass refused.
+        let fake = Fake::new(Vec::new());
+        let (again, _) = go_in(&dir, &workflow, "", &fake).await;
+        assert!(again.steps.iter().all(|s| s.cached), "{:?}", again.steps);
+        assert!(fake.bodies.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_step_that_fails_every_retry_fails_and_stops_the_run() {
+        let workflow = workflow(
+            "retries: 2\nsteps:\n  - id: a\n    prompt: one\n  - id: b\n    prompt: two\n",
+        );
+        let fake = Fake::new(vec![
+            fake::step(fake::FAIL),
+            fake::step(fake::FAIL),
+            fake::step(fake::FAIL),
+            vec![say("never")],
+        ]);
+        let (report, _, dir) = go(&workflow, "", &fake).await;
+        assert_eq!(
+            statuses(&report),
+            [
+                ("a", &Status::Failed("scripted failure".to_string())),
+                ("b", &Status::Skipped("step `a` failed".to_string()))
+            ]
+        );
+        assert_eq!(report.steps[0].retried, 2);
+        assert!(report.text().contains("a (general) failed after 2 retries"));
+        assert_eq!(fake.bodies.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Whichever instance of the chunk fails, only it runs again.
+    #[tokio::test]
+    async fn only_the_failed_instances_of_a_chunk_run_again() {
+        let workflow = workflow(
+            "max_parallel: 2\nsteps:\n  - id: list\n    prompt: list\n  - id: each\n    \
+for_each: list\n    output: json\n    retries: 1\n    prompt: do {{item}}\n",
+        );
+        let fake = Fake::new(vec![
+            vec![say("[\"a\", \"b\"]")],
+            vec![say("not an object")],
+            vec![say("{\"done\": 1}")],
+            vec![say("{\"done\": 2}")],
+        ]);
+        let (report, _, dir) = go(&workflow, "", &fake).await;
+        assert_eq!(report.steps[1].status, Status::Ok);
+        assert_eq!(report.steps[1].items, Some(Items { ok: 2, found: 2 }));
+        assert_eq!(report.steps[1].retried, 1);
+        assert_eq!(fake.bodies.lock().unwrap().len(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A sibling that stopped the run stops its chunk's retries too.
+    #[tokio::test]
+    async fn a_step_that_stops_the_run_refuses_a_siblings_retry() {
+        let workflow = workflow(
+            "max_parallel: 2\nsteps:\n  - id: a\n    prompt: one\n  - id: b\n    retries: 1\n    \
+prompt: two\n",
+        );
+        let fake = Fake::new(vec![fake::step(fake::FAIL), fake::step(fake::FAIL)]);
+        let (report, _, dir) = go(&workflow, "", &fake).await;
+        assert_eq!(
+            statuses(&report),
+            [
+                ("a", &Status::Failed("scripted failure".to_string())),
+                (
+                    "b",
+                    &Status::Failed(
+                        "scripted failure, and the run stopped as step `a` failed".to_string()
+                    )
+                )
+            ]
+        );
+        assert_eq!(fake.bodies.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A retry is weighed like any launch, so a budget that would not cover it leaves
+    /// the failure standing and says why.
+    #[tokio::test]
+    async fn the_budget_refuses_a_retry_it_would_not_cover() {
+        // One launch costs 12, so a second would reach 24 of 20.
+        let workflow = workflow(
+            "budget_tokens: 20\nsteps:\n  - id: a\n    output: json\n    retries: 1\n    \
+prompt: one\n",
+        );
+        let fake = Fake::new(vec![vec![say("prose")], vec![say("{}")]]);
+        let (report, _, dir) = go(&workflow, "", &fake).await;
+        assert_eq!(
+            report.steps[0].status,
+            Status::Failed(
+                "did not answer with one JSON object, and the 20 token budget would not \
+cover a retry"
+                    .to_string()
+            )
+        );
+        assert_eq!(report.steps[0].retried, 0);
+        assert_eq!(fake.bodies.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stored answer the step would now refuse is a failed attempt, so a step with
+    /// retries runs again rather than failing on what the cache handed it.
+    #[tokio::test]
+    async fn a_cached_answer_the_step_refuses_is_retried() {
+        let workflow = workflow(
+            "cache: true\nsteps:\n  - id: a\n    output: json\n    retries: 1\n    prompt: one\n",
+        );
+        let fake = Fake::new(vec![vec![say("{\"n\": 1}")]]);
+        let (_, _, dir) = go(&workflow, "", &fake).await;
+        let cached = dir.join(CACHE_DIR).join("w");
+        let file = std::fs::read_dir(&cached)
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap()
+            .path();
+        let mut entry: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        entry["output"] = "no longer an object".into();
+        std::fs::write(&file, entry.to_string()).unwrap();
+
+        let fake = Fake::new(vec![vec![say("{\"n\": 2}")]]);
+        let (report, _) = go_in(&dir, &workflow, "", &fake).await;
+        assert_eq!(report.steps[0].status, Status::Ok);
+        assert!(!report.steps[0].cached);
+        assert_eq!(report.steps[0].retried, 1);
+        let bodies = fake.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].1["input"]
+                .to_string()
+                .contains("An earlier attempt at this was refused")
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("{\\\"n\\\": 2}"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
