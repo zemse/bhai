@@ -344,9 +344,12 @@ impl Daemon {
         let record = hold_record(&self.root, &id)
             .inspect_err(|e| eprintln!("bhai: could not record session {id}: {e}"))
             .ok();
+        // Not `trust`: a resumed session is trusted as the store has it now, so a record
+        // planted in a cloned root cannot grant it.
         let recorded = Open {
             project: Some(project.clone()),
             resume: None,
+            trust: false,
             ..open
         };
         let served = Arc::new(Served {
@@ -418,7 +421,10 @@ impl Daemon {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok());
             let _ = std::fs::remove_file(&path);
-            if let Some(record) = record {
+            // The id names a file in the session's project, so it is only ever one name.
+            if let Some(record) = record.filter(|r| {
+                !r.id.is_empty() && r.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            }) {
                 left.push(record);
             }
         }
