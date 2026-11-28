@@ -1219,7 +1219,7 @@ pub(crate) async fn run_configured(
             .duration_since(at)
             .unwrap_or_default();
         let input = prompt_tokens(model.name(), &prompt.text, &tools, &history);
-        monitor.resumed(idle, input, Instant::now());
+        monitor.resumed(idle, input, cache::Stamp::now());
     }
 
     let mut compact_next = false;
@@ -1230,7 +1230,7 @@ pub(crate) async fn run_configured(
     // The compacted copy `/compact-then` continues from, and the call whose cache the
     // last attempt at one read, so an idle stretch makes at most one.
     let mut fork: Option<Fork> = None;
-    let mut forked_at: Option<Instant> = None;
+    let mut forked_at: Option<cache::Stamp> = None;
     let mut title_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut memory: Option<crate::consolidate::Settings> = None;
     let mut idle = crate::consolidate::Idle::default();
@@ -1260,7 +1260,7 @@ pub(crate) async fn run_configured(
                     .last()
                     .is_some_and(|c| c.usage.input >= compact::FORK_MIN)
             })
-            .map(|sent| sent + cache::CACHE_TTL.saturating_sub(compact::FORK_LEAD));
+            .map(|sent| sent.instant + cache::CACHE_TTL.saturating_sub(compact::FORK_LEAD));
         // A saved main session, with nothing running and nothing about to.
         let consolidate_at = memory
             .as_ref()
@@ -1506,7 +1506,7 @@ pub(crate) async fn run_configured(
                         btw(model.as_ref(), &prompt.text, &tools, &history, &question, &tx, &cancel)
                             .await;
                         // It read the conversation's prefix, which keeps it cached.
-                        monitor.read(Instant::now());
+                        monitor.read(cache::Stamp::now());
                         let _ = tx.send(AgentEvent::TurnEnd);
                         continue;
                     }
@@ -1588,7 +1588,7 @@ pub(crate) async fn run_configured(
             };
             match pass.fork(&history).await {
                 Ok(Some(made)) => {
-                    monitor.read(Instant::now());
+                    monitor.read(cache::Stamp::now());
                     let tokens = prompt_tokens(model.name(), &prompt.text, &tools, &made.history);
                     let _ = tx.send(AgentEvent::Info(format!(
                         "the cache is about to lapse, so a compacted copy is ready: /compact-then <prompt> continues from ~{tokens} tokens instead"
@@ -2415,7 +2415,7 @@ async fn turn(
                 monitor,
                 sink,
                 tx,
-                Instant::now(),
+                cache::Stamp::now(),
             );
         }
         let sent = history.len();
@@ -2443,7 +2443,7 @@ async fn turn(
                     // A backend that never reports a cached count would look like an
                     // unbroken run of misses, so it is not judged at all.
                     let hit = match model.reports_cache() {
-                        true => monitor.observe(&usage, Instant::now()),
+                        true => monitor.observe(&usage, cache::Stamp::now()),
                         false => cache::Hit::default(),
                     };
                     if let Some(path) = usage_log
@@ -2459,7 +2459,7 @@ async fn turn(
                     AgentEvent::CacheHit(hit)
                 }
                 Delta::Cache(found) => {
-                    monitor.sent(found.as_ref(), Instant::now());
+                    monitor.sent(found.as_ref(), cache::Stamp::now());
                     AgentEvent::Cache(found)
                 }
                 Delta::RateLimits(limits) => {
@@ -2960,7 +2960,7 @@ fn evict_between_steps(
     monitor: &mut CacheMonitor,
     sink: &mut Sink<'_>,
     tx: &mpsc::UnboundedSender<AgentEvent>,
-    now: Instant,
+    now: cache::Stamp,
 ) {
     let Some(size) = ledger
         .last()
@@ -10333,7 +10333,7 @@ mod tests {
                 "call_id": format!("c{id}"), "output": "o".repeat(2_000)}));
         }
         conversation.push(say("done"));
-        let t = Instant::now();
+        let t = cache::Stamp::now();
         let (tx, mut rx) = mpsc::unbounded_channel();
         // Whether a call after `idle` that read `input` tokens evicted anything.
         let evicts = |fake: &Fake, input: u64, idle: Duration, sink: &mut Sink<'_>| {

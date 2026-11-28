@@ -2013,7 +2013,7 @@ async fn cache_check(setup: Setup, wait: Option<Duration>) -> Result<bool> {
                 if let Some(found) = &found {
                     println!("[cache break] {}: {}", found.field, found.detail);
                 }
-                monitor.sent(found.as_ref(), std::time::Instant::now());
+                monitor.sent(found.as_ref(), cache::Stamp::now());
             }
             client::Delta::Usage(u) => usage = Some(u),
             _ => {}
@@ -2022,7 +2022,7 @@ async fn cache_check(setup: Setup, wait: Option<Duration>) -> Result<bool> {
             .respond(&instructions, &tools, &input, &mut on_delta, &cancel.flag())
             .await?;
         let usage = usage.ok_or_else(|| anyhow::anyhow!("call {call} reported no usage"))?;
-        let mut hit = monitor.observe(&usage, std::time::Instant::now());
+        let mut hit = monitor.observe(&usage, cache::Stamp::now());
         if waited.is_some() {
             let expected = rows
                 .last()

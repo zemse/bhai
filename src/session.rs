@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::agent::{AgentEvent, Cancel, Control, Mailboxes, Rejecter, UserInput};
-use crate::cache::{CacheBreak, Hit};
+use crate::cache::{CacheBreak, Hit, Stamp};
 use crate::client::Usage;
 use crate::entries::{Entries, Entry};
 use crate::judge::Judge;
@@ -679,9 +679,9 @@ struct Inner {
     last_usage: Option<Usage>,
     /// When the conversation's last call was sent, which is when the backend last wrote
     /// or reused its cached prefix, while that may be warm.
-    last_call: Option<Instant>,
+    last_call: Option<Stamp>,
     /// When the call in flight was sent.
-    sending: Option<Instant>,
+    sending: Option<Stamp>,
     /// When the running turn started.
     started: Option<Instant>,
     /// What the running turn is said to be doing, and to have done once it ends.
@@ -1915,12 +1915,7 @@ impl Session {
     /// How long the cached prefix may stay warm, when putting the current model on
     /// `effort` would re-read it all: a Codex model outside the GPT-6 family renders the
     /// effort ahead of the conversation. `None` when the change costs nothing.
-    fn effort_miss(
-        &self,
-        model: &str,
-        effort: &str,
-        last_call: Option<Instant>,
-    ) -> Option<Duration> {
+    fn effort_miss(&self, model: &str, effort: &str, last_call: Option<Stamp>) -> Option<Duration> {
         let (current, now) = self.model();
         if model != current
             || effort == now
@@ -2564,7 +2559,7 @@ A background session can be polled with write_stdin.",
             AgentEvent::Usage(usage) => {
                 inner.total += usage;
                 inner.last_usage = Some(usage);
-                inner.last_call = Some(inner.sending.take().unwrap_or_else(Instant::now));
+                inner.last_call = Some(inner.sending.take().unwrap_or_else(Stamp::now));
                 Event::Usage(usage)
             }
             AgentEvent::ChildUsage(usage) => {
@@ -2626,7 +2621,7 @@ A background session can be polled with write_stdin.",
             AgentEvent::Input(sample) => Event::Input(sample),
             AgentEvent::Streaming(on) => {
                 if on {
-                    inner.sending = Some(Instant::now());
+                    inner.sending = Some(Stamp::now());
                 }
                 Event::Streaming(on)
             }
@@ -4833,7 +4828,7 @@ mod tests {
         assert_eq!(session.cold_tokens(), None);
         called(&session, 86_000);
         assert_eq!(session.cold_tokens(), None, "still warm");
-        session.lock().last_call = Some(Instant::now() - crate::cache::CACHE_TTL);
+        session.lock().last_call = Some(Stamp::now() - crate::cache::CACHE_TTL);
         assert_eq!(session.cold_tokens(), Some(86_000));
         // The same age no longer holds the effort back either.
         assert_eq!(
@@ -4851,12 +4846,31 @@ mod tests {
         assert_eq!(session.cache_left(), None, "not close yet");
         let ttl = crate::cache::CACHE_TTL;
         let warning = crate::cache::CACHE_WARNING;
-        session.lock().last_call = Some(Instant::now() - (ttl - warning / 2));
+        session.lock().last_call = Some(Stamp::now() - (ttl - warning / 2));
         let left = session.cache_left().expect("counting down");
         assert!(left <= warning / 2 && left > warning / 4, "{left:?}");
-        session.lock().last_call = Some(Instant::now() - ttl);
+        session.lock().last_call = Some(Stamp::now() - ttl);
         assert_eq!(session.cache_left(), None, "expired instead");
         assert_eq!(session.cold_tokens(), Some(86_000));
+    }
+
+    #[test]
+    fn the_cache_expires_while_the_machine_sleeps() {
+        let (session, _control) = on("gpt-5.6-sol");
+        called(&session, 86_000);
+        // Only the wall clock went on.
+        let now = Stamp::now();
+        session.lock().last_call = Some(Stamp {
+            instant: now.instant,
+            wall: now.wall - crate::cache::CACHE_TTL,
+        });
+        assert_eq!(session.cache_left(), None);
+        assert_eq!(session.cold_tokens(), Some(86_000));
+        assert_eq!(
+            session.set_model("gpt-5.6-sol".into(), "low".into(), None),
+            Ok(()),
+            "a lapsed cache no longer holds the effort back"
+        );
     }
 
     #[test]

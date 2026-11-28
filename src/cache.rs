@@ -4,7 +4,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -176,24 +176,74 @@ pub fn expected_cached(input: u64) -> u64 {
     input / CACHE_STEP * CACHE_STEP
 }
 
+/// A moment on both clocks. On macOS `Instant` stops while the machine sleeps, which
+/// the backend's cache lifetime does not, and the wall clock can step backwards, so a
+/// span between two stamps is the longer of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub instant: Instant,
+    pub wall: SystemTime,
+}
+
+impl Stamp {
+    pub fn now() -> Self {
+        Self {
+            instant: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    /// How long after `earlier` this is, zero when it is not after it.
+    pub fn since(self, earlier: Stamp) -> Duration {
+        let wall = self.wall.duration_since(earlier.wall).unwrap_or_default();
+        self.instant
+            .saturating_duration_since(earlier.instant)
+            .max(wall)
+    }
+
+    pub fn elapsed(self) -> Duration {
+        Stamp::now().since(self)
+    }
+}
+
+impl std::ops::Add<Duration> for Stamp {
+    type Output = Stamp;
+    fn add(self, d: Duration) -> Stamp {
+        Stamp {
+            instant: self.instant + d,
+            wall: self.wall + d,
+        }
+    }
+}
+
+impl std::ops::Sub<Duration> for Stamp {
+    type Output = Stamp;
+    fn sub(self, d: Duration) -> Stamp {
+        Stamp {
+            instant: self.instant - d,
+            wall: self.wall - d,
+        }
+    }
+}
+
 /// Judges each call of one conversation against the cache the previous call left.
 #[derive(Debug, Default)]
 pub struct CacheMonitor {
     /// The previous call's input tokens and when it finished.
-    previous: Option<(u64, Instant)>,
+    previous: Option<(u64, Stamp)>,
     /// The previous call's cached tokens.
     cached: Option<u64>,
     /// When the current call was sent, and whether its request broke the cache.
-    sent: Option<(Instant, bool)>,
+    sent: Option<(Stamp, bool)>,
     /// When the latest call was sent, which is when the backend last wrote or reused the
     /// conversation's cached prefix.
-    last_sent: Option<Instant>,
+    last_sent: Option<Stamp>,
     /// When a call beside the conversation's own, like a summary, last read its prefix.
-    read: Option<Instant>,
+    read: Option<Stamp>,
     /// A resumed conversation's last call before this process made one: when it was
     /// resumed and how long the call had been idle by then. Kept as a span, not an
-    /// `Instant` in the past, which may be before the clock's start.
-    resumed: Option<(Instant, Duration)>,
+    /// stamp in the past, whose `Instant` may be before the clock's start.
+    resumed: Option<(Stamp, Duration)>,
     /// The input the resumed conversation's next call reads, before a call says.
     resumed_input: Option<u64>,
     /// The effort changed on a model that caches per effort, so the next call misses.
@@ -205,7 +255,7 @@ pub struct CacheMonitor {
 
 impl CacheMonitor {
     /// Note a request going out, with the guard's verdict on it.
-    pub fn sent(&mut self, found: Option<&CacheBreak>, now: Instant) {
+    pub fn sent(&mut self, found: Option<&CacheBreak>, now: Stamp) {
         self.sent = Some((now, found.is_some()));
         self.last_sent = Some(now);
         self.effort = false;
@@ -213,7 +263,7 @@ impl CacheMonitor {
 
     /// Note a conversation resumed at `now` whose last call was `idle` before, and which
     /// reads about `input` tokens.
-    pub fn resumed(&mut self, idle: Duration, input: u64, now: Instant) {
+    pub fn resumed(&mut self, idle: Duration, input: u64, now: Stamp) {
         self.resumed = Some((now, idle));
         self.resumed_input = Some(input);
     }
@@ -236,35 +286,35 @@ impl CacheMonitor {
     }
 
     /// When the latest call was sent, while what it cached is still the conversation's.
-    pub fn last_sent(&self) -> Option<Instant> {
+    pub fn last_sent(&self) -> Option<Stamp> {
         self.last_sent
     }
 
     /// Note a call that read the conversation's prefix without being one of its turns,
     /// which keeps the prefix cached all the same.
-    pub fn read(&mut self, now: Instant) {
+    pub fn read(&mut self, now: Stamp) {
         self.read = Some(now);
     }
 
     /// Whether the cache the conversation's calls left has lapsed by `now`, so the next
     /// call misses whatever it sends. False when no call is known to have cached one.
-    pub fn cold(&self, now: Instant) -> bool {
-        let idle = match self.last_sent.max(self.read) {
-            Some(at) => Some(now.saturating_duration_since(at)),
-            None => self
-                .resumed
-                .map(|(at, idle)| idle + now.saturating_duration_since(at)),
-        };
+    pub fn cold(&self, now: Stamp) -> bool {
+        let idle = [self.last_sent, self.read]
+            .into_iter()
+            .flatten()
+            .map(|at| now.since(at))
+            .min()
+            .or_else(|| self.resumed.map(|(at, idle)| idle + now.since(at)));
         idle.is_some_and(|idle| idle >= CACHE_TTL)
     }
 
     /// Judge a finished call. Only a call sent within the cache lifetime of the previous
     /// one, with a clean request and an expected prefix, is judged.
-    pub fn observe(&mut self, usage: &Usage, now: Instant) -> Hit {
+    pub fn observe(&mut self, usage: &Usage, now: Stamp) -> Hit {
         let (at, broke) = self.sent.take().unwrap_or((now, false));
         let expected = self
             .previous
-            .filter(|(_, done)| !broke && at.saturating_duration_since(*done) < CACHE_TTL)
+            .filter(|(_, done)| !broke && at.since(*done) < CACHE_TTL)
             .map(|(input, _)| expected_cached(input))
             .filter(|expected| *expected > 0);
         self.previous = Some((usage.input, now));
@@ -499,7 +549,7 @@ mod tests {
     }
 
     /// Send and finish one call a second after `at`; returns the call's end.
-    fn call(monitor: &mut CacheMonitor, at: Instant, u: Usage, broke: bool) -> (Hit, Instant) {
+    fn call(monitor: &mut CacheMonitor, at: Stamp, u: Usage, broke: bool) -> (Hit, Stamp) {
         let found = broke.then(|| CacheBreak {
             field: "tools".to_string(),
             detail: String::new(),
@@ -520,7 +570,7 @@ mod tests {
     #[test]
     fn a_hit_is_judged_and_the_first_call_is_not() {
         let mut monitor = CacheMonitor::default();
-        let (first, t) = call(&mut monitor, Instant::now(), usage(2000, 0), false);
+        let (first, t) = call(&mut monitor, Stamp::now(), usage(2000, 0), false);
         assert_eq!(first, Hit::default());
         let (hit, _) = call(&mut monitor, t, usage(2100, 1920), false);
         assert_eq!(hit.expected_cached, Some(1920));
@@ -531,7 +581,7 @@ mod tests {
     #[test]
     fn a_miss_is_below_half() {
         let mut monitor = CacheMonitor::default();
-        let (_, t) = call(&mut monitor, Instant::now(), usage(2000, 0), false);
+        let (_, t) = call(&mut monitor, Stamp::now(), usage(2000, 0), false);
         let (hit, _) = call(&mut monitor, t, usage(2100, 128), false);
         assert!(hit.miss(), "{hit:?}");
         assert!(!monitor.tripped());
@@ -540,7 +590,7 @@ mod tests {
     #[test]
     fn an_idle_gap_a_break_or_a_small_prompt_is_not_judged() {
         let mut monitor = CacheMonitor::default();
-        let (_, t) = call(&mut monitor, Instant::now(), usage(2000, 0), false);
+        let (_, t) = call(&mut monitor, Stamp::now(), usage(2000, 0), false);
         let (idle, t) = call(&mut monitor, t + CACHE_TTL, usage(2000, 0), false);
         assert_eq!(idle, Hit::default());
         let (broke, t) = call(&mut monitor, t, usage(2000, 0), true);
@@ -553,7 +603,7 @@ mod tests {
     #[test]
     fn the_cache_is_cold_a_lifetime_after_the_last_call_that_read_it() {
         let mut monitor = CacheMonitor::default();
-        let t = Instant::now();
+        let t = Stamp::now();
         assert!(!monitor.cold(t + CACHE_TTL), "no call cached anything");
         monitor.sent(None, t);
         assert!(!monitor.cold(t + CACHE_TTL - Duration::from_secs(1)));
@@ -567,8 +617,42 @@ mod tests {
     }
 
     #[test]
+    fn a_span_is_the_longer_of_the_two_clocks() {
+        let t = Stamp::now();
+        let minute = Duration::from_secs(60);
+        // The machine slept: the wall clock went on and `Instant` did not.
+        let woke = Stamp {
+            instant: t.instant + minute,
+            wall: t.wall + CACHE_TTL,
+        };
+        assert_eq!(woke.since(t), CACHE_TTL);
+        // The wall clock stepped back.
+        let stepped = Stamp {
+            instant: t.instant + minute,
+            wall: t.wall - CACHE_TTL,
+        };
+        assert_eq!(stepped.since(t), minute);
+        assert_eq!(t.since(woke), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_cache_lapses_while_the_machine_sleeps() {
+        let t = Stamp::now();
+        let mut monitor = CacheMonitor::default();
+        monitor.sent(None, t);
+        let woke = Stamp {
+            instant: t.instant + Duration::from_secs(1),
+            wall: t.wall + CACHE_TTL,
+        };
+        assert!(monitor.cold(woke));
+        let mut monitor = CacheMonitor::default();
+        monitor.resumed(CACHE_TTL / 2, 50_000, t);
+        assert!(monitor.cold(woke));
+    }
+
+    #[test]
     fn a_resumed_conversation_counts_the_idle_time_before_it_was_resumed() {
-        let t = Instant::now();
+        let t = Stamp::now();
         let minute = Duration::from_secs(60);
         // A week is further back than the clock may reach.
         let mut monitor = CacheMonitor::default();
@@ -586,7 +670,7 @@ mod tests {
 
     #[test]
     fn an_effort_change_holds_until_the_next_call() {
-        let t = Instant::now();
+        let t = Stamp::now();
         let mut monitor = CacheMonitor::default();
         monitor.sent(None, t);
         monitor.effort_change();
@@ -599,7 +683,7 @@ mod tests {
     #[test]
     fn a_forgotten_call_is_not_judged() {
         let mut monitor = CacheMonitor::default();
-        let (_, t) = call(&mut monitor, Instant::now(), usage(2000, 0), false);
+        let (_, t) = call(&mut monitor, Stamp::now(), usage(2000, 0), false);
         monitor.forget();
         let (cold, t) = call(&mut monitor, t, usage(2100, 0), false);
         assert_eq!(cold, Hit::default());
@@ -610,7 +694,7 @@ mod tests {
     /// Every judged call of `usages` in order, counting the warnings it raises.
     fn run(usages: &[(u64, u64)]) -> usize {
         let mut monitor = CacheMonitor::default();
-        let mut t = Instant::now();
+        let mut t = Stamp::now();
         let mut warnings = 0;
         for (input, cached) in usages {
             t = call(&mut monitor, t, usage(*input, *cached), false).1;
@@ -676,7 +760,7 @@ mod tests {
     #[test]
     fn an_unjudged_call_neither_counts_nor_resets() {
         let mut monitor = CacheMonitor::default();
-        let mut t = Instant::now();
+        let mut t = Stamp::now();
         for _ in 0..WARMUP_CALLS as usize + MAX_MISSES - 1 {
             t = call(&mut monitor, t, usage(8000, 0), false).1;
         }
