@@ -391,17 +391,18 @@ fn draw(frame: &mut Frame, app: &mut App) {
         .pending
         .as_ref()
         .map(|pending| {
-            let width = frame.area().width.saturating_sub(4).max(10) as usize;
-            let lines = (wrap(&pending.command, width).len()
+            // The width `render_approval` wraps to, inside the border.
+            let width = frame.area().width.saturating_sub(2).max(4) as usize;
+            let lines = wrap(&pending.command, width).len()
                 + pending
                     .preview
                     .as_deref()
-                    .map_or(0, |diff| diff_rows(diff, width).len())) as u16;
-            let offers = [&pending.offers.exact, &pending.offers.prefix]
-                .iter()
-                .filter(|o| o.is_some())
-                .count() as u16;
-            (lines + offers + 4).min(frame.area().height / 2).max(5)
+                    .map_or(0, |diff| diff_rows(diff, width).len())
+                + offer_rows(pending, width, None)
+                    .iter()
+                    .map(|(_, rows)| rows.len())
+                    .sum::<usize>();
+            (lines as u16 + 4).min(frame.area().height / 2).max(5)
         })
         .unwrap_or_else(|| {
             // The input's own rows, wrapped to the width it will be drawn at.
@@ -2370,6 +2371,51 @@ fn confirm_hint(armed: bool) -> Span<'static> {
     }
 }
 
+/// The remember choices of an approval, each its key and its rows wrapped to `width`,
+/// so a long rule is read whole rather than cut at the border. `armed` is the key
+/// pressed once, whose last row says to press it again.
+fn offer_rows(
+    pending: &crate::session::Approval,
+    width: usize,
+    armed: Option<char>,
+) -> Vec<(char, Vec<Line<'static>>)> {
+    let bash = pending.tool == "bash";
+    let mut offers = Vec::new();
+    if let Some(rule) = &pending.offers.exact {
+        let what = if bash { "command" } else { "file" };
+        offers.push(('a', format!("always allow this exact {what}: {rule}")));
+    }
+    if let Some(rule) = &pending.offers.prefix {
+        let what = if bash {
+            "always allow this prefix"
+        } else {
+            "always allow edits under this directory"
+        };
+        offers.push(('p', format!("{what}: {rule}")));
+    }
+    offers
+        .into_iter()
+        .map(|(k, text)| {
+            let mut rows: Vec<Line<'static>> = wrap(&format!("[{k}] {text}"), width)
+                .into_iter()
+                .map(Line::raw)
+                .collect();
+            if let Some(first) = rows.first_mut() {
+                let row = first.spans.remove(0).content.into_owned();
+                let at = row.char_indices().nth(3).map_or(row.len(), |(i, _)| i);
+                first.spans = vec![
+                    Span::styled(row[..at].to_string(), Style::new().fg(Color::Cyan).bold()),
+                    Span::raw(row[at..].to_string()),
+                ];
+            }
+            if let Some(last) = rows.last_mut() {
+                last.push_span(confirm_hint(armed == Some(k)));
+            }
+            (k, rows)
+        })
+        .collect()
+}
+
 /// The approval prompt. Each `[k]` choice is recorded in `app.buttons` so a click on
 /// it acts exactly as pressing `k`.
 fn render_approval(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -2400,33 +2446,9 @@ fn render_approval(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(block, area);
 
     let key = |k: &'static str, color| Span::styled(k, Style::new().fg(color).bold());
-    let mut options = Vec::new();
-    let mut option_keys = Vec::new();
-    let bash = pending.tool == "bash";
-    if let Some(rule) = &pending.offers.exact {
-        let what = if bash { "command" } else { "file" };
-        option_keys.push('a');
-        options.push(Line::from(vec![
-            key("[a]", Color::Cyan),
-            Span::raw(format!(" always allow this exact {what}: {rule}")),
-            confirm_hint(app.armed.is_some_and(|(k, _)| k == 'a')),
-        ]));
-    }
-    if let Some(rule) = &pending.offers.prefix {
-        let what = if bash {
-            "always allow this prefix"
-        } else {
-            "always allow edits under this directory"
-        };
-        option_keys.push('p');
-        options.push(Line::from(vec![
-            key("[p]", Color::Cyan),
-            Span::raw(format!(" {what}: {rule}")),
-            confirm_hint(app.armed.is_some_and(|(k, _)| k == 'p')),
-        ]));
-    }
-
     let width = inner.width.max(4) as usize;
+    let offers = offer_rows(pending, width, app.armed.map(|(k, _)| k));
+    let options: Vec<Line> = offers.iter().flat_map(|(_, rows)| rows.clone()).collect();
     let mut all: Vec<Line> = wrap(&pending.command, width)
         .into_iter()
         .map(|l| Line::from(Span::styled(l, Style::new().fg(Color::Yellow))))
@@ -2457,10 +2479,13 @@ fn render_approval(frame: &mut Frame, area: Rect, app: &mut App) {
             true => "up scrolls back",
             false => "down scrolls, y waits for the end",
         };
-        lines.push(Line::styled(
-            format!("[{}] {hint}", note.join(", ")),
-            Style::new().fg(Color::Cyan),
-        ));
+        let note = format!("[{}]", note.join(", "));
+        // The marker has one row, so a narrow box keeps the count and drops the hint.
+        let marker = match note.len() + 1 + hint.len() <= width {
+            true => format!("{note} {hint}"),
+            false => note,
+        };
+        lines.push(Line::styled(marker, Style::new().fg(Color::Cyan)));
     }
     lines.push(Line::from(""));
     let row = inner.y + lines.len() as u16;
@@ -2468,8 +2493,11 @@ fn render_approval(frame: &mut Frame, area: Rect, app: &mut App) {
         (Rect::new(inner.x, row, 5, 1), 'y'),
         (Rect::new(inner.x + 8, row, 4, 1), 'n'),
     ];
-    for (i, k) in option_keys.into_iter().enumerate() {
-        buttons.push((Rect::new(inner.x, row + 1 + i as u16, inner.width, 1), k));
+    let mut at = row + 1;
+    for (k, rows) in &offers {
+        let height = rows.len() as u16;
+        buttons.push((Rect::new(inner.x, at, inner.width, height), *k));
+        at += height;
     }
     lines.push(Line::from(vec![
         key("[y]", if seen { Color::Green } else { Color::DarkGray }),
@@ -4385,6 +4413,119 @@ mod tests {
         assert!(screen(&terminal).contains("+line40"));
         app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert!(app.pending.is_none());
+    }
+
+    /// The approval box as drawn on a `width` by `height` screen, its rows trimmed.
+    fn approval_box(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
+        let text = screen(&terminal);
+        let rows: Vec<&str> = text.lines().collect();
+        let top = rows.iter().position(|r| r.starts_with('┌')).unwrap();
+        let bottom = top + rows[top..].iter().position(|r| r.starts_with('└')).unwrap();
+        rows[top..=bottom].join("\n")
+    }
+
+    #[test]
+    fn a_diff_approval_at_80_and_40_columns() {
+        let mut app = App::detached();
+        let mut edit = approval(Some("Edit(/src/lib.rs)"));
+        edit.tool = "edit".to_string();
+        edit.command = "edit /src/lib.rs (1 lines -> 2 lines)".to_string();
+        edit.preview = Some(
+            [
+                "@@ -1,3 +1,4 @@",
+                " fn main() {",
+                "-\tprintln!(\"hello\");",
+                "+\tprintln!(\"hello, world, from a line long enough to be cut\");",
+                "+\tprintln!(\"bye\");",
+                " }",
+            ]
+            .join("\n"),
+        );
+        app.pending = Some(edit);
+        assert_eq!(
+            approval_box(&mut app, 80, 30),
+            r#"┌ allow edit? ─────────────────────────────────────────────────────────────────┐
+│edit /src/lib.rs (1 lines -> 2 lines)                                         │
+│@@ -1,3 +1,4 @@                                                               │
+│ fn main() {                                                                  │
+│-    println!("hello");                                                       │
+│+    println!("hello, world, from a line long enough to be cut");             │
+│+    println!("bye");                                                         │
+│ }                                                                            │
+│                                                                              │
+│[y]es   [n]o                                                                  │
+│[a] always allow this exact file: Edit(/src/lib.rs)                           │
+└───────────────────────────────────────────────────────────── ask · shift+tab ┘"#
+        );
+        // Diff rows are cut at the border, the rule wraps, and no row is left blank.
+        assert_eq!(
+            approval_box(&mut app, 40, 30),
+            r#"┌ allow edit? ─────────────────────────┐
+│edit /src/lib.rs (1 lines -> 2 lines) │
+│@@ -1,3 +1,4 @@                       │
+│ fn main() {                          │
+│-    println!("hello");               │
+│+    println!("hello, world, from a li│
+│ne long enough to be cut");           │
+│+    println!("bye");                 │
+│ }                                    │
+│                                      │
+│[y]es   [n]o                          │
+│[a] always allow this exact file:     │
+│Edit(/src/lib.rs)                     │
+└───────────────────── ask · shift+tab ┘"#
+        );
+
+        // A long diff takes at most half the screen and says how much is below.
+        let mut long = app.pending.clone().unwrap();
+        long.preview = Some(
+            std::iter::once("@@ -0,0 +1,60 @@".to_string())
+                .chain((1..=60).map(|n| format!("+line{n}")))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        app.pending = Some(long);
+        assert_eq!(
+            approval_box(&mut app, 80, 24),
+            r#"┌ allow edit? ─────────────────────────────────────────────────────────────────┐
+│edit /src/lib.rs (1 lines -> 2 lines)                                         │
+│@@ -0,0 +1,60 @@                                                              │
+│+line1                                                                        │
+│+line2                                                                        │
+│+line3                                                                        │
+│+line4                                                                        │
+│[+56 lines hidden] down scrolls, y waits for the end                          │
+│                                                                              │
+│[y]es   [n]o                                                                  │
+│[a] always allow this exact file: Edit(/src/lib.rs)                           │
+└───────────────────────────────────────────────────────────── ask · shift+tab ┘"#
+        );
+        assert_eq!(
+            approval_box(&mut app, 40, 24),
+            r#"┌ allow edit? ─────────────────────────┐
+│edit /src/lib.rs (1 lines -> 2 lines) │
+│@@ -0,0 +1,60 @@                      │
+│+line1                                │
+│+line2                                │
+│+line3                                │
+│[+57 lines hidden]                    │
+│                                      │
+│[y]es   [n]o                          │
+│[a] always allow this exact file:     │
+│Edit(/src/lib.rs)                     │
+└───────────────────── ask · shift+tab ┘"#
+        );
+        // Both rows of the wrapped rule answer a click on `a`.
+        let a: Vec<Rect> = app
+            .buttons
+            .iter()
+            .filter(|(_, k)| *k == KeyCode::Char('a'))
+            .map(|(spot, _)| *spot)
+            .collect();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].height, 2);
     }
 
     #[test]

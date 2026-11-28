@@ -1204,7 +1204,7 @@ mod tests {
                 child: false,
                 tool: "bash".into(),
                 command: "touch x".into(),
-                preview: None,
+                preview: Some("@@ -0,0 +1 @@\n+x".into()),
                 offers: Offers {
                     exact: Some("Bash(touch x)".into()),
                     prefix: None,
@@ -1213,7 +1213,9 @@ mod tests {
             })
             .unwrap();
         until("the approval shows here", || here.state().pending.is_some()).await;
-        let id = here.state().pending.unwrap().id;
+        let pending = here.state().pending.unwrap();
+        assert_eq!(pending.preview.as_deref(), Some("@@ -0,0 +1 @@\n+x"));
+        let id = pending.id;
         assert_eq!(
             here.answer(Answer::Accept(Some(Remember::Exact)), Some(id)),
             Some(id)
