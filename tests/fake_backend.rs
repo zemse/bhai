@@ -987,6 +987,47 @@ async fn sessions_in_one_project_own_their_diagnostics_and_resume_their_scratch(
     }
 }
 
+#[tokio::test]
+async fn a_resumed_fork_sends_its_parents_session_id_and_cache_key() {
+    let fake = Arc::new(Fake::default());
+    queue(&fake, [says("first"), says("forked")]);
+    let backend = serve_fake(fake.clone()).await;
+    let mut parent = Bhai::start_in(&backend, &[], &[], None).await;
+    let project = parent.project();
+    let mut events = parent.events().await;
+    parent.post("/prompt", json!({ "text": "say ok" })).await;
+    events.until("turn_end").await;
+    parent.post("/prompt", json!({ "text": "/fork" })).await;
+    let said = events.until("info").await;
+    let id = said["data"]
+        .as_str()
+        .and_then(|text| text.strip_prefix("forked into session "))
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_string();
+    parent.child.kill().await.unwrap();
+
+    let fork = Bhai::start_in(
+        &backend,
+        &["-C", project.to_str().unwrap(), "--resume", &id],
+        &[],
+        None,
+    )
+    .await;
+    let mut events = fork.events().await;
+    fork.post("/prompt", json!({ "text": "say ok again" }))
+        .await;
+    events.until("turn_end").await;
+    let sent = fake.responses();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    let parent_id = sent[0].headers["session-id"].to_str().unwrap();
+    assert_ne!(parent_id, id);
+    assert_eq!(sent[1].headers["session-id"], parent_id);
+    assert_eq!(sent[1].body["prompt_cache_key"], parent_id);
+    // The fork's own files stay under its own id.
+    assert!(bhai::sessions::scratch_dir(&project, &id).is_dir());
+}
+
 #[cfg(feature = "otel")]
 #[tokio::test]
 async fn otlp_exports_the_turn_without_the_prompt() {

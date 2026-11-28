@@ -423,6 +423,9 @@ impl Gaps {
 pub struct Client {
     http: reqwest::Client,
     session_id: String,
+    /// The `session-id` header, which the backend finds a cached prefix by: the session
+    /// id, or for a session `/fork` copied, the one it was copied from.
+    wire_session: String,
     /// The prompt cache key; the session id unless this is a child's client.
     cache_key: String,
     model: String,
@@ -504,6 +507,7 @@ impl Client {
         Ok(Self {
             http,
             cache_key: session_id.clone(),
+            wire_session: session_id.clone(),
             guard: guard(&session_id, &session_id, false),
             last_sent: Arc::default(),
             is_child: false,
@@ -654,15 +658,17 @@ impl Client {
     pub fn with_session(mut self, id: &str) -> Self {
         self.session_id = id.to_string();
         self.cache_key = self.session_id.clone();
+        self.wire_session = self.session_id.clone();
         self.guard = guard(&self.session_id, &self.session_id, false);
         self
     }
 
-    /// Send under this prompt cache key rather than the session id, for a session
-    /// `/fork` copied from another. Call after `with_session`, which sets the key too.
+    /// Send under this prompt cache key and `session-id` rather than the session id, for
+    /// a session `/fork` copied from another. Call after `with_session`, which sets both.
     pub fn with_cache_key(mut self, key: Option<&str>) -> Self {
         if let Some(key) = key {
             self.cache_key = key.to_string();
+            self.wire_session = key.to_string();
         }
         self
     }
@@ -1546,7 +1552,7 @@ impl Client {
         req = req
             .header("Authorization", format!("Bearer {}", auth.access_token))
             .header("originator", ORIGINATOR)
-            .header("session-id", &self.session_id)
+            .header("session-id", &self.wire_session)
             .header(
                 "User-Agent",
                 concat!("bhai/", env!("CARGO_PKG_VERSION"), " (codex_cli_rs)"),
@@ -2255,6 +2261,8 @@ mod tests {
             (forked.session_id(), forked.cache_key.as_str()),
             ("fork", "parent")
         );
+        assert_eq!(forked.wire_session, "parent");
+        assert_eq!(resumed.wire_session, "fork");
     }
 
     #[test]
