@@ -360,7 +360,7 @@ fn real(path: &Path) -> PathBuf {
         return path;
     }
     let mut path = path.to_path_buf();
-    // The kernel's own limit on a chain of links, so a loop ends.
+    // Linux's limit on a chain of links (macOS stops at 32), so a loop ends.
     for _ in 0..40 {
         let Ok(next) = std::fs::read_link(&path) else {
             break;
