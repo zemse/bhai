@@ -447,6 +447,9 @@ pub struct Client {
     header_log: Option<PathBuf>,
     /// The turn's first [`TURN_STATE`]; shared by clones, fresh for each child.
     turn_state: Arc<Mutex<Option<String>>>,
+    /// A fork's parent's [`TURN_STATE`] when it forked, which each of the fork's turns
+    /// starts from: the backend it routes to holds the prefix the fork reads.
+    fork_route: Option<String>,
     /// `/fast`: conversation calls ask for [`FAST_TIER`]. Shared by clones and children,
     /// so a switch reaches the calls left in a running turn.
     fast: Arc<AtomicBool>,
@@ -516,6 +519,7 @@ impl Client {
             window: None,
             header_log: None,
             turn_state: Arc::default(),
+            fork_route: None,
             fast: Arc::default(),
             controls: Controls {
                 reasoning_context: choice.reasoning_context.clone(),
@@ -719,6 +723,7 @@ impl Client {
             strict,
         );
         child.turn_state = Arc::default();
+        child.fork_route = None;
         child.last_sent = Arc::default();
         child.is_child = true;
         if let Some(ws) = &mut child.ws {
@@ -729,8 +734,9 @@ impl Client {
 
     /// The client for a fork of this conversation: the same model, effort, cache key and
     /// session id, so its first request reads the prefix this one cached, with
-    /// `tool_choice` narrowing the tools it may call. Everything a conversation keeps
-    /// between calls is its own, as a child's is.
+    /// `tool_choice` narrowing the tools it may call, routed to the backend this turn's
+    /// calls went to. Everything else a conversation keeps between calls is its own, as a
+    /// child's is.
     pub fn for_fork(&self, tool_choice: Value) -> Self {
         let mut fork = self.clone();
         let strict = self
@@ -744,7 +750,8 @@ impl Client {
             &self.session_id,
             strict,
         );
-        fork.turn_state = Arc::default();
+        fork.fork_route = self.turn_state();
+        fork.turn_state = Arc::new(Mutex::new(fork.fork_route.clone()));
         fork.last_sent = Arc::default();
         fork.is_child = true;
         if let Some(ws) = &mut fork.ws {
@@ -756,7 +763,7 @@ impl Client {
 
     /// Start a turn: its calls are routed afresh rather than after the last turn's.
     pub fn begin_turn(&self) {
-        *self.turn_state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.turn_state.lock().unwrap_or_else(|e| e.into_inner()) = self.fork_route.clone();
     }
 
     /// The routing token this turn's calls carry, once a call has been given one.
@@ -2302,12 +2309,21 @@ mod tests {
     fn a_fork_sends_the_parents_request_with_its_own_tool_choice_and_guard() {
         let parent = Client::new(&Choice::default()).unwrap().strict_cache(true);
         let choice = json!({"type": "allowed_tools", "mode": "auto", "tools": []});
+        parent.observe_turn_state(Some("parent"));
         let fork = parent.for_fork(choice.clone());
         assert_eq!(fork.session_id, parent.session_id);
         assert_eq!(fork.cache_key, parent.cache_key);
         assert!(fork.is_child && !parent.is_child);
         assert!(!Arc::ptr_eq(&fork.guard, &parent.guard));
+        // It goes where the parent's prefix is cached, on a token of its own after.
         assert!(!Arc::ptr_eq(&fork.turn_state, &parent.turn_state));
+        fork.begin_turn();
+        assert_eq!(fork.turn_state().as_deref(), Some("parent"));
+        parent.begin_turn();
+        assert_eq!(fork.turn_state().as_deref(), Some("parent"));
+        let unrouted = parent.for_fork(choice.clone());
+        unrouted.begin_turn();
+        assert_eq!(unrouted.turn_state(), None);
         assert!(fork.guard.lock().unwrap().strict());
         let tools = [json!({"type": "function", "name": "read"})];
         let input = [json!({"type": "message", "role": "user", "content": "go"})];

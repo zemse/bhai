@@ -616,10 +616,15 @@ impl Registry {
         }
     }
 
-    /// Only the tools named in `names`.
+    /// Only the tools named in `names`. A function `tool_search` loaded runs as `mcp_call`,
+    /// so calls to one resolve only while `mcp_call` is kept, whether or not
+    /// `tool_search` is.
     pub fn only(mut self, names: &[String]) -> Self {
         self.tools
             .retain(|t| names.iter().any(|name| name == t.name()));
+        if !self.tools.iter().any(|t| t.name() == mcp::CALL) {
+            self.native = None;
+        }
         self
     }
 
@@ -990,6 +995,24 @@ mod tests {
         // The policy asks about what it types; a poll is not asked about.
         assert!(!registry.get("write_stdin").unwrap().needs_approval());
         assert!(Registry::new(Vec::new()).get("register_skills").is_some());
+    }
+
+    #[tokio::test]
+    async fn loaded_functions_resolve_while_mcp_call_is_kept() {
+        use crate::mcp::{Hub, ToolInfo};
+        let hub = Arc::new(
+            Hub::offline(vec![("gh", vec![ToolInfo::test("gh", "get_issue", "")])])
+                .with_tool_search(),
+        );
+        let call = serde_json::json!({"type": "function_call", "call_id": "c1",
+            "namespace": "mcp__gh__", "name": "get_issue", "arguments": "{}"});
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let registry = || Registry::new(Vec::new()).with_mcp(Some(Arc::clone(&hub)));
+        let kept = registry().only(&names(&["read", mcp::SEARCH, mcp::CALL]));
+        assert!(kept.get(mcp::TOOL_SEARCH).is_none());
+        assert_eq!(kept.resolve(&call).await.unwrap()["name"], mcp::CALL);
+        let dropped = registry().only(&names(&["read", mcp::TOOL_SEARCH]));
+        assert!(dropped.resolve(&call).await.is_none());
     }
 
     #[test]

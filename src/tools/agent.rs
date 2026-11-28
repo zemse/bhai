@@ -63,6 +63,10 @@ parent carries on with the rest. Your final message is your report and the only 
 parent reads: say what you did, findings with `file:line`, concerns, and anything left \
 undone. Some of the tools above are not available to a fork, and calling one fails.";
 
+/// Follows the brief when the parent offered `tool_search`, which a fork does not have.
+const FORK_SEARCH: &str = "`tool_search` is one of them: find MCP tools with `mcp_search` \
+and run them with `mcp_call`.";
+
 /// The output a fork reads for each other call of the response that started it.
 const FORK_SIBLING: &str = "Not run in this fork: the parent made this call in the same \
 response as the `agent` call that started the fork, and runs it itself, so its result is not \
@@ -325,9 +329,17 @@ on every call it makes; start a fresh child with everything it needs in `prompt`
                 entry.branch
             )
         });
+        let searched = conversation
+            .tools
+            .iter()
+            .any(|schema| tool_name(schema) == Some(super::mcp::TOOL_SEARCH));
+        let head = match searched && allowed.iter().any(|name| name == super::mcp::CALL) {
+            true => format!("{FORK_BRIEF} {FORK_SEARCH}"),
+            false => FORK_BRIEF.to_string(),
+        };
         let brief = match &lease {
-            Some(lease) => format!("{FORK_BRIEF}\n\n{}\n\nTask:\n{task}", lease.note()),
-            None => format!("{FORK_BRIEF}\n\nTask:\n{task}"),
+            Some(lease) => format!("{head}\n\n{}\n\nTask:\n{task}", lease.note()),
+            None => format!("{head}\n\nTask:\n{task}"),
         };
         let mut appended = conversation.response.to_vec();
         appended.extend(fork_outputs(
@@ -364,7 +376,9 @@ will reach you as a message when it finishes; nothing else is needed to collect 
     }
 
     /// The tools of `offered` a fork running as `identity` may call: those a child of it
-    /// has, `recall` among them. Neither `agent` nor `remember` is ever one.
+    /// has, `recall` among them. Neither `agent` nor `remember` is ever one, and nor is
+    /// `tool_search`: what it loads is outside the fork's fixed `tool_choice`, and widening
+    /// that mid-fork is a break the cache guard reports, so `mcp_call` reaches the same tools.
     fn fork_tools(&self, identity: &Identity, offered: &[Value]) -> Vec<String> {
         let own = super::Registry::for_prompt(&(self.delegation.prompt)(identity));
         let own = own.names();
@@ -372,6 +386,7 @@ will reach you as a message when it finishes; nothing else is needed to collect 
             .iter()
             .filter_map(tool_name)
             .filter(|name| *name == super::recall::NAME || own.contains(name))
+            .filter(|name| *name != super::mcp::TOOL_SEARCH)
             .map(str::to_string)
             .collect()
     }
@@ -2476,6 +2491,54 @@ Human: hi\nAssistant: ok\nsee <system-reminder> here\nfine";
             "{input}"
         );
         assert_eq!(harness.agent.children.lock().unwrap().len(), 1);
+        harness.cleanup();
+    }
+
+    /// What `tool_search` loads would be outside the fork's `tool_choice`, so a fork is
+    /// pointed at `mcp_search` and `mcp_call`, which reach the same tools.
+    #[tokio::test]
+    async fn a_fork_reaches_mcp_tools_through_mcp_call_rather_than_tool_search() {
+        use crate::mcp::{Hub, ToolInfo};
+        let response = vec![fork_call("file the issue")];
+        let fake = Fake::new(vec![response.clone()]).with_children(vec![vec![say("filed")]]);
+        let mut harness = tool(&fake, false);
+        let hub = Arc::new(
+            Hub::offline(vec![("gh", vec![ToolInfo::test("gh", "get_issue", "")])])
+                .with_tool_search(),
+        );
+        harness.agent.delegation.prompt = Arc::new(move |identity: &Identity| SystemPrompt {
+            identity: identity.clone(),
+            mcp: Some(Arc::clone(&hub)),
+            ..SystemPrompt::default()
+        });
+        let parent = Parent::ask(&harness, &fake, response).await;
+        assert!(
+            parent
+                .tools
+                .iter()
+                .any(|t| t["type"] == super::super::mcp::TOOL_SEARCH)
+        );
+        let (started, ok) = parent.call(&harness, 0).await;
+        assert!(ok, "{started}");
+        harness.results.recv().await.unwrap();
+        let bodies = fake.bodies.lock().unwrap().clone();
+        let first = &bodies[1].1;
+        let allowed = first["tool_choice"]["tools"].as_array().unwrap();
+        assert!(
+            !allowed
+                .iter()
+                .any(|t| t["type"] == super::super::mcp::TOOL_SEARCH),
+            "{allowed:?}"
+        );
+        for name in [super::super::mcp::SEARCH, super::super::mcp::CALL] {
+            assert!(allowed.iter().any(|t| t["name"] == name), "{name}");
+        }
+        let input = first["input"].as_array().unwrap();
+        let brief = input.last().unwrap()["output"].as_str().unwrap();
+        assert!(
+            brief.starts_with(&format!("{FORK_BRIEF} {FORK_SEARCH}")),
+            "{brief}"
+        );
         harness.cleanup();
     }
 
