@@ -555,12 +555,15 @@ impl Policy {
         self.trust.is_none() || self.trusted.load(Ordering::Relaxed)
     }
 
-    /// Roots for executable hook configuration; project hooks need recorded trust.
+    /// Roots for executable hook configuration; project hooks need recorded trust that
+    /// still matches the files, since the hook file is read again for every call.
     pub(crate) fn hook_roots(&self) -> (Option<&Path>, &Path, bool) {
         (
             self.home.as_deref(),
             &self.cwd,
-            self.trust.is_some() && self.trusted(),
+            self.trust
+                .as_ref()
+                .is_some_and(|t| self.trusted() && t.matches(&t.snapshot())),
         )
     }
 
@@ -3114,9 +3117,14 @@ mod tests {
 
         policy.trust().unwrap();
         assert!(policy.hook_roots().2);
+        // A pull mid-session turns the project's hooks off at once.
+        std::fs::write(&hooks, r#"{"hooks": {"PreToolUse": []}}"#).unwrap();
+        assert!(!policy.hook_roots().2);
+        policy.trust().unwrap();
         // A pull that changes the project config untrusts it, and says why.
         let config = repo.join(crate::config::PROJECT);
         std::fs::write(&config, "[bash]\npath = [\"bin\"]\n").unwrap();
+        assert!(!policy.hook_roots().2);
         let reloaded = repo_policy(&dir, &repo);
         assert!(!reloaded.trusted());
         assert!(!reloaded.hook_roots().2);
