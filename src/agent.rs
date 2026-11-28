@@ -1825,6 +1825,7 @@ pub(crate) async fn run_configured(
                 Some(&mut rx_results),
                 Some(&goal_context),
                 Some(limits),
+                None,
             )
             .instrument(span);
             tokio::pin!(turn);
@@ -2203,6 +2204,50 @@ fn prompt_tokens(model: &str, instructions: &str, tools: &[Value], items: &[Valu
         + compact::estimate(&tools::timed_input(items), counter)
 }
 
+const WRAP_UP: &str = "<context_notice>";
+
+/// When a child is told to wrap up: once, after a call that read more than `at` tokens.
+/// Nothing compacts a child's history, so past that it only grows toward `window`.
+#[derive(Debug, Clone, Copy)]
+struct WrapUp {
+    at: u64,
+    window: u64,
+}
+
+impl WrapUp {
+    /// Half the window; for a fork, half of what is left after the conversation it starts
+    /// from, which may already be past half on its own.
+    fn new(window: u64, inherited: u64) -> Self {
+        let start = inherited.min(window);
+        Self {
+            at: (window / 2).max(start + (window - start) / 2),
+            window,
+        }
+    }
+
+    /// The message to append after a call that read `input` tokens, unless `history`
+    /// already holds one, which a continued child's does.
+    fn notice(&self, input: u64, history: &[Value]) -> Option<Value> {
+        let told = history.iter().any(|item| {
+            item["role"] == "developer"
+                && item
+                    .pointer("/content/0/text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.starts_with(WRAP_UP))
+        });
+        (input > self.at && !told).then(|| {
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": format!(
+                    "{WRAP_UP}\nThis conversation has grown to {input} tokens of a {}-token context window, and nothing compacts it. Finish the step in hand, then end with your report (or `submit_result`, if your task asks for one), naming what is left undone rather than starting on it.\n</context_notice>",
+                    self.window
+                )}],
+            })
+        })
+    }
+}
+
 /// How one turn ended: the model calls it made and the failure if there was one.
 struct Turn {
     steps: usize,
@@ -2253,6 +2298,8 @@ async fn turn(
     goal_context: Option<&GoalContext<'_>>,
     // When old tool outputs are evicted between steps; `None` for never.
     limits: Option<Limits>,
+    // When a child is told to wrap up; `None` for never.
+    wrap_up: Option<WrapUp>,
 ) -> Turn {
     model.begin_turn();
     let _activity = TurnActivity(tx);
@@ -2726,6 +2773,18 @@ async fn turn(
         history.extend(items.iter().cloned());
         history.extend(results);
         record(sink, &history[sent..], tx);
+        if let Some(wrap_up) = wrap_up
+            && let Some(usage) = finished
+            && let Some(notice) = wrap_up.notice(usage.input, history)
+        {
+            let from = history.len();
+            history.push(notice);
+            record(sink, &history[from..], tx);
+            let _ = tx.send(AgentEvent::Info(format!(
+                "context at {} of {} tokens: asked to wrap up and report",
+                usage.input, wrap_up.window
+            )));
+        }
 
         let requested = goal_context.and_then(|context| {
             context
@@ -3740,12 +3799,14 @@ pub async fn run_child(child: Child<'_>) -> Finished {
     let work = async move {
         let mut sink = Sink::from(child.transcript);
         let mut history = child.history;
+        let mut inherited = 0;
         match child.fork {
             // The task is in the output of the call that started it.
             Some(fork) => {
                 history = fork.history;
                 history.extend(fork.appended.iter().cloned());
                 record(&mut sink, &fork.appended, &tx_child);
+                inherited = prompt_tokens(child.model.name(), &instructions, &tools, &history);
             }
             None => {
                 let task = json!({
@@ -3779,6 +3840,10 @@ pub async fn run_child(child: Child<'_>) -> Finished {
             None,
             None,
             None,
+            Some(WrapUp::new(
+                compact::default_window(child.model.name()),
+                inherited,
+            )),
         )
         .instrument(info_span!(
             "turn",
@@ -5118,6 +5183,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         assert!(result.is_ok());
@@ -5294,6 +5360,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             );
             tokio::pin!(ran);
             loop {
@@ -5390,6 +5457,7 @@ mod tests {
                     window: Some(1000),
                     ..Limits::default()
                 }),
+                None,
             )
             .await;
             assert!(done.result.is_ok(), "{:?}", done.result);
@@ -5520,6 +5588,7 @@ mod tests {
             &mut CacheMonitor::default(),
             None,
             &mut Sink::Discard,
+            None,
             None,
             None,
             None,
@@ -5711,6 +5780,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         assert!(result.is_ok());
@@ -5777,6 +5847,7 @@ mod tests {
             None,
             None,
             Some(limits),
+            None,
         )
         .await;
         assert!(result.is_ok());
@@ -5839,6 +5910,7 @@ mod tests {
             &mut Sink::Discard,
             None,
             Some(&mut results),
+            None,
             None,
             None,
         )
@@ -6164,6 +6236,7 @@ mod tests {
             Some(&mut results),
             Some(&context),
             None,
+            None,
         )
         .await;
         assert!(outcome.result.is_ok());
@@ -6307,6 +6380,121 @@ mod tests {
         .await;
         assert_eq!(finished.steps, 2);
         assert_eq!(finished.result.unwrap(), "reported");
+    }
+
+    #[test]
+    fn a_fork_is_told_to_wrap_up_halfway_through_what_it_has_left() {
+        assert_eq!(WrapUp::new(100_000, 0).at, 50_000);
+        assert_eq!(WrapUp::new(100_000, 30_000).at, 65_000);
+        assert_eq!(WrapUp::new(100_000, 60_000).at, 80_000);
+        assert_eq!(WrapUp::new(100_000, 120_000).at, 100_000);
+        let wrap_up = WrapUp::new(100_000, 0);
+        assert!(wrap_up.notice(50_000, &[]).is_none());
+        let notice = wrap_up.notice(50_001, &[]).expect("past half");
+        assert_eq!(notice["role"], "developer");
+        assert!(wrap_up.notice(90_000, &[notice]).is_none());
+    }
+
+    /// One child whose calls each read `input` tokens of the fake's 128k window, making
+    /// two tool calls before it reports: its request bodies and what its pane was told.
+    async fn wrapping_child(input: u64) -> (Vec<Value>, Vec<String>) {
+        use fake::{Fake, USAGE, call, say};
+        let dir = tools::temp_dir();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "found").unwrap();
+        let fake = Fake::new(vec![
+            vec![call("read", json!({"path": path}))],
+            vec![call("read", json!({"path": path}))],
+            vec![say("report")],
+        ])
+        .with_usage(Usage { input, ..USAGE });
+        let policy = Policy::new(
+            Mode::Ask,
+            crate::permissions::Rules::default(),
+            None,
+            dir.clone(),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let finished = run_child(Child {
+            id: "c1",
+            description: "map",
+            task: "map it",
+            prompt: crate::prompt::system_prompt(&[], Vec::new()),
+            model: &fake,
+            policy: &policy,
+            tx: &tx,
+            cancel: &Arc::new(AtomicBool::new(false)),
+            transcript: None,
+            children: &Children::default(),
+            steer: None,
+            judge: None,
+            contract: None,
+            history: Vec::new(),
+            workdir: None,
+            fork: None,
+        })
+        .await;
+        assert_eq!(finished.result.unwrap(), "report");
+        assert!(fake.breaks.lock().unwrap().is_empty());
+        drop(tx);
+        let mut told = Vec::new();
+        while let Some(event) = rx.recv().await {
+            if let AgentEvent::Child { event, .. } = event
+                && let AgentEvent::Info(text) = *event
+            {
+                told.push(text);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        let bodies = fake
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| b.1.clone())
+            .collect();
+        (bodies, told)
+    }
+
+    #[tokio::test]
+    async fn a_child_past_half_its_window_is_told_once_to_wrap_up() {
+        let notices = |body: &Value| {
+            body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| {
+                    item["role"] == "developer"
+                        && item["content"][0]["text"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with(WRAP_UP))
+                })
+                .count()
+        };
+        let (bodies, told) = wrapping_child(70_000).await;
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(notices(&bodies[0]), 0);
+        // Appended after the first call's output, and never again.
+        let second = bodies[1]["input"].as_array().unwrap();
+        let last = second.last().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            last.starts_with(
+                "<context_notice>\nThis conversation has grown to 70000 tokens of a 128000-token"
+            ),
+            "{last}"
+        );
+        assert_eq!(notices(&bodies[2]), 1);
+        let asked: Vec<&String> = told.iter().filter(|t| t.contains("wrap up")).collect();
+        assert_eq!(
+            asked,
+            ["context at 70000 of 128000 tokens: asked to wrap up and report"]
+        );
+
+        let (bodies, told) = wrapping_child(60_000).await;
+        assert!(bodies.iter().all(|body| notices(body) == 0));
+        assert!(!told.iter().any(|t| t.contains("wrap up")), "{told:?}");
     }
 
     #[tokio::test]
@@ -7845,6 +8033,7 @@ mod tests {
             None,
             None,
             Some(&context),
+            None,
             None,
         );
         let (finished, mut completion) = oneshot::channel();

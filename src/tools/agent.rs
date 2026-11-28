@@ -1169,7 +1169,7 @@ mod tests {
     /// The tool, the events it emits, and the reports its children post.
     struct Harness {
         agent: Agent,
-        _events: mpsc::UnboundedReceiver<AgentEvent>,
+        events: mpsc::UnboundedReceiver<AgentEvent>,
         results: mpsc::UnboundedReceiver<ChildResult>,
     }
 
@@ -1229,7 +1229,7 @@ mod tests {
         };
         Harness {
             agent,
-            _events: rx,
+            events: rx,
             results,
         }
     }
@@ -2224,6 +2224,15 @@ src/kem.rs:40-120.\n{}",
             "{second}"
         );
         assert_eq!(task(2), "now more");
+        // The pane opens on the task as `ChildStarted` carries it, so it shows the index
+        // the child read.
+        let mut shown = Vec::new();
+        while let Ok(event) = harness.events.try_recv() {
+            if let AgentEvent::ChildStarted { task, .. } = event {
+                shown.push(task);
+            }
+        }
+        assert_eq!(shown, [task(0), second, task(2)]);
         // Byte-identical shared prefix, with the guidance in it.
         for key in ["instructions", "tools"] {
             assert_eq!(bodies[0].1[key], bodies[1].1[key], "{key}");
