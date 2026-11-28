@@ -121,6 +121,11 @@ impl Snapshot {
         self.allow_rules().is_empty() && self.files[SOURCES.len()..].iter().all(Option::is_none)
     }
 
+    /// `.bhai/config.toml` as read, if it could be.
+    pub fn config(&self) -> Option<&[u8]> {
+        self.files[SOURCES.len()].as_deref()
+    }
+
     /// The allow rules the files hold, parsed as startup loads them.
     pub fn load_allow(&self) -> Vec<Rule> {
         let mut rules = Vec::new();
@@ -261,6 +266,10 @@ mod tests {
         assert!(snapshot.load_allow().iter().all(|r| r.repo));
         assert!(trust.matches(&snapshot));
         assert!(!trust.matches(&trust.snapshot()));
+        assert_eq!(snapshot.config(), None);
+        std::fs::create_dir_all(repo.join(".bhai")).unwrap();
+        std::fs::write(repo.join(crate::config::PROJECT), "[bash]\n").unwrap();
+        assert_eq!(trust.snapshot().config(), Some(&b"[bash]\n"[..]));
         let without_claude = trust.with_claude(false).snapshot();
         assert_eq!(
             without_claude.allow_rules(),

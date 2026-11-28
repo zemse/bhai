@@ -1204,6 +1204,10 @@ async fn stdio(server: &Server, log_dir: &Path) -> Result<(Service, Option<Group
         .with_context(|| format!("creating {}", log_path.display()))?;
     let mut command = tokio::process::Command::new(&server.command);
     crate::childenv::scrub(&mut command);
+    // Before the server's own `env`, which wins, `PATH` included.
+    let configured = crate::childenv::configured();
+    configured.apply(&mut command);
+    configured.apply_path(&mut command);
     command
         .args(&server.args)
         .envs(&server.env)

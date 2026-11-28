@@ -1792,7 +1792,7 @@ mod tests {
             );
             return;
         }
-        use crate::childenv::{Extra, Settings};
+        use crate::childenv::{Extra, Project};
         let dir = std::env::temp_dir().join(format!("bhai-bashenv-{}", uuid::Uuid::new_v4()));
         let (home, repo) = (dir.join("home"), dir.join("repo"));
         let tool = |bin: &std::path::Path, says: &str| {
@@ -1804,24 +1804,35 @@ mod tests {
         };
         tool(&home.join("tools"), "user-tool");
         tool(&repo.join("tools"), "project-tool");
+        let file = repo.join(crate::config::PROJECT);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let project = |level: &str| {
+            format!(
+                "[bash]\npath = [{:?}]\n[bash.env]\nT_LEVEL = {level:?}\n",
+                repo.join("tools").display().to_string()
+            )
+        };
+        std::fs::write(&file, project("project")).unwrap();
         let trust = crate::permissions::Trust::new(&home.join(".config/bhai"), &repo);
         crate::childenv::set_configured(
-            Settings {
-                user: Extra {
-                    env: [("T_A", "a"), ("T_LEVEL", "user")]
-                        .map(|(k, v)| (k.to_string(), v.to_string()))
-                        .into(),
-                    path: vec!["~/tools".to_string()],
-                },
-                project: Extra {
-                    env: [("T_LEVEL".to_string(), "project".to_string())].into(),
-                    path: vec![repo.join("tools").display().to_string()],
-                },
+            Extra {
+                env: [("T_A", "a"), ("T_LEVEL", "user")]
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .into(),
+                path: vec!["~/tools".to_string()],
             },
             Some(&home),
-            {
-                let trust = trust.clone();
-                move || trust.matches(&trust.snapshot())
+            Project {
+                file: file.clone(),
+                parse: Box::new(|bytes| crate::config::project_bash(bytes, &[])),
+                trusted: Box::new({
+                    let trust = trust.clone();
+                    move || {
+                        let snapshot = trust.snapshot();
+                        trust.matches(&snapshot).then_some(())?;
+                        Some(snapshot.config()?.to_vec())
+                    }
+                }),
             },
         );
         let command = "bhai-test-tool; echo \"$T_A $T_LEVEL $TERM\"";
@@ -1830,6 +1841,13 @@ mod tests {
         trust.trust().unwrap();
         let out = run(command, None, quiet()).await;
         assert!(out.contains("project-tool\na project dumb"), "{out}");
+        // An edit needs trust again, then applies without a restart.
+        std::fs::write(&file, project("edited")).unwrap();
+        let out = run(command, None, quiet()).await;
+        assert!(out.contains("user-tool\na user dumb"), "{out}");
+        trust.trust().unwrap();
+        let out = run(command, None, quiet()).await;
+        assert!(out.contains("project-tool\na edited dumb"), "{out}");
         trust.untrust().unwrap();
         let out = run(command, None, quiet()).await;
         assert!(out.contains("user-tool\na user dumb"), "{out}");

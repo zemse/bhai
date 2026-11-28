@@ -13,7 +13,7 @@
 //! never the reverse. `[bash] sudo` likewise: a project file may turn it off, never on.
 //! A project file's `[bash] env` and `path` apply only while `/trust` holds for the
 //! project, since a repo that put its own directory first on `PATH` could stand in for any
-//! command the user approves.
+//! command the user approves; they are read again when the file changes.
 //! `[egress]`, the allowlist and secrets of the proxy bash goes out through, is the
 //! global file's alone. So are `[dictation]` and `[notify]`, since they name commands to run.
 //! `web_search` is off unless the global file turns it on, since each search sends the
@@ -89,8 +89,9 @@ pub struct Config {
     pub sandbox: crate::sandbox::Settings,
     /// `[bash] sudo`: `sudo -A` asks for the password in the terminal.
     pub sudo: bool,
-    /// `[bash] env` and `path`: what bash commands get on top of what bhai inherited.
-    pub bash_env: crate::childenv::Settings,
+    /// `[bash] env` and `path` from the global file: what bash, hook and stdio MCP
+    /// children get on top of what bhai inherited. The project file's are `project_bash`.
+    pub bash_env: crate::childenv::Extra,
     /// `[egress]`: the proxy bash goes out through, or `None` for none.
     pub egress: Option<crate::egress::Settings>,
     /// `[dictation]`: the recorder and transcriber ctrl+space runs, or `None` for none.
@@ -133,7 +134,7 @@ impl Default for Config {
             pass_env: Vec::new(),
             sandbox: crate::sandbox::Settings::default(),
             sudo: false,
-            bash_env: crate::childenv::Settings::default(),
+            bash_env: crate::childenv::Extra::default(),
             egress: None,
             #[cfg(feature = "dictation")]
             dictation: None,
@@ -266,6 +267,34 @@ struct BashLayer {
     env: BTreeMap<String, String>,
     #[serde(default)]
     path: Vec<String>,
+}
+
+/// `[bash] env` and `path`, refused if they would put back what bash takes out.
+fn bash_extra(bash: &BashLayer, pass_env: &[String]) -> Result<crate::childenv::Extra, String> {
+    for name in bash.env.keys() {
+        if let Some(why) = crate::childenv::refused(name, pass_env) {
+            return Err(format!("[bash] env: {why}"));
+        }
+    }
+    if let Some(why) = bash
+        .path
+        .iter()
+        .find_map(|d| crate::childenv::refused_dir(d))
+    {
+        return Err(format!("[bash] path: {why}"));
+    }
+    Ok(crate::childenv::Extra {
+        env: bash.env.clone(),
+        path: bash.path.clone(),
+    })
+}
+
+/// A project file's `[bash] env` and `path` from its bytes, refused as `load` refuses
+/// them; `pass_env` is the global file's.
+pub fn project_bash(bytes: &[u8], pass_env: &[String]) -> Result<crate::childenv::Extra, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let layer: Layer = toml::from_str(text).map_err(|e| e.to_string())?;
+    bash_extra(&layer.bash, pass_env)
 }
 
 /// `skills = false`, or a `[skills]` table.
@@ -498,27 +527,13 @@ impl Config {
         {
             self.sudo = sudo;
         }
-        for name in layer.bash.env.keys() {
-            if let Some(why) = crate::childenv::refused(name, &self.pass_env) {
-                return Err(bad(format!("[bash] env: {why}")));
-            }
+        let extra = bash_extra(&layer.bash, &self.pass_env).map_err(bad)?;
+        // The project's is read again by `project_bash` for each command, since it applies
+        // only while the project is trusted and the file may change during the session.
+        if trusted {
+            self.bash_env.env.extend(extra.env);
+            self.bash_env.path.extend(extra.path);
         }
-        if let Some(why) = layer
-            .bash
-            .path
-            .iter()
-            .find_map(|d| crate::childenv::refused_dir(d))
-        {
-            return Err(bad(format!("[bash] path: {why}")));
-        }
-        // The project's is kept apart: it applies only while the project is trusted, which
-        // can change during the session.
-        let extra = match trusted {
-            true => &mut self.bash_env.user,
-            false => &mut self.bash_env.project,
-        };
-        extra.env.extend(layer.bash.env.clone());
-        extra.path.extend(layer.bash.path.iter().cloned());
         if trusted {
             if let Some(tart) = &layer.tart {
                 self.tart = tart.clone();
@@ -885,11 +900,13 @@ mod tests {
             "[bash]\npath = [\"/repo/bin\"]\n[bash.env]\nLEVEL = \"project\"\n",
         );
         let env = Config::load(Some(&home), &cwd).unwrap().bash_env;
-        assert_eq!(env.user.path, ["~/.local/node/bin", "/opt/tools"]);
-        assert_eq!(env.user.env["NODE_ENV"], "development");
-        assert_eq!(env.user.env["LEVEL"], "user");
-        assert_eq!(env.project.path, ["/repo/bin"]);
-        assert_eq!(env.project.env["LEVEL"], "project");
+        assert_eq!(env.path, ["~/.local/node/bin", "/opt/tools"]);
+        assert_eq!(env.env["NODE_ENV"], "development");
+        assert_eq!(env.env["LEVEL"], "user");
+        let project = std::fs::read(cwd.join(PROJECT)).unwrap();
+        let project = project_bash(&project, &[]).unwrap();
+        assert_eq!(project.path, ["/repo/bin"]);
+        assert_eq!(project.env["LEVEL"], "project");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -909,6 +926,9 @@ mod tests {
             write(&cwd.join(".bhai/config.toml"), text);
             let error = Config::load(Some(&home), &cwd).unwrap_err().to_string();
             assert!(error.contains(says), "{text}: {error}");
+            // Read again mid-session, the same file is refused the same way.
+            let error = project_bash(text.as_bytes(), &[]).unwrap_err();
+            assert!(error.contains(says), "{text}: {error}");
         }
         // `pass_env` is the user's way to let a credential through, and so to set one.
         write(&global_path(&home), "[bash]\npass_env = [\"NPM_TOKEN\"]\n");
@@ -916,8 +936,9 @@ mod tests {
             &cwd.join(".bhai/config.toml"),
             "[bash.env]\nNPM_TOKEN = \"x\"\n",
         );
-        let env = Config::load(Some(&home), &cwd).unwrap().bash_env;
-        assert_eq!(env.project.env["NPM_TOKEN"], "x");
+        let config = Config::load(Some(&home), &cwd).unwrap();
+        let project = project_bash(b"[bash.env]\nNPM_TOKEN = \"x\"\n", &config.pass_env);
+        assert_eq!(project.unwrap().env["NPM_TOKEN"], "x");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -268,6 +268,11 @@ impl Hooks {
         match handler {
             Handler::Command { command, .. } => {
                 let mut process = tokio::process::Command::new("/bin/bash");
+                crate::childenv::scrub(&mut process);
+                let configured = crate::childenv::configured();
+                configured.apply(&mut process);
+                configured.apply_path(&mut process);
+                crate::childenv::non_interactive(&mut process);
                 process
                     .args(["-c", command])
                     .current_dir(&self.cwd)
@@ -277,8 +282,6 @@ impl Hooks {
                     .kill_on_drop(true)
                     .env("BHAI_PROJECT_DIR", &self.cwd)
                     .env("CLAUDE_PROJECT_DIR", &self.cwd);
-                crate::childenv::scrub(&mut process);
-                crate::childenv::non_interactive(&mut process);
                 #[cfg(unix)]
                 process.process_group(0);
                 let mut child = process.spawn().context("starting hook command")?;
@@ -579,6 +582,50 @@ mod tests {
             std::fs::canonicalize(&dir).unwrap()
         );
         tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    /// Runs itself as a child, since the configured environment is set once per process.
+    #[tokio::test]
+    async fn commands_get_the_configured_environment() {
+        const NAME: &str = "hooks::tests::commands_get_the_configured_environment";
+        if std::env::var_os("BHAI_TEST_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("BHAI_TEST_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::tools::temp_dir();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("bhai-hook-tool");
+        std::fs::write(&tool, "#!/bin/sh\necho hook-tool\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::childenv::set_configured(
+            crate::childenv::Extra {
+                env: [("T_HOOK".to_string(), "user".to_string())].into(),
+                path: vec![bin.display().to_string()],
+            },
+            None,
+            crate::childenv::Project {
+                file: dir.join("absent.toml"),
+                parse: Box::new(|_| Ok(crate::childenv::Extra::default())),
+                trusted: Box::new(|| None),
+            },
+        );
+        let result = hooks("cat >/dev/null; echo \"$T_HOOK $(bhai-hook-tool) $TERM\" >&2; exit 2")
+            .fire(Event::PreToolUse, "bash", json!({}))
+            .await;
+        assert_eq!(result.blocked.as_deref(), Some("user hook-tool dumb"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

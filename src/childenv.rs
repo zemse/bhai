@@ -1,5 +1,5 @@
-//! The environment bash and stdio MCP children get: what bhai inherited, less the names
-//! that look like credentials. `env` is on the read-only list, so anything left in
+//! The environment bash, hook and stdio MCP children get: what bhai inherited, less the
+//! names that look like credentials. `env` is on the read-only list, so anything left in
 //! would land in history, the session file and the backend. A `-l` profile can export a
 //! secret again; this only covers what bhai itself inherited. `[bash] env` and `path`
 //! add to it, and may not put back what it takes out.
@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub const TERMINAL_SOCKET_ENV: &str = "BHAI_TERMINAL_SOCKET";
 
@@ -92,49 +92,102 @@ pub struct Extra {
     pub path: Vec<String>,
 }
 
-/// `[bash] env` and `path`: the global file's, and the project file's, which applies only
-/// while the project is trusted.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Settings {
-    pub user: Extra,
-    pub project: Extra,
+/// What applies: the project's over the user's, when there is a trusted one.
+fn merged(user: &Extra, project: Option<&Extra>) -> Extra {
+    let mut extra = user.clone();
+    if let Some(project) = project {
+        extra.env.extend(project.env.clone());
+        extra.path.splice(0..0, project.path.iter().cloned());
+    }
+    extra
 }
 
-impl Settings {
-    /// What applies: the project's over the user's when `trusted`, the user's alone if not.
-    fn merged(&self, trusted: bool) -> Extra {
-        let mut extra = self.user.clone();
-        if trusted {
-            extra.env.extend(self.project.env.clone());
-            extra.path.splice(0..0, self.project.path.iter().cloned());
+type Parse = Box<dyn Fn(&[u8]) -> Result<Extra, String> + Send + Sync>;
+type Trusted = Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
+/// The project file's `[bash]`, read again when it changes.
+pub struct Project {
+    pub file: PathBuf,
+    /// `env` and `path` from the file's bytes, refused as at startup.
+    pub parse: Parse,
+    /// The file's bytes as the trust store holds them, or `None` while it is not trusted.
+    pub trusted: Trusted,
+}
+
+/// The file as last read: its stamp, bytes and values.
+struct Loaded {
+    stamp: Option<(std::time::SystemTime, u64)>,
+    bytes: Vec<u8>,
+    extra: Extra,
+}
+
+fn stamp(file: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(file).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+impl Project {
+    fn read(&self) -> Loaded {
+        let stamp = stamp(&self.file);
+        let bytes = stamp
+            .and_then(|_| std::fs::read(&self.file).ok())
+            .unwrap_or_default();
+        Loaded {
+            stamp,
+            extra: self.parse_or_none(&bytes),
+            bytes,
         }
-        extra
+    }
+
+    /// A file that no longer parses sets nothing, rather than what it set before.
+    fn parse_or_none(&self, bytes: &[u8]) -> Extra {
+        (self.parse)(bytes).unwrap_or_else(|why| {
+            tracing::warn!("{}: {why}; its [bash] values are off", self.file.display());
+            Extra::default()
+        })
     }
 }
 
-/// Whether the project is trusted now.
-type Trusted = Box<dyn Fn() -> bool + Send + Sync>;
-
 struct Configured {
-    settings: Settings,
+    user: Extra,
     home: Option<PathBuf>,
-    trusted: Trusted,
+    project: Project,
+    last: Mutex<Loaded>,
 }
 
 static CONFIGURED: OnceLock<Configured> = OnceLock::new();
 
-/// Named once for the process, like `pass_env`. Trust is read again for every command, so
-/// `/trust` and `/untrust` take effect on the next one.
-pub fn set_configured(
-    settings: Settings,
-    home: Option<&Path>,
-    trusted: impl Fn() -> bool + Send + Sync + 'static,
-) {
+/// Named once for the process, like `pass_env`. The project file is read again when its
+/// mtime or size moves, and trust for every command, so an edit, `/trust` and `/untrust`
+/// take effect on the next one.
+pub fn set_configured(user: Extra, home: Option<&Path>, project: Project) {
+    let last = Mutex::new(project.read());
     let _ = CONFIGURED.set(Configured {
-        settings,
+        user,
         home: home.map(Path::to_path_buf),
-        trusted: Box::new(trusted),
+        project,
+        last,
     });
+}
+
+impl Configured {
+    /// The project's values, if trusted now.
+    fn project(&self) -> Option<Extra> {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if stamp(&self.project.file) != last.stamp {
+            *last = self.project.read();
+        }
+        // The store is read only when there is something for it to let in.
+        if last.extra.env.is_empty() && last.extra.path.is_empty() {
+            return None;
+        }
+        let trusted = (self.project.trusted)()?;
+        // Changed since the stat: what applies is what the store vouches for.
+        if trusted != last.bytes {
+            return Some(self.project.parse_or_none(&trusted));
+        }
+        Some(last.extra.clone())
+    }
 }
 
 /// Why `name` may not be set by `[bash] env`, if it may not.
@@ -174,10 +227,8 @@ pub fn configured() -> Extra {
     let Some(configured) = CONFIGURED.get() else {
         return Extra::default();
     };
-    let project = &configured.settings.project;
-    // The store is read only when there is something for it to let in.
-    let trusted = (!project.env.is_empty() || !project.path.is_empty()) && (configured.trusted)();
-    let mut extra = configured.settings.merged(trusted);
+    let project = configured.project();
+    let mut extra = merged(&configured.user, project.as_ref());
     extra.path = extra
         .path
         .iter()
@@ -198,6 +249,21 @@ impl Extra {
     /// bhai fixes is never overridden.
     pub fn apply(&self, command: &mut tokio::process::Command) {
         command.envs(&self.env);
+    }
+
+    /// Put `path` in front of `PATH` in `command`'s environment, for a child that runs no
+    /// login profile to rebuild it. A relative program name is then looked up there too.
+    pub fn apply_path(&self, command: &mut tokio::process::Command) {
+        if self.path.is_empty() {
+            return;
+        }
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let mut path = OsString::from(self.path.join(":"));
+        if !inherited.is_empty() {
+            path.push(":");
+            path.push(inherited);
+        }
+        command.env("PATH", path);
     }
 
     /// `script` with `path` put in front of `PATH`. It is done in the script because a
@@ -285,18 +351,76 @@ mod tests {
 
     #[test]
     fn a_trusted_project_goes_first_and_an_untrusted_one_not_at_all() {
-        let settings = Settings {
-            user: extra(&[("A", "user"), ("B", "user")], &["/u1", "/u2"]),
-            project: extra(&[("B", "project")], &["/p1", "/p2"]),
-        };
-        assert_eq!(settings.merged(false), settings.user);
+        let user = extra(&[("A", "user"), ("B", "user")], &["/u1", "/u2"]);
+        let project = extra(&[("B", "project")], &["/p1", "/p2"]);
+        assert_eq!(merged(&user, None), user);
         assert_eq!(
-            settings.merged(true),
+            merged(&user, Some(&project)),
             extra(
                 &[("A", "user"), ("B", "project")],
                 &["/p1", "/p2", "/u1", "/u2"]
             )
         );
+    }
+
+    #[test]
+    fn the_project_file_is_read_again_when_it_changes_and_applies_as_trusted() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("bhai-childenv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "A=1").unwrap();
+        let parses = Arc::new(AtomicUsize::new(0));
+        let store: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+        let project = Project {
+            file: file.clone(),
+            parse: Box::new({
+                let parses = parses.clone();
+                move |bytes| {
+                    parses.fetch_add(1, Ordering::SeqCst);
+                    let text = std::str::from_utf8(bytes).unwrap();
+                    let env = text
+                        .split_whitespace()
+                        .map(|pair| pair.split_once('=').ok_or("no ="))
+                        .map(|kv| kv.map(|(k, v)| (k.to_string(), v.to_string())))
+                        .collect::<Result<_, _>>()?;
+                    Ok(Extra { env, path: vec![] })
+                }
+            }),
+            trusted: Box::new({
+                let store = store.clone();
+                move || store.lock().unwrap().clone()
+            }),
+        };
+        let configured = Configured {
+            user: Extra::default(),
+            home: None,
+            last: Mutex::new(project.read()),
+            project,
+        };
+        let env = |c: &Configured| c.project().map(|e| e.env.into_iter().collect::<Vec<_>>());
+        let pair = |k: &str, v: &str| Some(vec![(k.to_string(), v.to_string())]);
+        assert_eq!(env(&configured), None);
+        *store.lock().unwrap() = Some(b"A=1".to_vec());
+        assert_eq!(env(&configured), pair("A", "1"));
+        assert_eq!(env(&configured), pair("A", "1"));
+        assert_eq!(
+            parses.load(Ordering::SeqCst),
+            1,
+            "unchanged, not parsed again"
+        );
+        // An edit is read on the next command, but applies only once trusted.
+        std::fs::write(&file, "A=22").unwrap();
+        assert_eq!(env(&configured), pair("A", "1"));
+        *store.lock().unwrap() = Some(b"A=22".to_vec());
+        assert_eq!(env(&configured), pair("A", "22"));
+        // A file that stops parsing sets nothing.
+        std::fs::write(&file, "broken").unwrap();
+        assert_eq!(env(&configured), None);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(env(&configured), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

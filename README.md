@@ -155,9 +155,9 @@ a project file may set `consolidate = false`; only `~/.config/bhai/config.toml` 
 
 ### command environment
 
-`[bash] path` puts directories in front of `PATH` for every bash command, in order, and `[bash] env` sets variables for them. both reach subagents, background commands and monitors. a path entry is absolute or under `~/`; it is prepended after the login profile runs, so a profile that rebuilds `PATH` does not push it back. `env` may not set `PATH`, the variables bhai fixes for every command (`TERM`, `NO_COLOR`, `PAGER`, `GIT_PAGER`, `GIT_TERMINAL_PROMPT`, `LANG`, `LC_ALL`, anything starting `BHAI_`), or a credential-looking name that `pass_env` does not list.
+`[bash] path` puts directories in front of `PATH` for every bash command, in order, and `[bash] env` sets variables for them. both reach subagents, background commands and monitors, and hook commands and stdio MCP servers get them too (a server's own `env` wins over them). a path entry is absolute or under `~/`; it is prepended after the login profile runs, so a profile that rebuilds `PATH` does not push it back. `env` may not set `PATH`, the variables bhai fixes for every command (`TERM`, `NO_COLOR`, `PAGER`, `GIT_PAGER`, `GIT_TERMINAL_PROMPT`, `LANG`, `LC_ALL`, anything starting `BHAI_`), or a credential-looking name that `pass_env` does not list.
 
-in `~/.config/bhai/config.toml` they always apply. a project's `.bhai/config.toml` may set them too, but they apply only while the project is trusted (`/trust`), and its directories go before yours and its variables over yours; `/untrust` drops them from the next command.
+in `~/.config/bhai/config.toml` they always apply. a project's `.bhai/config.toml` may set them too, but they apply only while the project is trusted (`/trust`), and its directories go before yours and its variables over yours; `/untrust` drops them from the next command. the file is read again when it changes, and since trust covers it, an edit applies from the next command after `/trust`, without a restart.
 
 ```toml
 [bash]
