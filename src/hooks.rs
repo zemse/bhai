@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::task::futures::TaskLocalFuture;
 
 const OUTPUT_LIMIT: u64 = 64 * 1024;
 
@@ -73,31 +74,33 @@ struct Group {
 enum Handler {
     Command {
         command: String,
-        #[serde(default = "timeout")]
-        timeout: u64,
+        #[serde(default)]
+        timeout: Option<u64>,
     },
     Http {
         url: String,
         #[serde(default)]
         headers: BTreeMap<String, String>,
-        #[serde(default = "timeout")]
-        timeout: u64,
+        #[serde(default)]
+        timeout: Option<u64>,
     },
 }
 
-fn timeout() -> u64 {
-    60
-}
-
 impl Handler {
-    fn timeout(&self) -> Duration {
-        Duration::from_secs(match self {
-            Self::Command { timeout, .. } | Self::Http { timeout, .. } => *timeout,
-        })
+    /// SessionEnd holds up the exit, so as in Claude Code it gets 1.5 seconds unless the
+    /// handler asks for more, and never more than 60.
+    fn timeout(&self, event: Event) -> Duration {
+        let (Self::Command { timeout, .. } | Self::Http { timeout, .. }) = self;
+        match (event, timeout) {
+            (Event::SessionEnd, None) => Duration::from_millis(1500),
+            (Event::SessionEnd, Some(secs)) => Duration::from_secs((*secs).min(60)),
+            (_, timeout) => Duration::from_secs(timeout.unwrap_or(60)),
+        }
     }
 
     fn validate(&self) -> Result<()> {
-        if self.timeout().is_zero() || self.timeout() > Duration::from_secs(600) {
+        let (Self::Command { timeout, .. } | Self::Http { timeout, .. }) = self;
+        if timeout.is_some_and(|secs| secs == 0 || secs > 600) {
             bail!("hook timeout must be between 1 and 600 seconds");
         }
         match self {
@@ -119,18 +122,92 @@ impl Handler {
     }
 }
 
+/// The identifiers every handler is told: whose session, which transcript, and the child
+/// agent it fires in, if any.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Scope {
+    pub session_id: String,
+    pub transcript_path: Option<PathBuf>,
+    pub agent_id: Option<String>,
+    pub agent_type: Option<String>,
+    pub agent_transcript_path: Option<PathBuf>,
+}
+
+tokio::task_local! {
+    static SCOPE: Scope;
+}
+
+impl Scope {
+    /// The scope of the task this runs on; empty outside any session.
+    pub fn current() -> Self {
+        SCOPE.try_with(Clone::clone).unwrap_or_default()
+    }
+
+    /// The same session, as seen from inside child `id`.
+    pub fn child(&self, id: &str, identity: &str, transcript: Option<&Path>) -> Self {
+        Self {
+            agent_id: Some(id.to_string()),
+            agent_type: Some(identity.to_string()),
+            agent_transcript_path: transcript.map(Path::to_path_buf),
+            ..self.clone()
+        }
+    }
+
+    pub fn run<F: std::future::Future>(self, future: F) -> TaskLocalFuture<Self, F> {
+        SCOPE.scope(self, future)
+    }
+
+    /// `future` with the current scope, for a task spawned off this one.
+    pub fn inherit<F: std::future::Future>(future: F) -> TaskLocalFuture<Self, F> {
+        Self::current().run(future)
+    }
+
+    fn fill(&self, object: &mut serde_json::Map<String, Value>) {
+        if !self.session_id.is_empty() {
+            object.insert("session_id".into(), json!(self.session_id));
+        }
+        let fields = [
+            (
+                "transcript_path",
+                self.transcript_path.as_ref().map(|p| json!(p)),
+            ),
+            ("agent_id", self.agent_id.as_ref().map(|id| json!(id))),
+            (
+                "agent_type",
+                self.agent_type.as_ref().map(|kind| json!(kind)),
+            ),
+            (
+                "agent_transcript_path",
+                self.agent_transcript_path.as_ref().map(|p| json!(p)),
+            ),
+        ];
+        for (key, value) in fields {
+            if let Some(value) = value {
+                object.insert(key.into(), value);
+            }
+        }
+    }
+}
+
 /// Loaded handlers. Project files are only read when the caller grants project trust.
 #[derive(Debug, Default)]
 pub struct Hooks {
     settings: Vec<Settings>,
     cwd: PathBuf,
+    /// The permission mode under Claude Code's names, sent with every event.
+    mode: Option<&'static str>,
 }
 
 /// Effects returned to the lifecycle owner; errors are never permission approvals.
 #[derive(Debug, Default, PartialEq)]
 pub struct Outcome {
     pub blocked: Option<String>,
+    /// `continue: false`: whatever the event, the turn goes no further.
+    pub halt: Option<String>,
     pub ask: bool,
+    /// A PermissionDenied handler said the model may try the call again.
+    pub retry: bool,
+    pub title: Option<String>,
     pub updated_input: Option<Value>,
     pub context: Vec<String>,
     pub notices: Vec<String>,
@@ -149,16 +226,14 @@ impl Hooks {
         let mut loaded = Self {
             settings: Vec::new(),
             cwd: cwd.to_path_buf(),
+            mode: None,
         };
         let mut notices = Vec::new();
         for path in paths {
             match Self::read(&path).await {
                 Ok(Some(settings)) => {
                     for event in settings.hooks.keys() {
-                        if !matches!(
-                            event,
-                            Event::PreToolUse | Event::PostToolUse | Event::PostToolUseFailure
-                        ) {
+                        if !wired(*event) {
                             notices.push(format!(
                                 "hooks in {}: {event:?} is not yet wired into the built-in runtime",
                                 path.display()
@@ -178,6 +253,20 @@ impl Hooks {
     pub fn with_workdir(mut self, cwd: &Path) -> Self {
         self.cwd = cwd.to_path_buf();
         self
+    }
+
+    pub fn with_mode(mut self, mode: crate::permissions::Mode) -> Self {
+        self.mode = Some(match mode {
+            crate::permissions::Mode::Ask => "default",
+            crate::permissions::Mode::Auto => "auto",
+            crate::permissions::Mode::Bypass => "bypassPermissions",
+        });
+        self
+    }
+
+    /// Whether any handler is configured for `event`, so a caller can skip building input.
+    pub fn any(&self, event: Event) -> bool {
+        self.settings.iter().any(|s| s.hooks.contains_key(&event))
     }
 
     async fn read(path: &Path) -> Result<Option<Settings>> {
@@ -217,6 +306,10 @@ impl Hooks {
             };
             object.insert("hook_event_name".into(), json!(event));
             object.insert("cwd".into(), json!(self.cwd));
+            if let Some(mode) = self.mode {
+                object.insert("permission_mode".into(), json!(mode));
+            }
+            Scope::current().fill(object);
             let mut groups: Vec<&Group> = Vec::new();
             for settings in &self.settings {
                 if let Some(found) = settings.hooks.get(&event) {
@@ -224,12 +317,13 @@ impl Hooks {
                 }
             }
             for group in groups {
-                if !matches(&group.matcher, matcher) {
+                if takes_matcher(event) && !matches(&group.matcher, matcher) {
                     continue;
                 }
                 for handler in &group.hooks {
                     let result =
-                        tokio::time::timeout(handler.timeout(), self.run(handler, &input)).await;
+                        tokio::time::timeout(handler.timeout(event), self.run(handler, &input))
+                            .await;
                     match result {
                         Ok(Ok((code, stdout, stderr))) => {
                             if code == 2 {
@@ -381,11 +475,41 @@ fn matches(pattern: &str, name: &str) -> bool {
     pattern.is_empty() || pattern.split('|').any(|p| p == "*" || p == name)
 }
 
+/// The events the runtime fires. The rest load, with a notice, and never run.
+fn wired(event: Event) -> bool {
+    matches!(
+        event,
+        Event::SessionStart
+            | Event::SessionEnd
+            | Event::UserPromptSubmit
+            | Event::UserPromptExpansion
+            | Event::PreToolUse
+            | Event::PermissionRequest
+            | Event::PermissionDenied
+            | Event::PostToolUse
+            | Event::PostToolUseFailure
+            | Event::PostToolBatch
+            | Event::Stop
+            | Event::StopFailure
+            | Event::SubagentStop
+    )
+}
+
+/// Claude Code ignores the matcher of the other events, so a group with one still runs.
+fn takes_matcher(event: Event) -> bool {
+    !matches!(
+        event,
+        Event::UserPromptSubmit | Event::Stop | Event::PostToolBatch
+    )
+}
+
+/// Exit code 2 and `decision: "block"` decide these; PermissionRequest decides only
+/// through its `decision` object.
 fn blocks(event: Event) -> bool {
     matches!(
         event,
         Event::PreToolUse
-            | Event::PermissionRequest
+            | Event::PostToolBatch
             | Event::UserPromptSubmit
             | Event::UserPromptExpansion
             | Event::Stop
@@ -406,17 +530,25 @@ fn apply(event: Event, value: &Value, outcome: &mut Outcome) {
             .unwrap_or("Blocked by a lifecycle hook")
             .to_string()
     };
-    if blocks(event)
-        && (value.get("continue") == Some(&json!(false))
-            || value.get("decision").and_then(Value::as_str) == Some("block"))
-    {
-        outcome.blocked = Some(
+    let halted = value.get("continue") == Some(&json!(false));
+    if halted {
+        outcome.halt = Some(
             value
                 .get("stopReason")
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(reason),
         );
+    }
+    // On a stop, blocking is carrying on, which `continue: false` is the opposite of.
+    let stops = matches!(event, Event::Stop | Event::SubagentStop);
+    if blocks(event)
+        && ((halted && !stops) || value.get("decision").and_then(Value::as_str) == Some("block"))
+    {
+        outcome.blocked = Some(match halted && !stops {
+            true => outcome.halt.clone().unwrap_or_else(reason),
+            false => reason(),
+        });
     }
     let Some(specific) = value.get("hookSpecificOutput") else {
         return;
@@ -430,7 +562,38 @@ fn apply(event: Event, value: &Value, outcome: &mut Outcome) {
     if let Some(context) = specific.get("additionalContext").and_then(Value::as_str) {
         outcome.context.push(context.to_string());
     }
-    if matches!(event, Event::PreToolUse | Event::PermissionRequest) {
+    if matches!(event, Event::SessionStart | Event::UserPromptSubmit)
+        && let Some(title) = specific.get("sessionTitle").and_then(Value::as_str)
+        && !title.trim().is_empty()
+    {
+        outcome.title = Some(title.trim().to_string());
+    }
+    if event == Event::PermissionDenied && specific.get("retry") == Some(&json!(true)) {
+        outcome.retry = true;
+    }
+    if event == Event::PermissionRequest
+        && let Some(decision) = specific.get("decision")
+    {
+        match decision.get("behavior").and_then(Value::as_str) {
+            Some("deny") => {
+                outcome.blocked = Some(
+                    decision
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Denied by a lifecycle hook")
+                        .to_string(),
+                );
+                if decision.get("interrupt") == Some(&json!(true)) {
+                    outcome.halt = outcome.blocked.clone();
+                }
+            }
+            Some("allow") => outcome
+                .notices
+                .push("hook allow does not override bhai's permission policy".into()),
+            _ => {}
+        }
+    }
+    if event == Event::PreToolUse {
         match specific.get("permissionDecision").and_then(Value::as_str) {
             Some("deny") => {
                 outcome.blocked = Some(
@@ -447,9 +610,7 @@ fn apply(event: Event, value: &Value, outcome: &mut Outcome) {
                 .push("hook allow does not override bhai's permission policy".into()),
             _ => {}
         }
-        if event == Event::PreToolUse
-            && let Some(updated) = specific.get("updatedInput")
-        {
+        if let Some(updated) = specific.get("updatedInput") {
             if updated.is_object() {
                 outcome.updated_input = Some(updated.clone());
             } else {
@@ -466,7 +627,7 @@ mod tests {
     use super::*;
 
     fn hooks(command: &str) -> Hooks {
-        Hooks { settings: vec![serde_json::from_value(json!({"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":command,"timeout":1}]}]}})).unwrap()], cwd: std::env::temp_dir() }
+        Hooks { settings: vec![serde_json::from_value(json!({"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":command,"timeout":1}]}]}})).unwrap()], cwd: std::env::temp_dir(), mode: None }
     }
 
     #[test]
@@ -560,6 +721,7 @@ mod tests {
         let engine = Hooks {
             settings: vec![serde_json::from_value(json!({"hooks":{"PreToolUse":[{"hooks":[{"type":"http","url":format!("http://{address}/hook")}]}]}})).unwrap()],
             cwd: std::env::temp_dir(),
+            mode: None,
         };
         let result = engine
             .fire(Event::PreToolUse, "bash", json!({"tool_name":"bash"}))
@@ -639,6 +801,137 @@ mod tests {
             .await;
         assert_eq!(result.blocked.as_deref(), Some("denied"));
         assert!(result.notices.is_empty());
+    }
+
+    fn engine(event: &str, matcher: &str, command: &str) -> Hooks {
+        Hooks {
+            settings: vec![serde_json::from_value(json!({"hooks":{event:[{"matcher":matcher,"hooks":[{"type":"command","command":command,"timeout":5}]}]}})).unwrap()],
+            cwd: std::env::temp_dir(),
+            mode: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn input_carries_the_scope_and_the_mode() {
+        let dir = crate::tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("input.json");
+        let engine = engine("SubagentStop", "Explore", &format!("cat > {file:?}"))
+            .with_mode(crate::permissions::Mode::Auto);
+        let scope = Scope {
+            session_id: "s1".into(),
+            transcript_path: Some("/t/s1.jsonl".into()),
+            ..Scope::default()
+        }
+        .child("c1", "Explore", Some(Path::new("/t/s1/c1.jsonl")));
+        let result = scope
+            .run(engine.fire(
+                Event::SubagentStop,
+                "Explore",
+                json!({"session_id": "other"}),
+            ))
+            .await;
+        assert_eq!(result, Outcome::default());
+        let input: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(input["session_id"], "s1");
+        assert_eq!(input["transcript_path"], "/t/s1.jsonl");
+        assert_eq!(input["agent_id"], "c1");
+        assert_eq!(input["agent_type"], "Explore");
+        assert_eq!(input["agent_transcript_path"], "/t/s1/c1.jsonl");
+        assert_eq!(input["permission_mode"], "auto");
+        std::fs::remove_file(&file).unwrap();
+        engine.fire(Event::SubagentStop, "Plan", json!({})).await;
+        assert!(!file.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn events_without_matchers_run_every_group() {
+        let result = engine("Stop", "ignored", "cat >/dev/null; echo again >&2; exit 2")
+            .fire(Event::Stop, "", json!({}))
+            .await;
+        assert_eq!(result.blocked.as_deref(), Some("again"));
+    }
+
+    #[test]
+    fn stop_and_permission_decisions_have_their_own_shapes() {
+        let mut result = Outcome::default();
+        apply(
+            Event::Stop,
+            &json!({"continue": false, "stopReason": "done"}),
+            &mut result,
+        );
+        assert_eq!(result.halt.as_deref(), Some("done"));
+        assert!(result.blocked.is_none());
+        let mut result = Outcome::default();
+        apply(
+            Event::Stop,
+            &json!({"decision": "block", "reason": "tests"}),
+            &mut result,
+        );
+        assert_eq!(result.blocked.as_deref(), Some("tests"));
+        let mut result = Outcome::default();
+        apply(
+            Event::PermissionRequest,
+            &json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"no","interrupt":true}}}),
+            &mut result,
+        );
+        assert_eq!(result.blocked.as_deref(), Some("no"));
+        assert_eq!(result.halt.as_deref(), Some("no"));
+        let mut result = Outcome::default();
+        apply(
+            Event::PermissionRequest,
+            &json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedInput":{"x":1}}}}),
+            &mut result,
+        );
+        assert!(result.blocked.is_none() && result.updated_input.is_none());
+        assert_eq!(result.notices.len(), 1);
+        let mut result = Outcome::default();
+        apply(
+            Event::PermissionDenied,
+            &json!({"hookSpecificOutput":{"hookEventName":"PermissionDenied","retry":true}}),
+            &mut result,
+        );
+        assert!(result.retry);
+        let mut result = Outcome::default();
+        apply(
+            Event::SessionStart,
+            &json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"branch","sessionTitle":"auth"}}),
+            &mut result,
+        );
+        assert_eq!(result.context, ["branch"]);
+        assert_eq!(result.title.as_deref(), Some("auth"));
+    }
+
+    #[tokio::test]
+    async fn exit_two_is_not_a_permission_request_decision() {
+        let result = engine(
+            "PermissionRequest",
+            "bash",
+            "cat >/dev/null; echo no >&2; exit 2",
+        )
+        .fire(Event::PermissionRequest, "bash", json!({}))
+        .await;
+        assert!(result.blocked.is_none());
+        assert_eq!(result.notices.len(), 1);
+    }
+
+    #[test]
+    fn session_end_gets_a_short_default_deadline() {
+        let handler = |timeout: Value| -> Handler {
+            serde_json::from_value(json!({"type":"command","command":"true","timeout":timeout}))
+                .unwrap()
+        };
+        let unset = handler(Value::Null);
+        assert_eq!(
+            unset.timeout(Event::SessionEnd),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(unset.timeout(Event::Stop), Duration::from_secs(60));
+        let long = handler(json!(600));
+        assert_eq!(long.timeout(Event::SessionEnd), Duration::from_secs(60));
+        assert_eq!(long.timeout(Event::Stop), Duration::from_secs(600));
+        assert!(handler(json!(0)).validate().is_err());
     }
 
     #[tokio::test]

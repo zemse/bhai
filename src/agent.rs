@@ -41,6 +41,9 @@ const MAX_ERROR_ROUNDS: usize = 3;
 const MAX_CONTINUES: usize = 8;
 /// Completion corrections per turn, including corrections separated by tool calls.
 const MAX_COMPLETION_RETRIES: usize = 3;
+/// Times per turn a Stop or SubagentStop handler may keep the turn going, tool calls or
+/// not between them; Claude Code's cap of eight resets on a tool call, this one does not.
+const MAX_STOP_CONTINUES: usize = 8;
 
 /// How long an idle session with a goal active waits before opening a turn on it.
 const GOAL_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
@@ -331,6 +334,8 @@ pub enum Control {
     /// The user is at the prompt, so a memory review stops and the idle stretch starts
     /// over.
     Typing,
+    /// bhai is exiting: the loop ends once any turn has, and answers after SessionEnd.
+    End(oneshot::Sender<()>),
 }
 
 /// A model backend. `Client` is the real one; tests drive the loop with a fake.
@@ -1043,7 +1048,19 @@ pub(crate) async fn run_configured(
     let signal: Arc<tools::wait::Signal> = Arc::default();
     let exits = tools::bash::Exits::new(Arc::clone(&signal));
     let owner = Some(Arc::clone(&exits));
-    crate::privacy::CURRENT.scope(std::cell::RefCell::new(Arc::default()), tools::bash::OWNER.scope(owner, async move {
+    // Named as the saved file is, which a resume names after the session it continues.
+    let hook_scope = {
+        let saved = saved.as_ref().map(|s| s.writer.header.session.clone());
+        crate::hooks::Scope {
+            transcript_path: saved
+                .as_ref()
+                .zip(delegation.as_ref())
+                .map(|(own, d)| sessions::path(&d.sessions, own)),
+            session_id: saved.unwrap_or_else(|| session_id.clone()),
+            ..Default::default()
+        }
+    };
+    crate::privacy::CURRENT.scope(std::cell::RefCell::new(Arc::default()), tools::bash::OWNER.scope(owner, hook_scope.run(async move {
     // The loop reads the turn's flag; the `agent` tool needs the whole signal, so it can
     // hand each detached child a flag that an interrupt latches.
     let stop = cancel;
@@ -1294,8 +1311,19 @@ pub(crate) async fn run_configured(
     let mut idle = crate::consolidate::Idle::default();
     // Set by what neither the user nor the session did, so the idle stretch goes on.
     let mut quiet = false;
+    let source = if history.is_empty() { "startup" } else { "resume" };
+    let started = session_start(&policy, &registry, source, model.name(), &tx).await;
+    if let Some(title) = started.title {
+        retitle(title, &title_updated, &mut namer, &tx);
+    }
+    // Lifecycle handlers' context for the next turn that opens.
+    let mut hook_context = started.context;
+    let mut ending: Option<oneshot::Sender<()>> = None;
 
     loop {
+        if ending.is_some() {
+            break;
+        }
         if !std::mem::take(&mut quiet) {
             idle.touch();
         }
@@ -1346,6 +1374,10 @@ pub(crate) async fn run_configured(
                         continue;
                     }
                     Control::Typing => continue,
+                    Control::End(done) => {
+                        ending = Some(done);
+                        break;
+                    }
                     Control::Context(reply) => {
                         let _ = reply.send(report(&prompt, &history, &calls, tokenizer));
                         quiet = true;
@@ -1455,6 +1487,13 @@ pub(crate) async fn run_configured(
                             crate::privacy::current().clear();
                             let _ = tx.send(AgentEvent::Private { active: false, ready: true });
                         }
+                        let end = crate::hooks::Event::SessionEnd;
+                        session_hook(&policy, &registry, end, "clear", json!({"reason": "clear"}), &tx).await;
+                        let started = session_start(&policy, &registry, "clear", model.name(), &tx).await;
+                        if let Some(title) = started.title {
+                            retitle(title, &title_updated, &mut namer, &tx);
+                        }
+                        hook_context = started.context;
                         let _ = tx.send(AgentEvent::Cleared);
                         let _ = tx.send(AgentEvent::TurnEnd);
                         continue;
@@ -1494,6 +1533,7 @@ pub(crate) async fn run_configured(
                                     memory: &mut memory,
                                     tx: &tx,
                                     compact: None,
+                                    ending: &mut ending,
                                 })
                                 .await;
                             }
@@ -1764,6 +1804,7 @@ pub(crate) async fn run_configured(
                 memory: &mut memory,
                 tx: &tx,
                 compact: None,
+                ending: &mut ending,
             })
             .await;
             if let Err(e) = ran {
@@ -1791,6 +1832,21 @@ pub(crate) async fn run_configured(
                 (None, Vec::new(), None, None)
             }
         };
+        if let Some(input) = &message {
+            match prompt_hooks(&policy, &registry, input, &cancel, &tx).await {
+                Ok(submitted) => {
+                    if let Some(title) = submitted.title {
+                        retitle(title, &title_updated, &mut namer, &tx);
+                    }
+                    hook_context.extend(submitted.context);
+                }
+                Err(why) => {
+                    let _ = tx.send(AgentEvent::Info(why));
+                    let _ = tx.send(AgentEvent::TurnEnd);
+                    continue;
+                }
+            }
+        }
         let reported = landed.is_some() || !exited.is_empty();
         // Just before what opens the turn, which is where the API takes an update.
         let opens = reported || message.is_some() || on_goal.is_some();
@@ -1905,6 +1961,11 @@ pub(crate) async fn run_configured(
             history.push(message.item());
             let _ = tx.send(AgentEvent::Item(history.len() - 1));
         }
+        // What SessionStart gave waits for the first turn, and a prompt's goes in beside it.
+        if opens && !hook_context.is_empty() {
+            let context = std::mem::take(&mut hook_context).join("\n\n");
+            history.push(hook_note("hook_context", &context));
+        }
         let mut sink = writer.as_mut().map_or(Sink::Discard, Sink::Session);
         if history.len() > from {
             record(&mut sink, &history[from..], &tx);
@@ -1969,6 +2030,7 @@ pub(crate) async fn run_configured(
                 memory: &mut memory,
                 tx: &tx,
                 compact: Some((&mut compact_next, &mut asked)),
+                ending: &mut ending,
             })
             .await
         };
@@ -2077,11 +2139,13 @@ pub(crate) async fn run_configured(
                 true => failed = Some(format!("{e:#}")),
                 // The session holds its queue and schedules on this, so that every one of
                 // them does not fail the same way.
-                false if crate::client::auth_failed(&e) => {
-                    let _ = tx.send(AgentEvent::TurnFailed(format!("{e:#}\n{AUTH_HELD}")));
-                }
                 false => {
-                    let _ = tx.send(AgentEvent::TurnFailed(format!("{e:#}")));
+                    let kind = failure_kind(&e);
+                    failure_hook(&policy, &registry, &format!("{e:#}"), kind, &cancel, &tx).await;
+                    let _ = tx.send(AgentEvent::TurnFailed(match crate::client::auth_failed(&e) {
+                        true => format!("{e:#}\n{AUTH_HELD}"),
+                        false => format!("{e:#}"),
+                    }));
                 }
             }
         }
@@ -2124,6 +2188,7 @@ pub(crate) async fn run_configured(
                 memory: &mut memory,
                 tx: &tx,
                 compact: None,
+                ending: &mut ending,
             })
             .await;
             match ran {
@@ -2147,6 +2212,7 @@ pub(crate) async fn run_configured(
             if let Some(g) = lock_goal(&goal).as_mut() {
                 g.pause("the turn failed");
             }
+            failure_hook(&policy, &registry, &failed, "invalid_request", &cancel, &tx).await;
             let _ = tx.send(AgentEvent::TurnFailed(failed));
         }
         announce(&goal, &mut shown, &tx);
@@ -2156,7 +2222,12 @@ pub(crate) async fn run_configured(
         sync(writer.as_ref(), &tx);
         let _ = tx.send(AgentEvent::TurnEnd);
     }
-    })).await;
+    let end = crate::hooks::Event::SessionEnd;
+    session_hook(&policy, &registry, end, "other", json!({"reason": "other"}), &tx).await;
+    if let Some(done) = ending {
+        let _ = done.send(());
+    }
+    }))).await;
 }
 
 /// What a control request may reach while a turn, a workflow or a compaction runs.
@@ -2173,6 +2244,8 @@ struct Running<'a> {
     tx: &'a mpsc::UnboundedSender<AgentEvent>,
     /// Where a `/compact` waits for the turn to end; `None` refuses it.
     compact: Option<(&'a mut bool, &'a mut Option<String>)>,
+    /// Where an exit waits for the work to end.
+    ending: &'a mut Option<oneshot::Sender<()>>,
 }
 
 impl Running<'_> {
@@ -2185,6 +2258,8 @@ impl Running<'_> {
             Control::Fast(on) => set_fast(self.model, on, tx),
             Control::Memory(settings) => *self.memory = Some(settings),
             Control::Typing => {}
+            // The session interrupted the work before it sent this.
+            Control::End(done) => *self.ending = Some(done),
             // Never while a tool call may be pending: once the turn is over.
             Control::Compact(prompt) => match &mut self.compact {
                 Some((next, asked)) => {
@@ -2506,6 +2581,7 @@ async fn turn(
     let mut acted = false;
     let mut continued = 0usize;
     let mut completion_retries = 0usize;
+    let mut stop_continues = 0usize;
     let local_quota = tools::status::Quota::default();
     let quota = goal_context.map_or(&local_quota, |context| context.quota);
 
@@ -2849,7 +2925,25 @@ async fn turn(
             }
             let missing = completion_gap(&items, history, registry, goal_context, truncated);
             let Some(missing) = missing else {
-                return Turn::ended(step, acted);
+                let active = stop_continues > 0;
+                let Some(reason) = stop_hook(policy, registry, &items, active, cancel, tx).await
+                else {
+                    return Turn::ended(step, acted);
+                };
+                if stop_continues >= MAX_STOP_CONTINUES {
+                    let _ = tx.send(AgentEvent::Info(format!(
+                        "a stop hook kept the turn going {MAX_STOP_CONTINUES} times; it ends here"
+                    )));
+                    return Turn::ended(step, acted);
+                }
+                stop_continues += 1;
+                let _ = tx.send(AgentEvent::Info(format!(
+                    "a stop hook kept the turn going ({stop_continues}/{MAX_STOP_CONTINUES})"
+                )));
+                let from = history.len();
+                history.push(hook_note("stop_hook", &reason));
+                record(sink, &history[from..], tx);
+                continue;
             };
             if completion_retries >= MAX_COMPLETION_RETRIES {
                 return Turn {
@@ -2992,6 +3086,36 @@ async fn turn(
                 "context at {} of {} tokens: asked to wrap up and report",
                 usage.input, wrap_up.window
             )));
+        }
+        // One event for every call of the response, however they were batched to run.
+        let batch: Vec<Value> = calls
+            .iter()
+            .zip(&history[first..])
+            .map(|(call, result)| {
+                let input = match call.get("arguments") {
+                    Some(Value::String(text)) => serde_json::from_str(text).unwrap_or(json!(text)),
+                    Some(other) => other.clone(),
+                    None => call.get("input").cloned().unwrap_or(Value::Null),
+                };
+                json!({"tool_name": call.get("name").or(call.get("type")), "tool_input": input,
+                    "tool_use_id": call.get("call_id"), "tool_response": result.get("output")})
+            })
+            .collect();
+        let input = json!({"tool_calls": batch});
+        let event = crate::hooks::Event::PostToolBatch;
+        let Some(after) = hook(policy, registry, event, "", input, cancel, tx).await else {
+            return Turn::ended(step, acted);
+        };
+        if let Some(reason) = after.halt.or(after.blocked) {
+            let _ = tx.send(AgentEvent::Info(format!(
+                "stopped by a PostToolBatch hook: {reason}"
+            )));
+            return Turn::ended(step, acted);
+        }
+        if !after.context.is_empty() {
+            let from = history.len();
+            history.push(hook_note("hook_context", &after.context.join("\n\n")));
+            record(sink, &history[from..], tx);
         }
 
         let requested = goal_context.and_then(|context| {
@@ -4081,7 +4205,9 @@ pub async fn run_child(child: Child<'_>) -> Finished {
 
     let (tx_child, mut rx_child) = mpsc::unbounded_channel();
     let (done, mut completed) = oneshot::channel();
-    let work = async move {
+    let scope = crate::hooks::Scope::current().child(child.id, &identity, child.transcript);
+    // Boxed, which keeps the type of the task that spawns a child within the recursion limit.
+    let work: BoxFuture<(Turn, Vec<Value>)> = Box::pin(scope.run(async move {
         let mut sink = Sink::from(child.transcript);
         let mut history = child.history;
         let mut inherited = 0;
@@ -4138,7 +4264,7 @@ pub async fn run_child(child: Child<'_>) -> Finished {
         .await;
         let _ = done.send(());
         (result, history)
-    };
+    }));
     let tag = format!("[child {} {identity}]", child.id);
     let inside = |event: AgentEvent| AgentEvent::Child {
         id: child.id.to_string(),
@@ -4422,12 +4548,7 @@ async fn execute(
         Ok(args) => registry.rooted(name, args),
         Err(e) => return (format!("Invalid tool call: {e}"), false),
     };
-    let (home, cwd, trusted) = policy.hook_roots();
-    let (hooks, notices) = crate::hooks::Hooks::load(home, cwd, trusted).await;
-    let hooks = hooks.with_workdir(registry.workdir(cwd));
-    for notice in notices {
-        let _ = tx.send(AgentEvent::Info(notice));
-    }
+    let hooks = hooks_for(policy, registry, tx).await;
     let Some(before) = client::unless_cancelled(
         hooks.fire(
             crate::hooks::Event::PreToolUse,
@@ -4564,10 +4685,16 @@ not retry it. Try a different approach, or ask the user."
                         by: Rejecter::Judge,
                         reason: reason.clone(),
                     });
+                    let retry = denied(&hooks, name, &args, call, &reason, cancel, tx).await;
                     return (
                         format!(
-                            "denied by auto policy: {reason}. It did not run. Do not retry unchanged without new context.{}",
-                            judge.map_or_else(String::new, |judge| judge.appeal_hint(name, &args))
+                            "denied by auto policy: {reason}. It did not run. Do not retry unchanged without new context.{}{}",
+                            judge.map_or_else(String::new, |judge| judge.appeal_hint(name, &args)),
+                            match retry {
+                                true =>
+                                    " A lifecycle hook says the call may be retried; a retry is judged again.",
+                                false => "",
+                            }
                         ),
                         false,
                     );
@@ -4611,6 +4738,8 @@ not retry it. Try a different approach, or ask the user."
                         by: Rejecter::Auto,
                         reason: why.clone(),
                     });
+                    // No verdict was reached, so a retry is not the handler's to offer.
+                    denied(&hooks, name, &args, call, &why, cancel, tx).await;
                     // The rule that would let this very call through, so telling the
                     // user to ask for it is a command they can run rather than a mode
                     // they have to go and find.
@@ -4639,6 +4768,29 @@ not retry it. Try a different approach, or ask the user."
                 }
                 Err(_) => {
                     let offers = policy.offers(name, &checked);
+                    let Some(requested) = client::unless_cancelled(
+                        hooks.fire(
+                            crate::hooks::Event::PermissionRequest,
+                            name,
+                            json!({"tool_name": name, "tool_input": args,
+                                "permission_suggestions": suggestions(&offers)}),
+                        ),
+                        cancel,
+                    )
+                    .await
+                    else {
+                        return ("Not executed: the user interrupted the turn.".into(), false);
+                    };
+                    for notice in &requested.notices {
+                        let _ = tx.send(AgentEvent::Info(notice.clone()));
+                    }
+                    if let Some(reason) = requested.blocked {
+                        audit("blocked", "hook", &reason);
+                        return (
+                            format!("Blocked by a PermissionRequest hook: {reason}"),
+                            false,
+                        );
+                    }
                     let preview = tool.preview(&args);
                     if let Some(result) = ask(name, &summary, preview, &offers, policy, tx).await {
                         audit("blocked", "you", "");
@@ -4726,6 +4878,248 @@ not retry it. Try a different approach, or ask the user."
     )));
     *images = brought;
     (output, ok)
+}
+
+/// The hooks in force for a call made through `registry`, run in its worktree.
+async fn hooks_for(
+    policy: &Policy,
+    registry: &Registry,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> crate::hooks::Hooks {
+    let (home, cwd, trusted) = policy.hook_roots();
+    let (hooks, notices) = crate::hooks::Hooks::load(home, cwd, trusted).await;
+    for notice in notices {
+        let _ = tx.send(AgentEvent::Info(notice));
+    }
+    hooks
+        .with_workdir(registry.workdir(cwd))
+        .with_mode(policy.mode())
+}
+
+/// Fire `event` with its notices shown; `None` when the turn was interrupted first.
+async fn hook(
+    policy: &Policy,
+    registry: &Registry,
+    event: crate::hooks::Event,
+    matcher: &str,
+    input: Value,
+    cancel: &Arc<AtomicBool>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> Option<crate::hooks::Outcome> {
+    let hooks = hooks_for(policy, registry, tx).await;
+    if !hooks.any(event) {
+        return (!cancel.load(Ordering::Relaxed)).then(crate::hooks::Outcome::default);
+    }
+    let outcome = client::unless_cancelled(hooks.fire(event, matcher, input), cancel).await?;
+    for notice in &outcome.notices {
+        let _ = tx.send(AgentEvent::Info(notice.clone()));
+    }
+    Some(outcome)
+}
+
+/// The rules a prompt would offer, in the shape of Claude Code's `permission_suggestions`.
+fn suggestions(offers: &Offers) -> Vec<Value> {
+    [&offers.exact, &offers.prefix]
+        .into_iter()
+        .flatten()
+        .map(|rule| {
+            let (tool, content) = rule
+                .split_once('(')
+                .and_then(|(tool, rest)| Some((tool, rest.strip_suffix(')')?)))
+                .unwrap_or((rule.as_str(), ""));
+            json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                "rules": [{"toolName": tool, "ruleContent": content}]})
+        })
+        .collect()
+}
+
+/// Tell PermissionDenied handlers of a call `auto` mode refused; whether one offered a retry.
+async fn denied(
+    hooks: &crate::hooks::Hooks,
+    name: &str,
+    args: &Value,
+    call: &Value,
+    reason: &str,
+    cancel: &Arc<AtomicBool>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> bool {
+    if !hooks.any(crate::hooks::Event::PermissionDenied) {
+        return false;
+    }
+    let input = json!({"tool_name": name, "tool_input": args,
+        "tool_use_id": call.get("call_id"), "reason": reason});
+    let Some(outcome) = client::unless_cancelled(
+        hooks.fire(crate::hooks::Event::PermissionDenied, name, input),
+        cancel,
+    )
+    .await
+    else {
+        return false;
+    };
+    for notice in outcome.notices {
+        let _ = tx.send(AgentEvent::Info(notice));
+    }
+    outcome.retry
+}
+
+/// A developer message carrying what lifecycle handlers asked the model to read.
+fn hook_note(tag: &str, text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": format!("<{tag}>\n{text}\n</{tag}>")}],
+    })
+}
+
+/// What a Stop or SubagentStop handler asks to be done before the turn may end, if any.
+/// An interrupt, or `continue: false`, ends it whatever the handlers said.
+async fn stop_hook(
+    policy: &Policy,
+    registry: &Registry,
+    response: &[Value],
+    active: bool,
+    cancel: &Arc<AtomicBool>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> Option<String> {
+    let scope = crate::hooks::Scope::current();
+    let (event, matcher) = match &scope.agent_type {
+        Some(kind) => (crate::hooks::Event::SubagentStop, kind.as_str()),
+        None => (crate::hooks::Event::Stop, ""),
+    };
+    let input = json!({"stop_hook_active": active, "last_assistant_message": final_text(response)});
+    let outcome = hook(policy, registry, event, matcher, input, cancel, tx).await?;
+    if outcome.halt.is_some() || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    outcome
+        .blocked
+        .or_else(|| (!outcome.context.is_empty()).then(|| outcome.context.join("\n\n")))
+}
+
+/// The UserPromptExpansion and UserPromptSubmit handlers on what the user typed: the
+/// context and title they give it, or why it is not to be sent.
+async fn prompt_hooks(
+    policy: &Policy,
+    registry: &Registry,
+    input: &UserInput,
+    cancel: &Arc<AtomicBool>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> Result<crate::hooks::Outcome, String> {
+    let mut outcome = crate::hooks::Outcome::default();
+    let Some(text) = input.user_text.as_deref() else {
+        return Ok(outcome);
+    };
+    let interrupted = || "interrupted".to_string();
+    // A `/<skill>` goes to the model as something other than what was typed.
+    if input.text != text
+        && let Some(command) = text.strip_prefix('/')
+    {
+        let (name, args) = command
+            .split_once(char::is_whitespace)
+            .unwrap_or((command, ""));
+        let found = hook(
+            policy,
+            registry,
+            crate::hooks::Event::UserPromptExpansion,
+            name,
+            json!({"expansion_type": "slash_command", "command_name": name,
+                "command_args": args.trim(), "prompt": text}),
+            cancel,
+            tx,
+        )
+        .await
+        .ok_or_else(interrupted)?;
+        if let Some(reason) = found.blocked.or(found.halt) {
+            return Err(format!(
+                "/{name} blocked by a UserPromptExpansion hook: {reason}"
+            ));
+        }
+        outcome.context = found.context;
+    }
+    let found = hook(
+        policy,
+        registry,
+        crate::hooks::Event::UserPromptSubmit,
+        "",
+        json!({"prompt": text}),
+        cancel,
+        tx,
+    )
+    .await
+    .ok_or_else(interrupted)?;
+    if let Some(reason) = found.blocked.or(found.halt) {
+        return Err(format!(
+            "prompt blocked by a UserPromptSubmit hook: {reason}"
+        ));
+    }
+    outcome.context.extend(found.context);
+    outcome.title = found.title;
+    Ok(outcome)
+}
+
+async fn session_start(
+    policy: &Policy,
+    registry: &Registry,
+    source: &str,
+    model: &str,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> crate::hooks::Outcome {
+    let input = json!({"source": source, "model": model});
+    let event = crate::hooks::Event::SessionStart;
+    session_hook(policy, registry, event, source, input, tx).await
+}
+
+/// A handler's title, which stands as `update_title`'s would.
+fn retitle(
+    title: String,
+    updated: &std::sync::Mutex<bool>,
+    namer: &mut Option<Arc<dyn Name>>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    *updated.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    *namer = None;
+    let _ = tx.send(AgentEvent::Titled(title));
+}
+
+/// Fire a session's SessionStart or SessionEnd, which only a handler's deadline cuts short.
+async fn session_hook(
+    policy: &Policy,
+    registry: &Registry,
+    event: crate::hooks::Event,
+    matcher: &str,
+    input: Value,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> crate::hooks::Outcome {
+    let never = Arc::new(AtomicBool::new(false));
+    hook(policy, registry, event, matcher, input, &never, tx)
+        .await
+        .unwrap_or_default()
+}
+
+/// Tell StopFailure handlers why the turn failed, under Claude Code's error names as far
+/// as bhai tells the errors apart.
+async fn failure_hook(
+    policy: &Policy,
+    registry: &Registry,
+    error: &str,
+    kind: &str,
+    cancel: &Arc<AtomicBool>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    // Claude Code's `last_assistant_message` here is the error as the user sees it.
+    let input = json!({"error": kind, "error_details": error, "last_assistant_message": error});
+    let event = crate::hooks::Event::StopFailure;
+    hook(policy, registry, event, kind, input, cancel, tx).await;
+}
+
+fn failure_kind(error: &anyhow::Error) -> &'static str {
+    if client::auth_failed(error) {
+        "authentication_failed"
+    } else if client::context_overflow(error) || client::bad_request(error) {
+        "invalid_request"
+    } else {
+        "unknown"
+    }
 }
 
 /// The judge's verdict on a call the rules left at `Ask`, or why there is none and the
@@ -5732,14 +6126,22 @@ mod tests {
 
     /// One turn of `fake` on a history holding one user message, in ask mode in `dir`.
     async fn run_turn(fake: &fake::Fake, dir: &Path) -> (Vec<Value>, Turn, Vec<AgentEvent>) {
-        let registry = Registry::new(Vec::new());
-        let schemas = registry.schemas();
         let policy = Policy::new(
             Mode::Ask,
             crate::permissions::Rules::default(),
             None,
             dir.to_path_buf(),
         );
+        run_turn_under(fake, &policy).await
+    }
+
+    /// `run_turn` under `policy`, whose home may hold hooks.
+    async fn run_turn_under(
+        fake: &fake::Fake,
+        policy: &Policy,
+    ) -> (Vec<Value>, Turn, Vec<AgentEvent>) {
+        let registry = Registry::new(Vec::new());
+        let schemas = registry.schemas();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut history = vec![json!({
             "type": "message",
@@ -5755,7 +6157,7 @@ mod tests {
             let ran = turn(
                 fake,
                 &registry,
-                &policy,
+                policy,
                 None,
                 &schemas,
                 "",
@@ -9796,6 +10198,358 @@ mod tests {
         assert!(!ok, "{output}");
         assert!(output.contains("deny rule"), "{output}");
         assert!(!forbidden.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A policy in `dir` whose user hook file is `hooks`.
+    fn hooked(dir: &Path, hooks: Value) -> Policy {
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".config/bhai")).unwrap();
+        std::fs::write(
+            home.join(".config/bhai/hooks.json"),
+            serde_json::to_vec(&json!({ "hooks": hooks })).unwrap(),
+        )
+        .unwrap();
+        Policy::new(
+            Mode::Ask,
+            crate::permissions::Rules::default(),
+            Some(home),
+            dir.to_path_buf(),
+        )
+    }
+
+    fn notes(history: &[Value], tag: &str) -> Vec<String> {
+        history
+            .iter()
+            .filter(|item| item["role"] == "developer")
+            .filter_map(|item| item["content"][0]["text"].as_str())
+            .filter(|text| text.starts_with(&format!("<{tag}>")))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stop_hook_keeps_the_turn_going_with_its_reason() {
+        use fake::{Fake, say};
+        let dir = tools::temp_dir();
+        let seen = dir.join("seen");
+        let inputs = dir.join("inputs");
+        let command = format!(
+            "cat >> {inputs:?}; echo >> {inputs:?}; test -f {seen:?} && exit 0; touch {seen:?}; echo run the tests >&2; exit 2"
+        );
+        let policy = hooked(
+            &dir,
+            json!({"Stop":[{"hooks":[{"type":"command","command":command}]}]}),
+        );
+        let fake = Fake::new(vec![vec![say("done")], vec![say("tests pass")]]);
+        let (history, Turn { result, .. }, _) = run_turn_under(&fake, &policy).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            notes(&history, "stop_hook"),
+            ["<stop_hook>\nrun the tests\n</stop_hook>"]
+        );
+        let fired: Vec<Value> = std::fs::read_to_string(&inputs)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(fired.len(), 2);
+        assert_eq!(fired[0]["hook_event_name"], "Stop");
+        assert_eq!(fired[0]["permission_mode"], "default");
+        assert_eq!(fired[0]["stop_hook_active"], false);
+        assert_eq!(fired[0]["last_assistant_message"], "done");
+        assert_eq!(fired[1]["stop_hook_active"], true);
+        assert_eq!(fired[1]["last_assistant_message"], "tests pass");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_hook_that_never_relents_is_bounded() {
+        use fake::{Fake, say};
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = hooked(
+            &dir,
+            json!({"Stop":[{"hooks":[{"type":"command","command":"cat >/dev/null; echo '{\"decision\":\"block\",\"reason\":\"again\"}'"}]}]}),
+        );
+        let script = (0..=MAX_STOP_CONTINUES)
+            .map(|_| vec![say("done")])
+            .collect();
+        let fake = Fake::new(script);
+        let (history, Turn { result, steps, .. }, events) = run_turn_under(&fake, &policy).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(steps, MAX_STOP_CONTINUES + 1);
+        assert_eq!(notes(&history, "stop_hook").len(), MAX_STOP_CONTINUES);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Info(said) if said.contains("it ends here")))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn continue_false_ends_the_turn_whatever_the_stop_hook_says() {
+        use fake::{Fake, say};
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = hooked(
+            &dir,
+            json!({"Stop":[{"hooks":[{"type":"command","command":"cat >/dev/null; echo '{\"continue\":false,\"decision\":\"block\",\"reason\":\"again\"}'"}]}]}),
+        );
+        let fake = Fake::new(vec![vec![say("done")]]);
+        let (history, Turn { result, .. }, _) = run_turn_under(&fake, &policy).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(notes(&history, "stop_hook").is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_tool_batch_sees_every_call_and_adds_context_or_stops() {
+        use fake::{Fake, call, say};
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("batch.json");
+        let context = json!({"hookSpecificOutput":{"hookEventName":"PostToolBatch","additionalContext":"run pytest"}});
+        let command = format!("cat > {input:?}; printf '%s' '{context}'");
+        let policy = hooked(
+            &dir,
+            json!({"PostToolBatch":[{"matcher":"ignored","hooks":[{"type":"command","command":command}]}]}),
+        );
+        let first = call("missing", json!({"a": 1}));
+        let second = call("absent", json!({}));
+        let fake = Fake::new(vec![vec![first.clone(), second], vec![say("done")]]);
+        let (history, Turn { result, .. }, _) = run_turn_under(&fake, &policy).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            notes(&history, "hook_context"),
+            ["<hook_context>\nrun pytest\n</hook_context>"]
+        );
+        let fired: Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+        let calls = fired["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["tool_name"], "missing");
+        assert_eq!(calls[0]["tool_input"], json!({"a": 1}));
+        assert_eq!(calls[0]["tool_use_id"], first["call_id"]);
+        assert!(calls[0]["tool_response"].is_string());
+
+        // Blocked, the turn ends before another call, which the script has no answer for.
+        let policy = hooked(
+            &dir,
+            json!({"PostToolBatch":[{"hooks":[{"type":"command","command":"echo enough >&2; exit 2"}]}]}),
+        );
+        let fake = Fake::new(vec![vec![call("missing", json!({}))]]);
+        let (_, Turn { result, .. }, events) = run_turn_under(&fake, &policy).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(events.iter().any(
+            |e| matches!(e, AgentEvent::Info(said) if said.contains("PostToolBatch hook: enough"))
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn prompt_hooks_block_or_add_context_and_skip_automatic_prompts() {
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = Registry::new(Vec::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let expansion = json!({"hookSpecificOutput":{"hookEventName":"UserPromptExpansion","additionalContext":"skill ok"}});
+        let submit = json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"prompt ok","sessionTitle":"named"}});
+        let policy = hooked(
+            &dir,
+            json!({
+                "UserPromptExpansion":[{"matcher":"pdf","hooks":[{"type":"command","command":format!("cat >/dev/null; printf '%s' '{expansion}'")}]}],
+                "UserPromptSubmit":[{"hooks":[{"type":"command","command":format!("grep -q secret && {{ echo no secrets >&2; exit 2; }}; printf '%s' '{submit}'")}]}],
+            }),
+        );
+        let skill = UserInput {
+            text: "use the pdf skill on a.pdf".into(),
+            images: Vec::new(),
+            user_text: Some("/pdf a.pdf".into()),
+        };
+        let found = prompt_hooks(&policy, &registry, &skill, &cancel, &tx)
+            .await
+            .unwrap();
+        assert_eq!(found.context, ["skill ok", "prompt ok"]);
+        assert_eq!(found.title.as_deref(), Some("named"));
+        let typed = UserInput::from("the secret is".to_string());
+        let why = prompt_hooks(&policy, &registry, &typed, &cancel, &tx)
+            .await
+            .unwrap_err();
+        assert!(why.contains("no secrets"), "{why}");
+        let automatic = UserInput {
+            user_text: None,
+            ..typed
+        };
+        let found = prompt_hooks(&policy, &registry, &automatic, &cancel, &tx)
+            .await
+            .unwrap();
+        assert_eq!(found, crate::hooks::Outcome::default());
+        // An interrupt is the user's answer, whatever a handler would have said.
+        cancel.store(true, Ordering::Relaxed);
+        let typed = UserInput::from("hello".to_string());
+        let why = prompt_hooks(&policy, &registry, &typed, &cancel, &tx)
+            .await
+            .unwrap_err();
+        assert_eq!(why, "interrupted");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_child_fires_subagent_stop_in_its_parents_session() {
+        use fake::{Fake, say};
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = dir.join("seen");
+        let command = format!(
+            "cat > {seen:?}.json; test -f {seen:?} && exit 0; touch {seen:?}; echo check again >&2; exit 2"
+        );
+        let policy = hooked(
+            &dir,
+            json!({
+                "SubagentStop":[{"matcher":"*","hooks":[{"type":"command","command":command}]}],
+                "Stop":[{"hooks":[{"type":"command","command":"exit 2"}]}],
+            }),
+        );
+        let fake = Fake::new(vec![vec![say("first")], vec![say("second")]]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let scope = crate::hooks::Scope {
+            session_id: "parent".into(),
+            ..Default::default()
+        };
+        let finished = scope
+            .run(run_child(Child {
+                id: "c1",
+                description: "look around",
+                task: "go",
+                prompt: crate::prompt::system_prompt(&[], Vec::new()),
+                model: &fake,
+                policy: &policy,
+                tx: &tx,
+                cancel: &Arc::new(AtomicBool::new(false)),
+                transcript: None,
+                children: &Children::default(),
+                steer: None,
+                judge: None,
+                contract: None,
+                history: Vec::new(),
+                workdir: None,
+                fork: None,
+            }))
+            .await;
+        assert_eq!(finished.steps, 2);
+        // The report is the whole answer, as across a completion check.
+        assert_eq!(finished.result.unwrap(), "first\nsecond");
+        let input: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("seen.json")).unwrap()).unwrap();
+        assert_eq!(input["hook_event_name"], "SubagentStop");
+        assert_eq!(input["session_id"], "parent");
+        assert_eq!(input["agent_id"], "c1");
+        assert_eq!(input["stop_hook_active"], true);
+        assert_eq!(input["last_assistant_message"], "second");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_hooks_open_and_close_a_session_and_its_clears() {
+        use fake::{Fake, say};
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let context = json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"on main"}});
+        let policy = hooked(
+            &dir,
+            json!({
+                "SessionStart":[{"hooks":[{"type":"command","command":format!("grep -o '\"source\":\"[a-z]*\"' >> {log:?}; printf '%s' '{context}'")}]}],
+                "SessionEnd":[{"hooks":[{"type":"command","command":format!("grep -o '\"reason\":\"[a-z]*\"\\|\"session_id\":\"[a-z]*\"' >> {log:?}")}]}],
+            }),
+        );
+        let fake = Fake::new(vec![vec![say("ok")]]);
+        let (tx_user, rx_user) = mpsc::channel(1);
+        let (tx_control, rx_control) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ran = tokio::spawn(run_with(
+            Arc::new(fake.clone()),
+            "sess".to_string(),
+            SystemPrompt::default(),
+            Arc::new(policy),
+            None,
+            None,
+            rx_user,
+            None,
+            rx_control,
+            tx,
+            Arc::new(Cancel::default()),
+            None,
+            None,
+            None,
+            Limits::default(),
+        ));
+        tx_user.send("hi".into()).await.unwrap();
+        settle(&mut rx).await;
+        {
+            let bodies = fake.bodies.lock().unwrap();
+            let input = bodies[0].1["input"].as_array().unwrap();
+            assert_eq!(
+                notes(input, "hook_context"),
+                ["<hook_context>\non main\n</hook_context>"]
+            );
+        }
+        tx_control.send(Control::Clear).await.unwrap();
+        settle(&mut rx).await;
+        let (done, ended) = oneshot::channel();
+        tx_control.send(Control::End(done)).await.unwrap();
+        ended.await.unwrap();
+        ran.await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                r#""source":"startup""#,
+                r#""reason":"clear""#,
+                r#""session_id":"sess""#,
+                r#""source":"clear""#,
+                r#""reason":"other""#,
+                r#""session_id":"sess""#,
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_request_hooks_deny_before_the_prompt() {
+        let dir = tools::temp_dir();
+        let input = dir.join("request.json");
+        let deny = json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"not here"}}});
+        let policy = hooked(
+            &dir,
+            json!({"PermissionRequest":[{"matcher":"write","hooks":[{"type":"command","command":format!("cat > {input:?}; printf '%s' '{deny}'")}]}]}),
+        );
+        let registry = Registry::new(Vec::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let path = dir.join("notes.txt");
+        let call = fake::call("write", json!({"path": path, "content": "ok"}));
+        let (output, ok) = execute(
+            &registry,
+            &policy,
+            None,
+            &call,
+            None,
+            &tx,
+            &cancel,
+            &mut Vec::new(),
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(output, "Blocked by a PermissionRequest hook: not here");
+        assert!(!path.exists());
+        let fired: Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+        assert_eq!(fired["tool_name"], "write");
+        assert!(fired["permission_suggestions"].is_array());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

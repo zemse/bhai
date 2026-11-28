@@ -28,6 +28,9 @@ pub const EVENT_LOG: usize = 4096;
 /// The longest message `steer` posts to a child, in bytes.
 pub const STEER_MAX: usize = 2048;
 
+/// The longest bhai waits on exit for SessionEnd handlers, each capped at a minute.
+pub const END_WITHIN: Duration = Duration::from_secs(65);
+
 /// The least time between two [`Session::typing`] reports. Under a minute, the shortest
 /// `idle_minutes` past zero, so a memory review started mid-draft stops at the next key.
 const TYPING_EVERY: Duration = Duration::from_secs(5);
@@ -1945,6 +1948,25 @@ impl Session {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         queued
+    }
+
+    /// End the agent loop as bhai exits, so SessionEnd handlers run, waiting up to
+    /// `within` for them. A turn still running is interrupted first. A mirrored session
+    /// leaves that to the machine running it.
+    pub async fn end(&self, within: Duration) {
+        if self.link().is_some() {
+            return;
+        }
+        if self.working() {
+            self.interrupt();
+        }
+        let (done, ended) = oneshot::channel();
+        let _ = tokio::time::timeout(within, async {
+            if self.tx_control.send(Control::End(done)).await.is_ok() {
+                let _ = ended.await;
+            }
+        })
+        .await;
     }
 
     /// The model the session talks to and the effort it runs at.

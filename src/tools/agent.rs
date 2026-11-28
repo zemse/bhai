@@ -636,6 +636,8 @@ impl Agent {
                 fallback,
             );
         };
+        // The child fires its hooks in the session it was started from.
+        let run = crate::hooks::Scope::inherit(run);
         tokio::spawn(supervise(run, supervisor_cancel, failed).instrument(span));
     }
 

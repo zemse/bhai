@@ -607,6 +607,7 @@ allow it.",
             Ok(found) => headless_workflow(&session, found, input, args.workflow_yes).await,
             Err(e) => Err(e),
         };
+        session.end(session::END_WITHIN).await;
         shutdown(hub).await;
         worktrees::settle();
         return result;
@@ -640,6 +641,7 @@ allow it.",
         if let Some(server) = served {
             server.abort();
         }
+        session.end(session::END_WITHIN).await;
         shutdown(hub).await;
         worktrees::settle();
         if !result? {
@@ -711,6 +713,7 @@ allow it.",
                 Ok(())
             }
         };
+        session.end(session::END_WITHIN).await;
         shutdown(hub).await;
         if let Some(hint) = sessions::exit_hint(&dir, &session_id) {
             say(&hint);
@@ -784,6 +787,7 @@ allow it.",
         }
         None => ratatui::restore(),
     }
+    held.end(session::END_WITHIN).await;
     shutdown(hub).await;
     if let Some(hint) = sessions::exit_hint(&dir, &session_id) {
         say(&hint);
