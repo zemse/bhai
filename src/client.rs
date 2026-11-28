@@ -37,6 +37,9 @@ const DEFAULT_MODEL: &str = "gpt-5.5";
 const DEFAULT_EFFORT: &str = "medium";
 /// Give up on a stream that has produced nothing for this long.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Give up on a stream whose last event was this long ago, however many keepalives it
+/// has sent since, each of which rearms [`IDLE_TIMEOUT`].
+const STALL_CEILING: Duration = Duration::from_secs(600);
 /// How often a wait inside [`IDLE_TIMEOUT`] looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 const MAX_ATTEMPTS: usize = 3;
@@ -1179,36 +1182,52 @@ impl Client {
         }
 
         let usage_fetch = self.usage_fetch(&auth);
-        let mut stream = resp.bytes_stream();
-        let mut buf: Vec<u8> = Vec::new();
         let mut call = Call::new(body["model"].as_str().unwrap_or(self.model()));
+        self.read_sse(resp.bytes_stream(), &mut call, routed, on_delta, cancel)
+            .await?;
+        call.finish(self, body, usage_fetch, on_delta).await
+    }
 
+    /// Read the events of one response off an SSE `stream` into `call`, until it
+    /// completes or the stream ends.
+    async fn read_sse<B: AsRef<[u8]>, E: std::fmt::Display>(
+        &self,
+        stream: impl futures_util::Stream<Item = std::result::Result<B, E>>,
+        call: &mut Call,
+        routed: bool,
+        on_delta: &mut impl FnMut(Delta),
+        cancel: &Arc<AtomicBool>,
+    ) -> std::result::Result<(), Error> {
+        tokio::pin!(stream);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut ceiling = tokio::time::Instant::now() + STALL_CEILING;
         loop {
-            let chunk = match watched(stream.next(), cancel, "stream idle for too long").await? {
-                None => break,
+            let next = watched_until(stream.next(), cancel, "stream idle for too long", ceiling);
+            let chunk = match next.await? {
+                None => return Ok(()),
                 Some(Err(e)) => return Err(Error::Retryable(anyhow!("stream error: {e}"))),
                 Some(Ok(chunk)) => chunk,
             };
             let received = std::time::Instant::now();
-            buf.extend_from_slice(&chunk);
+            buf.extend_from_slice(chunk.as_ref());
 
             while let Some(line) = take_line(&mut buf) {
                 let line = line.trim_end_matches('\r');
                 let Some(data) = line.strip_prefix("data:") else {
-                    continue; // `event:` lines and blank separators carry nothing we need
+                    continue; // `event:` lines, comments and blank separators carry nothing
                 };
                 let Some(event) = parse_event(data) else {
                     continue;
                 };
-                self.take(&mut call, &event, received, routed, on_delta)?;
+                ceiling = tokio::time::Instant::now() + STALL_CEILING;
+                self.take(call, &event, received, routed, on_delta)?;
             }
             // The rest of the batch is drained above, so nothing sharing the terminal
             // event's chunk is lost by leaving here rather than waiting for the close.
             if call.completed {
-                break;
+                return Ok(());
             }
         }
-        call.finish(self, body, usage_fetch, on_delta).await
     }
 
     /// The call over the conversation's socket, or `None` when it has to go over HTTPS
@@ -1343,22 +1362,55 @@ impl Client {
         }
         let usage_fetch = self.usage_fetch(auth);
         let mut call = Call::new(body["model"].as_str().unwrap_or(self.model()));
+        if let Err(early) = self
+            .read_ws(&mut conn.ws, &mut call, on_delta, cancel)
+            .await
+        {
+            return early;
+        }
+        let id = call.id.clone();
+        match call.finish(self, body, usage_fetch, on_delta).await {
+            Ok(items) => Streamed::Done(items, id),
+            Err(e) => Streamed::Failed(e),
+        }
+    }
+
+    /// Read the events of one response off `ws` into `call`, until it completes or how
+    /// the read ended early instead.
+    async fn read_ws<S>(
+        &self,
+        ws: &mut S,
+        call: &mut Call,
+        on_delta: &mut impl FnMut(Delta),
+        cancel: &Arc<AtomicBool>,
+    ) -> std::result::Result<(), Streamed>
+    where
+        S: futures_util::Stream<
+                Item = std::result::Result<
+                    tokio_tungstenite::tungstenite::Message,
+                    tokio_tungstenite::tungstenite::Error,
+                >,
+            > + Unpin,
+    {
+        use tokio_tungstenite::tungstenite::Message;
         let mut events = 0;
+        let mut ceiling = tokio::time::Instant::now() + STALL_CEILING;
         loop {
-            let message = match watched(conn.ws.next(), cancel, "stream idle for too long").await {
-                Err(e) => return Streamed::Failed(e),
+            let next = watched_until(ws.next(), cancel, "stream idle for too long", ceiling);
+            let message = match next.await {
+                Err(e) => return Err(Streamed::Failed(e)),
                 Ok(message) => message,
             };
             let received = std::time::Instant::now();
             let text = match message {
                 Some(Ok(Message::Text(text))) => text,
                 Some(Ok(Message::Close(_)) | Err(_)) | None => {
-                    return match events {
+                    return Err(match events {
                         0 => Streamed::Closed,
                         _ => Streamed::Failed(Error::Retryable(anyhow!(
                             "the WebSocket closed before response.completed"
                         ))),
-                    };
+                    });
                 }
                 // Pings are answered by the socket itself as it is read.
                 Some(Ok(_)) => continue,
@@ -1367,20 +1419,16 @@ impl Client {
                 continue;
             };
             events += 1;
+            ceiling = tokio::time::Instant::now() + STALL_CEILING;
             if websocket::stale(&event) {
-                return Streamed::Stale;
+                return Err(Streamed::Stale);
             }
-            if let Err(e) = self.take(&mut call, &event, received, true, on_delta) {
-                return Streamed::Failed(e);
+            if let Err(e) = self.take(call, &event, received, true, on_delta) {
+                return Err(Streamed::Failed(e));
             }
             if call.completed {
-                break;
+                return Ok(());
             }
-        }
-        let id = call.id.clone();
-        match call.finish(self, body, usage_fetch, on_delta).await {
-            Ok(items) => Streamed::Done(items, id),
-            Err(e) => Streamed::Failed(e),
         }
     }
 
@@ -1737,7 +1785,35 @@ pub(crate) async fn watched<T>(
     cancel: &Arc<AtomicBool>,
     idle: &str,
 ) -> std::result::Result<T, Error> {
+    waited(
+        fut,
+        cancel,
+        tokio::time::Instant::now() + IDLE_TIMEOUT,
+        idle,
+    )
+    .await
+}
+
+/// [`watched`], also giving up at `ceiling` however recently the stream sent a byte.
+async fn watched_until<T>(
+    fut: impl Future<Output = T>,
+    cancel: &Arc<AtomicBool>,
+    idle: &str,
+    ceiling: tokio::time::Instant,
+) -> std::result::Result<T, Error> {
     let deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
+    match ceiling < deadline {
+        true => waited(fut, cancel, ceiling, "stream sent no events for too long").await,
+        false => waited(fut, cancel, deadline, idle).await,
+    }
+}
+
+async fn waited<T>(
+    fut: impl Future<Output = T>,
+    cancel: &Arc<AtomicBool>,
+    deadline: tokio::time::Instant,
+    idle: &str,
+) -> std::result::Result<T, Error> {
     tokio::pin!(fut);
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -2253,6 +2329,70 @@ mod tests {
         // The configured window wins, so compaction and the server agree on what fits.
         let configured = ollama().with_window(Some(8192)).body("be brief", &[], &[]);
         assert_eq!(configured["options"]["num_ctx"], 8192);
+    }
+
+    /// Events every 100 s until 700 s in, with a keepalive every 10 s between and after:
+    /// each one rearms the idle timeout, so only the ceiling can end the call.
+    fn pinging<T>(event: fn() -> T, ping: fn() -> T) -> impl futures_util::Stream<Item = T> {
+        futures_util::stream::unfold(0u64, move |n| async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let at = (n + 1) * 10;
+            let item = match at <= 700 && at % 100 == 0 {
+                true => event(),
+                false => ping(),
+            };
+            Some((item, n + 1))
+        })
+    }
+
+    fn stalled_at(started: tokio::time::Instant, message: &str) {
+        let elapsed = started.elapsed();
+        assert_eq!(message, "stream sent no events for too long");
+        assert!(
+            elapsed >= Duration::from_secs(700) + STALL_CEILING,
+            "{elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(710) + STALL_CEILING,
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_sse_stream_of_only_keepalives_is_stalled_after_the_ceiling() {
+        type Chunk = std::result::Result<Vec<u8>, std::convert::Infallible>;
+        let event: fn() -> Chunk = || Ok(b"data: {\"type\":\"response.in_progress\"}\n\n".to_vec());
+        let ping: fn() -> Chunk = || Ok(b": ping\n\n".to_vec());
+        let client = Client::new(&Choice::default()).unwrap();
+        let mut call = Call::new("gpt-6-luna");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = tokio::time::Instant::now();
+        let mut on_delta = |_| {};
+        let stream = pinging(event, ping);
+        let read = client.read_sse(stream, &mut call, false, &mut on_delta, &cancel);
+        let Err(Error::Retryable(e)) = read.await else {
+            panic!("a pinging stream was read to its end");
+        };
+        stalled_at(started, &e.to_string());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_websocket_of_only_pings_is_stalled_after_the_ceiling() {
+        use tokio_tungstenite::tungstenite::{self, Message};
+        type Frame = std::result::Result<Message, tungstenite::Error>;
+        let event: fn() -> Frame = || Ok(Message::text(r#"{"type":"response.in_progress"}"#));
+        let ping: fn() -> Frame = || Ok(Message::Ping(Default::default()));
+        let client = Client::new(&Choice::default()).unwrap();
+        let mut call = Call::new("gpt-6-luna");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = tokio::time::Instant::now();
+        let mut ws = Box::pin(pinging(event, ping));
+        let mut on_delta = |_| {};
+        let read = client.read_ws(&mut ws, &mut call, &mut on_delta, &cancel);
+        let Err(Streamed::Failed(Error::Retryable(e))) = read.await else {
+            panic!("a pinging socket did not fail as stalled");
+        };
+        stalled_at(started, &e.to_string());
     }
 
     #[tokio::test]
