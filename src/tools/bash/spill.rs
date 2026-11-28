@@ -50,6 +50,9 @@ pub(super) struct Spill {
     mark: (u64, u64),
     /// Saving failed or was withdrawn; results stay inline.
     off: bool,
+    /// A terminal's line not yet ended, as [`Screen`] holds it: a prompt waiting for
+    /// input, or the latest frame of a progress bar.
+    held: Vec<u8>,
 }
 
 impl Spill {
@@ -66,6 +69,7 @@ impl Spill {
             ring: VecDeque::new(),
             mark: (0, 0),
             off: false,
+            held: Vec::new(),
         }
     }
 
@@ -121,7 +125,17 @@ impl Spill {
     fn stop(&mut self) {
         self.off = true;
         self.buf = Vec::new();
+        self.held = Vec::new();
         self.file = None;
+    }
+
+    /// Set the terminal line not yet ended, which a result shows as its last line.
+    pub(super) fn hold(&mut self, line: &[u8]) {
+        if self.off {
+            return;
+        }
+        self.held.clear();
+        self.held.extend_from_slice(line);
     }
 
     /// The directory the file goes in.
@@ -150,6 +164,16 @@ impl Spill {
         }
         let (path, _) = self.file.as_ref()?;
         let (front, back) = self.ring.as_slices();
+        let mut ring = [front, back].concat();
+        // Cleaned and redacted as it would be once its newline arrives.
+        if !self.held.is_empty() {
+            let held = String::from_utf8_lossy(&self.held[..complete(&self.held)]);
+            ring.extend_from_slice(
+                crate::redact::apply(&super::plain(&held))
+                    .trim_end_matches('\n')
+                    .as_bytes(),
+            );
+        }
         Some(Portion {
             path: path.clone(),
             start,
@@ -157,7 +181,7 @@ impl Spill {
             kept: self.kept,
             first: before + 1,
             newlines: self.newlines,
-            ring: [front, back].concat(),
+            ring,
         })
     }
 }
@@ -179,19 +203,29 @@ impl Screen {
         let end = match self.line.iter().rposition(|&b| b == b'\n') {
             Some(at) => at + 1,
             // A character the cut would split waits for the rest of it.
-            None if self.line.len() > SCREEN_LINE => match std::str::from_utf8(&self.line) {
-                Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                _ => self.line.len(),
-            },
+            None if self.line.len() > SCREEN_LINE => complete(&self.line),
             None => return Vec::new(),
         };
         let rest = self.line.split_off(end);
         clean(&std::mem::replace(&mut self.line, rest))
     }
 
+    /// The line not yet ended, as it arrived.
+    pub(super) fn held(&self) -> &[u8] {
+        &self.line
+    }
+
     /// The plain text of what is left, at the end of the output.
     pub(super) fn finish(&mut self) -> Vec<u8> {
         clean(&std::mem::take(&mut self.line))
+    }
+}
+
+/// The length of `bytes` without a character cut off at its end.
+fn complete(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => bytes.len(),
     }
 }
 
@@ -546,6 +580,24 @@ is saved in {path}.",
         );
         assert!(result.contains("\nLast lines:\n1981: "), "{result}");
         assert!(result.len() < 4096, "{}", result.len());
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_terminal_line_not_yet_ended_is_shown_last() {
+        let dir = dir();
+        let mut spill = Spill::new(dir.clone());
+        spill.push(log(1..=200, &[]).as_bytes());
+        spill.hold(b"\x1b[1m10%\r\x1b[1mPassword: \xc3");
+        let portion = spill.take(false).unwrap();
+        let result = portion.render();
+        assert!(result.ends_with("\n201: Password: "), "{result}");
+        assert!(result.contains(" over 201 lines,"), "{result}");
+        assert!(
+            !std::fs::read_to_string(&portion.path)
+                .unwrap()
+                .contains("Password")
+        );
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 

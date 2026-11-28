@@ -885,6 +885,9 @@ fn read_into(
             let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
             if let (Some(spill), Some(text)) = (&mut shared.spill, &text) {
                 spill.push(text.as_bytes());
+                if let Some(screen) = &screen {
+                    spill.hold(screen.held());
+                }
             }
             match stderr {
                 true => shared.stderr.push(bytes),
@@ -1918,6 +1921,29 @@ mod tests {
         assert_eq!(saved.lines().nth(499), Some("line 500"));
         assert!(!saved.contains('\u{1b}') && !saved.contains('\r'));
         assert!(result.contains("\n1000: line 1000\n"), "{result}");
+        let cwd = std::env::current_dir().unwrap();
+        std::fs::remove_dir_all(crate::sessions::state_dir(&cwd, &id)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_prompt_after_long_terminal_output_is_shown() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let live = Live {
+            conversation: Some(super::super::Conversation {
+                id: &id,
+                model: "test",
+                history: &[],
+                ..Default::default()
+            }),
+            ..quiet()
+        };
+        let command = "seq 1 2000; printf 'Password: '; read x; echo got $x";
+        let result = start(command, None, Duration::from_millis(500), true, live).await;
+        // Answered before anything is checked, so a failure does not leave it waiting.
+        let answer = write(session_id(&result), "y\n", Duration::from_secs(5), quiet()).await;
+        assert_eq!(outcome(&answer), Some(Outcome::Succeeded), "{answer}");
+        assert!(saved_path(&result).exists(), "{result}");
+        assert!(result.contains("\n2001: Password: \n"), "{result}");
         let cwd = std::env::current_dir().unwrap();
         std::fs::remove_dir_all(crate::sessions::state_dir(&cwd, &id)).unwrap();
     }
