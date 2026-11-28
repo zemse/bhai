@@ -34,12 +34,12 @@ const TTY_ROWS: u16 = 24;
 const TTY_COLS: u16 = 80;
 /// How often live output reaches the UI, and how soon an interrupt is noticed.
 const TICK: Duration = Duration::from_millis(50);
-/// How long the pipes are drained after the command itself has exited. A backgrounded
-/// grandchild inherits them and holds them open, so waiting for the end of file waits
+/// How long the output is drained after the command itself has exited. A backgrounded
+/// grandchild inherits its pipe and holds it open, so waiting for the end of file waits
 /// for that job instead of for the command.
 const DRAIN: Duration = Duration::from_millis(100);
-/// Bytes kept from each end of each stream. Two streams at twice this is what
-/// `format_output` may pass on, which is [`super::MAX_OUTPUT`].
+/// Bytes kept from each end of the output, so both ends fit well inside
+/// [`super::MAX_OUTPUT`].
 const KEEP: usize = super::MAX_OUTPUT / 4;
 /// Bytes of a session's latest output kept for the background list, apart from what a
 /// poll takes.
@@ -295,7 +295,7 @@ impl Typed {
         Ok(Self { id, proc })
     }
 
-    /// A background request releases the waiter, not the process or its output readers.
+    /// A background request releases the waiter, not the process or its output reader.
     pub async fn wait(self, mut background: tokio::sync::oneshot::Receiver<()>) -> String {
         static NEVER: AtomicBool = AtomicBool::new(false);
         let live = Live {
@@ -412,7 +412,7 @@ async fn start(
     }
 }
 
-/// Output kept from one stream: the first [`KEEP`] bytes and the last [`KEEP`], with
+/// Output kept from a command: the first [`KEEP`] bytes and the last [`KEEP`], with
 /// what fell between them counted. Unbounded, a runaway command fills memory until the
 /// process dies and nobody reads a word of it.
 #[derive(Default)]
@@ -525,28 +525,28 @@ fn plain(text: &str) -> String {
     lines.join("\n")
 }
 
-/// What the readers have taken from the command's output so far.
+/// What the reader has taken from the command's output so far.
 struct Shared {
-    stdout: Kept,
-    stderr: Kept,
+    /// Stdout and stderr together, as the command wrote them.
+    output: Kept,
     /// Read but not yet shown live, its last [`KEEP`] bytes at most: a session nobody
     /// polls is not flushed, so uncapped it grows for as long as the command prints.
     pending: Vec<u8>,
-    /// Streams not yet at end of file.
-    open: usize,
-    /// The last [`RECENT`] bytes of both streams as they arrived; reading them takes
+    /// The output is not yet at end of file.
+    open: bool,
+    /// The last [`RECENT`] bytes of the output as it arrived; reading them takes
     /// nothing from the next poll.
     recent: std::collections::VecDeque<u8>,
     /// Bytes have fallen off the front of `recent`.
     recent_cut: bool,
     /// Release a polling wait so the user's stop can acquire the proc.
     stopping: bool,
-    /// Everything both streams printed, redacted, for a result too long to show whole;
+    /// Everything the command printed, redacted, for a result too long to show whole;
     /// `None` without a session to save it in, and in private mode.
     spill: Option<spill::Spill>,
 }
 
-/// A running command and the tasks reading its output. Reading goes on between calls,
+/// A running command and the task reading its output. Reading goes on between calls,
 /// so a command that prints while nobody polls it never blocks on a full pipe.
 struct Proc {
     child: Child,
@@ -555,9 +555,9 @@ struct Proc {
     /// The terminal's master side, which typing goes to; `None` without a terminal.
     input: Option<tokio::fs::File>,
     shared: Arc<Mutex<Shared>>,
-    /// Woken when a stream reaches its end.
+    /// Woken when the output reaches its end.
     closed: Arc<Notify>,
-    readers: Vec<tokio::task::JoinHandle<()>>,
+    reader: tokio::task::JoinHandle<()>,
     status: Option<ExitStatus>,
     drained_by: Option<tokio::time::Instant>,
     started: Instant,
@@ -571,9 +571,7 @@ impl Drop for Proc {
         if self.status.is_none() {
             kill_group(self.group);
         }
-        for reader in &self.readers {
-            reader.abort();
-        }
+        self.reader.abort();
     }
 }
 
@@ -688,7 +686,7 @@ impl Proc {
         bash.arg("-lc")
             .arg(configured.script(command))
             .kill_on_drop(true);
-        let (child, pipes, input): (Child, Vec<(Pipe, bool)>, _) = if tty {
+        let (child, pipe, input): (Child, Pipe, _) = if tty {
             let (master, slave) = open_pty()?;
             bash.stdin(Stdio::from(slave.try_clone()?))
                 .stdout(Stdio::from(slave.try_clone()?))
@@ -700,50 +698,43 @@ impl Proc {
             drop((shell, plain));
             let master = std::fs::File::from(master);
             let reader = tokio::fs::File::from_std(master.try_clone()?);
-            let pipes = vec![(Box::new(reader) as Pipe, false)];
-            (child, pipes, Some(tokio::fs::File::from_std(master)))
+            (
+                child,
+                Box::new(reader),
+                Some(tokio::fs::File::from_std(master)),
+            )
         } else {
-            let mut child = bash
+            // One pipe for both streams, so the output reads in the order it was written.
+            let (reader, writer) = io::pipe()?;
+            let child = bash
                 .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stdout(Stdio::from(writer.try_clone()?))
+                .stderr(Stdio::from(writer))
                 .process_group(0)
                 .spawn()?;
-            let mut pipes: Vec<(Pipe, bool)> = Vec::new();
-            if let Some(out) = child.stdout.take() {
-                pipes.push((Box::new(out), false));
-            }
-            if let Some(err) = child.stderr.take() {
-                pipes.push((Box::new(err), true));
-            }
-            (child, pipes, None)
+            // As with a terminal, the command's copies of the write side keep the pipe open.
+            drop((shell, plain));
+            let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())?;
+            (child, Box::new(reader), None)
         };
         let shared = Arc::new(Mutex::new(Shared {
-            stdout: Kept::new(tty),
-            stderr: Kept::new(tty),
+            output: Kept::new(tty),
             pending: Vec::new(),
-            open: pipes.len(),
+            open: true,
             recent: std::collections::VecDeque::new(),
             recent_cut: false,
             stopping: false,
             spill,
         }));
         let closed = Arc::new(Notify::new());
-        let group = child.id();
-        let readers = pipes
-            .into_iter()
-            .map(|(pipe, err)| {
-                read_into(
-                    pipe,
-                    err,
-                    tty,
-                    Arc::clone(&shared),
-                    Arc::clone(&closed),
-                    capture.clone(),
-                    group,
-                )
-            })
-            .collect();
+        let reader = read_into(
+            pipe,
+            tty,
+            Arc::clone(&shared),
+            Arc::clone(&closed),
+            capture.clone(),
+            child.id(),
+        );
         Ok(Self {
             group: child.id(),
             child,
@@ -751,7 +742,7 @@ impl Proc {
             input,
             shared,
             closed,
-            readers,
+            reader,
             status: None,
             drained_by: None,
             started: Instant::now(),
@@ -767,7 +758,7 @@ impl Proc {
     /// Wait for the command to exit, passing output on at most every `TICK`, until
     /// `until`, when `None` says it is still running. An interrupt kills the process
     /// group. Once the command itself has exited its output is only drained for `DRAIN`,
-    /// since a backgrounded grandchild inherits the pipes and never closes them.
+    /// since a backgrounded grandchild inherits the pipe and never closes it.
     /// Captured direct commands keep draining until EOF or the next yield.
     async fn wait(
         &mut self,
@@ -785,7 +776,7 @@ impl Proc {
             }
             let now = tokio::time::Instant::now();
             if let Some(status) = self.status
-                && (self.lock().open == 0
+                && (!self.lock().open
                     || (!self.captured && self.drained_by.is_some_and(|at| now >= at)))
             {
                 self.flush(live.progress);
@@ -829,8 +820,7 @@ impl Proc {
         let private = crate::privacy::active();
         let mut shared = self.lock();
         Taken {
-            stdout: std::mem::replace(&mut shared.stdout, Kept::new(tty)),
-            stderr: std::mem::replace(&mut shared.stderr, Kept::new(tty)),
+            output: std::mem::replace(&mut shared.output, Kept::new(tty)),
             saved: shared.spill.as_mut().and_then(|s| s.take(private)),
         }
     }
@@ -840,7 +830,6 @@ impl Proc {
 /// terminal's master side fails with `EIO` once the command is gone.
 fn read_into(
     mut pipe: Pipe,
-    stderr: bool,
     tty: bool,
     shared: Arc<Mutex<Shared>>,
     closed: Arc<Notify>,
@@ -872,15 +861,15 @@ fn read_into(
                 true => text.as_deref().map(str::as_bytes).unwrap_or_default(),
                 false => &buf[..n],
             };
-            if let Some(file) = &capture {
-                if let Err(error) = file.write(text.as_deref().unwrap_or_default()).await {
-                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    state
-                        .stderr
-                        .push(format!("\nOutput file write failed: {error}\n").as_bytes());
-                    kill_group(group);
-                    capture = None;
-                }
+            if let Some(file) = &capture
+                && let Err(error) = file.write(text.as_deref().unwrap_or_default()).await
+            {
+                let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                state
+                    .output
+                    .push(format!("\nOutput file write failed: {error}\n").as_bytes());
+                kill_group(group);
+                capture = None;
             }
             let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
             if let (Some(spill), Some(text)) = (&mut shared.spill, &text) {
@@ -889,14 +878,11 @@ fn read_into(
                     spill.hold(screen.held());
                 }
             }
-            match stderr {
-                true => shared.stderr.push(bytes),
-                false => shared.stdout.push(bytes),
-            }
+            shared.output.push(bytes);
             queue(&mut shared.pending, bytes);
             shared.recent.extend(bytes);
             if n == 0 {
-                shared.open -= 1;
+                shared.open = false;
                 drop(shared);
                 closed.notify_one();
                 return;
@@ -1204,7 +1190,7 @@ pub struct Exit {
     pub result: String,
 }
 
-/// How long collecting an exited session may drain its pipes, well past [`DRAIN`].
+/// How long collecting an exited session may drain its output, well past [`DRAIN`].
 const REAP: Duration = Duration::from_secs(1);
 
 /// Collect session `id`, which its watch saw exit, as a poll would, and drop it. `None`
@@ -1304,7 +1290,7 @@ fn exited(proc: &tokio::sync::Mutex<Proc>) -> bool {
     let Ok(proc) = proc.try_lock() else {
         return false;
     };
-    if proc.captured && proc.lock().open > 0 {
+    if proc.captured && proc.lock().open {
         return false;
     }
     proc.status.is_some() || proc.child.id().is_some_and(zombie)
@@ -1458,7 +1444,7 @@ pub fn stop(id: u32) -> bool {
     tokio::spawn(async move {
         let mut proc = session.proc.lock().await;
         if proc.status.is_some() {
-            if proc.captured && proc.lock().open > 0 {
+            if proc.captured && proc.lock().open {
                 kill_group(proc.group);
             }
             return;
@@ -1586,40 +1572,32 @@ fn die_of(signal: libc::c_int) {
     }
 }
 
-/// What [`Proc::take`] took: each stream's kept ends, and when the whole was too long to
+/// What [`Proc::take`] took: the output's kept ends, and when the whole was too long to
 /// show and is saved, where.
 struct Taken {
-    stdout: Kept,
-    stderr: Kept,
+    output: Kept,
     saved: Option<spill::Portion>,
 }
 
 /// What the command printed: a summary of the saved output when there is one, otherwise
-/// stdout then stderr, trimmed to [`super::MAX_OUTPUT`].
+/// the output trimmed to [`super::MAX_OUTPUT`].
 fn body(taken: &Taken) -> String {
     match &taken.saved {
         Some(saved) => saved.render(),
-        None => truncate(&inline(&taken.stdout, &taken.stderr)),
+        None => truncate(&inline(&taken.output)),
     }
 }
 
-/// What the command printed: stdout, then stderr.
-fn inline(stdout: &Kept, stderr: &Kept) -> String {
-    let mut body = stdout.text();
-    let stderr = stderr.text();
-    if !stderr.is_empty() {
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push_str(&stderr);
-    }
+/// What the command printed, or a note that it printed nothing.
+fn inline(output: &Kept) -> String {
+    let mut body = output.text();
     if body.trim().is_empty() {
         body.push_str("(no output)");
     }
     body
 }
 
-/// The result the model sees: exit status, then stdout, then stderr, then the trailer.
+/// The result the model sees: exit status, then the output, then the trailer.
 fn format_output(taken: &Taken, status: ExitStatus, took: Duration) -> String {
     let code = status
         .code()
@@ -1635,7 +1613,7 @@ fn running(id: u32, taken: &Taken, took: Duration) -> String {
 
 /// Last, so [`outcome`], which reads the first line, is unaffected.
 fn trailer(taken: &Taken, took: Duration) -> String {
-    let lines = taken.stdout.lines() + taken.stderr.lines();
+    let lines = taken.output.lines();
     let s = if lines == 1 { "" } else { "s" };
     format!(
         "\n{TRAILER}{lines} line{s}, {:.1}s] [local time: {}]",
@@ -2237,6 +2215,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stdout_and_stderr_keep_the_order_they_were_written_in() {
+        let out = run("echo 1; echo 2 >&2; echo 3; echo 4 >&2", None, quiet()).await;
+        assert!(out.starts_with("exit code: 0\n1\n2\n3\n4\n"), "{out}");
+    }
+
+    #[tokio::test]
     async fn output_streams_before_exit_and_the_result_is_unchanged() {
         let command = "printf 'a\\n'; sleep 0.3; printf 'b\\n'; printf 'e' >&2";
         let start = Instant::now();
@@ -2258,25 +2242,20 @@ mod tests {
             total - *first_at >= Duration::from_millis(200),
             "{chunks:?}"
         );
-        // The two pipes can be read in either order once both are ready.
         let joined = chunks.iter().map(|(_, c)| c.as_str()).collect::<String>();
-        assert!(joined == "a\nb\ne" || joined == "a\neb\n", "{joined:?}");
+        assert_eq!(joined, "a\nb\ne");
 
         let plain = std::process::Command::new("bash")
             .arg("-lc")
-            .arg(command)
+            .arg(format!("{{ {command}; }} 2>&1"))
             .output()
             .unwrap();
-        let kept = |bytes: &[u8]| {
-            let mut kept = Kept::default();
-            kept.push(bytes);
-            kept
-        };
+        let mut output = Kept::default();
+        output.push(&plain.stdout);
         let (body, trailer) = out.rsplit_once('\n').unwrap();
         assert!(trailer.starts_with("[output: 3 lines, "), "{out}");
         let taken = Taken {
-            stdout: kept(&plain.stdout),
-            stderr: kept(&plain.stderr),
+            output,
             saved: None,
         };
         let plain = format_output(&taken, plain.status, Duration::ZERO);
@@ -2314,7 +2293,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A backgrounded job inherits both pipes, so waiting for the end of file waits for
+    /// A backgrounded job inherits the pipe, so waiting for the end of file waits for
     /// that job. The command's own exit is what ends the read.
     #[tokio::test]
     async fn a_backgrounded_job_does_not_hold_the_command_open() {
@@ -2400,8 +2379,7 @@ mod tests {
         assert!(
             trailer(
                 &Taken {
-                    stdout: Kept::default(),
-                    stderr: Kept::default(),
+                    output: Kept::default(),
                     saved: None,
                 },
                 Duration::from_millis(300)
@@ -2410,8 +2388,11 @@ mod tests {
         );
 
         // A last line without its newline counts, and so does stderr.
-        let out = run("printf 'a\\nb'; echo e >&2; exit 2", None, quiet()).await;
-        assert!(out.contains("[output: 3 lines, "), "{out}");
+        let out = run("printf 'a\\n'; echo e >&2; printf b; exit 2", None, quiet()).await;
+        assert!(
+            out.starts_with("exit code: 2\na\ne\nb\n[output: 3 lines, "),
+            "{out}"
+        );
         assert_eq!(outcome(&out), Some(Outcome::Failed(2)));
     }
 
@@ -2580,10 +2561,9 @@ mod tests {
     fn a_cut_tail_starts_on_a_whole_character_and_blanks_a_cut_secret() {
         crate::redact::register("bash-tail-secret-0b7d");
         let mut shared = Shared {
-            stdout: Kept::default(),
-            stderr: Kept::default(),
+            output: Kept::default(),
             pending: Vec::new(),
-            open: 0,
+            open: false,
             recent: "é-tail-secret-0b7d ok".bytes().skip(1).collect(),
             recent_cut: true,
             stopping: false,
@@ -2813,7 +2793,7 @@ mod tests {
         assert_eq!(session(id), None);
     }
 
-    /// Nobody reads between polls, so without the readers a chatty command would stop
+    /// Nobody reads between polls, so without the reader a chatty command would stop
     /// on a full pipe until the next one.
     #[tokio::test]
     async fn output_is_read_between_polls() {
@@ -2836,7 +2816,7 @@ mod tests {
     async fn output_nobody_polls_for_is_not_queued_past_the_cap() {
         let command = "yes line | head -n 200000; echo finished";
         let proc = Proc::spawn(command, None, None, false, None).unwrap();
-        while proc.lock().open > 0 {
+        while proc.lock().open {
             tokio::time::sleep(TICK).await;
         }
         let pending = std::mem::take(&mut proc.lock().pending);
