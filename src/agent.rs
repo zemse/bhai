@@ -4784,7 +4784,8 @@ not retry it. Try a different approach, or ask the user."
                     for notice in &requested.notices {
                         let _ = tx.send(AgentEvent::Info(notice.clone()));
                     }
-                    if let Some(reason) = requested.blocked {
+                    // `continue: false` stops the turn's work, so this call does not run.
+                    if let Some(reason) = requested.blocked.or(requested.halt) {
                         audit("blocked", "hook", &reason);
                         return (
                             format!("Blocked by a PermissionRequest hook: {reason}"),
@@ -10550,6 +10551,30 @@ mod tests {
         let fired: Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
         assert_eq!(fired["tool_name"], "write");
         assert!(fired["permission_suggestions"].is_array());
+
+        let policy = hooked(
+            &dir,
+            json!({"PermissionRequest":[{"hooks":[{"type":"command","command":"cat >/dev/null; echo '{\"continue\":false,\"stopReason\":\"halt\"}'"}]}]}),
+        );
+        // Unblocked, the call would wait on an approval nobody gives.
+        let (output, ok) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            execute(
+                &registry,
+                &policy,
+                None,
+                &call,
+                None,
+                &tx,
+                &cancel,
+                &mut Vec::new(),
+            ),
+        )
+        .await
+        .expect("continue: false denies the call");
+        assert!(!ok);
+        assert_eq!(output, "Blocked by a PermissionRequest hook: halt");
+        assert!(!path.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
