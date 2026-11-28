@@ -1,7 +1,7 @@
 //! Saved sessions: each session's history as append-only JSONL under
 //! `.bhai/sessions/<id>.jsonl`, a header line first, so `--resume` can continue it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -879,14 +879,173 @@ pub fn all_items(path: &Path) -> std::io::Result<impl Iterator<Item = Value>> {
     // transcript is bare items.
     let mut session = None;
     Ok(file.split(b'\n').filter_map(move |line| {
-        let mut record = serde_json::from_slice::<Value>(&line.ok()?).ok()?;
-        let kind = record.get("type").and_then(Value::as_str);
-        match (*session.get_or_insert(kind == Some("header")), kind) {
-            (true, Some("item")) => Some(record["item"].take()),
-            (true, _) => None,
-            (false, _) => Some(record),
-        }
+        let record = serde_json::from_slice::<Value>(&line.ok()?).ok()?;
+        item_of(record, &mut session)
     }))
+}
+
+/// The item a parsed line of a record holds, if any. `session` is set by the first line
+/// that parses: a header makes the file a session file, anything else a child transcript.
+fn item_of(mut record: Value, session: &mut Option<bool>) -> Option<Value> {
+    let kind = record.get("type").and_then(Value::as_str);
+    match (*session.get_or_insert(kind == Some("header")), kind) {
+        (true, Some("item")) => Some(record["item"].take()),
+        (true, _) => None,
+        (false, _) => Some(record),
+    }
+}
+
+/// Bytes of the last indexed line kept from each end, to notice the file cut back and
+/// written again past where the index ends.
+const SAMPLE: usize = 64;
+
+/// Where each item [`all_items`] yields starts and ends in the file, and the items of
+/// each call id, so one can be read back without reading the file. Built once and
+/// extended by [`Index::refresh`] as the file grows.
+#[derive(Default)]
+pub struct Index {
+    /// What [`item_of`] decides from the first line.
+    session: Option<bool>,
+    /// The end of the last whole line read.
+    len: u64,
+    /// Where the last whole line starts, and its first and last bytes.
+    last: Option<(u64, Vec<u8>, Vec<u8>)>,
+    /// Each item's start and length.
+    items: Vec<(u64, u64)>,
+    /// Item numbers, 0-based and in order, by call id.
+    calls: HashMap<String, Vec<usize>>,
+}
+
+/// The fields of a line the index reads, so it need not build the whole value.
+#[derive(Deserialize)]
+struct Peek {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    call_id: Option<String>,
+    #[serde(default)]
+    item: Option<PeekItem>,
+}
+
+#[derive(Deserialize)]
+struct PeekItem {
+    #[serde(default)]
+    call_id: Option<String>,
+}
+
+impl Index {
+    /// Index what was appended to `path` since the last refresh. A file shorter than what
+    /// was indexed, or whose last indexed line changed, is indexed again from the start.
+    /// A last line with no newline yet is left for the next refresh.
+    pub fn refresh(&mut self, path: &Path) -> std::io::Result<()> {
+        use std::io::{BufRead as _, Read as _, Seek as _};
+        let mut file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        if size < self.len || !self.unchanged(&mut file)? {
+            *self = Self::default();
+        }
+        file.seek(std::io::SeekFrom::Start(self.len))?;
+        let mut reader = std::io::BufReader::new(file.take(size - self.len));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line)?;
+            if read == 0 || !line.ends_with(b"\n") {
+                return Ok(());
+            }
+            self.add(&line[..read - 1]);
+            let start = self.len;
+            self.len += read as u64;
+            let head = line[..read.min(SAMPLE)].to_vec();
+            let tail = line[read - read.min(SAMPLE)..].to_vec();
+            self.last = Some((start, head, tail));
+        }
+    }
+
+    /// Whether the last indexed line still reads as it did.
+    fn unchanged(&self, file: &mut std::fs::File) -> std::io::Result<bool> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let Some((start, head, tail)) = &self.last else {
+            return Ok(true);
+        };
+        let mut read = |at: u64, want: &[u8]| -> std::io::Result<bool> {
+            let mut got = vec![0; want.len()];
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(&mut got)?;
+            Ok(got == want)
+        };
+        Ok(read(*start, head)? && read(self.len - tail.len() as u64, tail)?)
+    }
+
+    /// Note the line that starts at `self.len`, without its newline.
+    fn add(&mut self, line: &[u8]) {
+        // The full parse is the fallback for a line the narrow one refuses, like an
+        // `item` that is not an object, so the two read the same items.
+        let (kind, call_id, inner) = match serde_json::from_slice::<Peek>(line) {
+            Ok(peek) => (peek.kind, peek.call_id, peek.item.map(|item| item.call_id)),
+            Err(_) => {
+                let Ok(record) = serde_json::from_slice::<Value>(line) else {
+                    return;
+                };
+                let text = |value: &Value| value.get("call_id")?.as_str().map(str::to_string);
+                let kind = record.get("type").and_then(Value::as_str);
+                (
+                    kind.map(str::to_string),
+                    text(&record),
+                    record.get("item").map(text),
+                )
+            }
+        };
+        let session = *self
+            .session
+            .get_or_insert(kind.as_deref() == Some("header"));
+        let call_id = match (session, kind.as_deref()) {
+            (true, Some("item")) => inner.flatten(),
+            (true, _) => return,
+            (false, _) => call_id,
+        };
+        if let Some(id) = call_id {
+            self.calls.entry(id).or_default().push(self.items.len());
+        }
+        self.items.push((self.len, line.len() as u64));
+    }
+
+    /// Items indexed so far.
+    pub fn count(&self) -> usize {
+        self.items.len()
+    }
+
+    /// The 0-based numbers of the items that carry `id`, in order.
+    pub fn calls(&self, id: &str) -> &[usize] {
+        self.calls.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Items `positions` (0-based) of `path`, read where the index says they are.
+    pub fn read(&self, path: &Path, positions: &[usize]) -> std::io::Result<Vec<Value>> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut file = std::fs::File::open(path)?;
+        let mut session = self.session;
+        positions
+            .iter()
+            .map(|&position| {
+                let (start, len) = *self.items.get(position).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "no such item")
+                })?;
+                let mut line = vec![0; len as usize];
+                file.seek(SeekFrom::Start(start))?;
+                file.read_exact(&mut line)?;
+                serde_json::from_slice::<Value>(&line)
+                    .ok()
+                    .and_then(|record| item_of(record, &mut session))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "the file changed under its index",
+                        )
+                    })
+            })
+            .collect()
+    }
 }
 
 /// How many leading items to keep so every function call has its output.
@@ -2175,6 +2334,102 @@ mod tests {
 
         std::fs::write(&path, "{}\nnot json\n{}\n").unwrap();
         assert!(load_child(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every item through the index, to compare with what `all_items` streams.
+    fn indexed(index: &Index, path: &Path) -> Vec<Value> {
+        let all: Vec<usize> = (0..index.count()).collect();
+        index.read(path, &all).unwrap()
+    }
+
+    #[test]
+    fn the_index_reads_what_all_items_does_and_follows_the_file() {
+        use std::io::Write as _;
+        let dir = temp_dir();
+        let mut writer = Writer::create(&dir, header("indexed"));
+        let call =
+            json!({"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"});
+        let output =
+            json!({"type": "function_call_output", "call_id": "c1", "output": "é \"quoted\""});
+        for item in [
+            json!({"type": "message", "role": "user", "content": "go"}),
+            call.clone(),
+            output.clone(),
+        ] {
+            writer.append(&item).unwrap();
+        }
+        writer.compact("fold", 10, 1, &[json!("summary")]).unwrap();
+        writer.model("gpt-6", "high", "p").unwrap();
+        drop(writer);
+        let path = path(&dir, "indexed");
+        // Lines the narrow parse refuses: an `item` that is not an object, a repeated
+        // key, and one that is not JSON at all.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, r#"{{"type":"item","item":"bare"}}"#).unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"item","type":"item","item":{{"call_id":"c1"}}}}"#
+        )
+        .unwrap();
+        writeln!(file, "not json").unwrap();
+        drop(file);
+
+        let mut index = Index::default();
+        index.refresh(&path).unwrap();
+        let streamed: Vec<Value> = all_items(&path).unwrap().collect();
+        assert_eq!(streamed.len(), 5);
+        assert_eq!(indexed(&index, &path), streamed);
+        assert_eq!(index.calls("c1"), [1, 2, 4]);
+        assert_eq!(
+            index.read(&path, &[1, 2]).unwrap(),
+            [call.clone(), output.clone()]
+        );
+        assert!(index.calls("nope").is_empty());
+
+        // A line still being written waits for its newline; then only the tail is read.
+        let late = json!({"type": "function_call_output", "call_id": "c2", "output": "late"});
+        let record = json!({"type": "item", "item": late}).to_string();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        write!(file, "{}", &record[..10]).unwrap();
+        index.refresh(&path).unwrap();
+        assert_eq!(index.count(), 5);
+        writeln!(file, "{}", &record[10..]).unwrap();
+        drop(file);
+        index.refresh(&path).unwrap();
+        assert_eq!(index.count(), 6);
+        assert_eq!(index.calls("c2"), [5]);
+        assert_eq!(index.read(&path, &[5]).unwrap(), [late]);
+
+        // Cut back and written again past where the index ended: read from the start.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let first = text.lines().next().unwrap();
+        let other = json!({"type": "item", "item": {"type": "message", "call_id": "c3", "content": "x".repeat(text.len())}});
+        std::fs::write(&path, format!("{first}\n{other}\n")).unwrap();
+        index.refresh(&path).unwrap();
+        assert_eq!(index.count(), 1);
+        assert!(index.calls("c1").is_empty());
+        assert_eq!(
+            indexed(&index, &path),
+            all_items(&path).unwrap().collect::<Vec<_>>()
+        );
+
+        // A child transcript is bare items.
+        let child = dir.join("child-a.jsonl");
+        std::fs::write(&child, format!("{call}\nnot json\n{output}\n")).unwrap();
+        let mut index = Index::default();
+        index.refresh(&child).unwrap();
+        assert_eq!(index.calls("c1"), [0, 1]);
+        assert_eq!(
+            indexed(&index, &child),
+            all_items(&child).unwrap().collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

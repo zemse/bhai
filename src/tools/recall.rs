@@ -4,13 +4,15 @@
 //! A child reads its own transcript, and its parent's session file when asked. It only
 //! reads, so it needs no approval.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
 use super::history::{score, snippet};
 use super::{BoxFuture, Live, MAX_OUTPUT, Tool, floor_boundary, string_arg};
+use crate::sessions::Index;
 
 pub const NAME: &str = "recall";
 
@@ -183,7 +185,15 @@ impl Recall {
             Scope::Parent if private => return (PRIVATE.to_string(), false),
             Scope::Parent => match &self.parent {
                 Some(path) if path.is_file() => path.clone(),
-                _ => {
+                Some(_) => {
+                    return (
+                        "The parent session has no saved record yet: it saves one with its \
+                         first message, and a `--workflow` run saves none. Use the default scope."
+                            .to_string(),
+                        false,
+                    );
+                }
+                None => {
                     return (
                         "This agent has no parent session record to read; use the default scope."
                             .to_string(),
@@ -200,18 +210,14 @@ impl Recall {
                 };
                 return (why.to_string(), false);
             };
-            let mut out = answer(history.iter().cloned(), &ask);
+            let mut out = answer(&Source::Memory(history), &ask);
             if private && let Ok(text) = &mut out {
                 text.insert_str(0, &format!("{PRIVATE}\n\n"));
             }
             out
         } else {
-            let read = tokio::task::spawn_blocking(move || {
-                let items = crate::sessions::all_items(&path)
-                    .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-                answer(items, &ask)
-            })
-            .await;
+            let read =
+                tokio::task::spawn_blocking(move || answer(&Source::File(&path), &ask)).await;
             read.unwrap_or_else(|e| Err(format!("recall failed: {e}")))
         };
         match result {
@@ -378,11 +384,125 @@ impl Calls {
     }
 }
 
-fn answer(items: impl Iterator<Item = Value>, ask: &Ask) -> Result<String, String> {
+/// Each saved record's index, kept for the life of the process, so a fetch from a long
+/// session reads the file once and after that only what was appended.
+static INDEXES: Mutex<BTreeMap<PathBuf, Arc<Mutex<Index>>>> = Mutex::new(BTreeMap::new());
+
+/// An item with the items of its call up to it.
+type Found = Option<(Value, Vec<Value>)>;
+
+/// What a recall reads: the conversation as it stands, or a saved record.
+enum Source<'a> {
+    Memory(&'a [Value]),
+    File(&'a Path),
+}
+
+fn call_id(item: &Value) -> Option<&str> {
+    item.get("call_id").and_then(Value::as_str)
+}
+
+impl Source<'_> {
+    fn unreadable(&self, e: std::io::Error) -> String {
+        match self {
+            Source::File(path) => format!("could not read {}: {e}", path.display()),
+            Source::Memory(_) => format!("recall failed: {e}"),
+        }
+    }
+
+    /// Every item in order. A search reads them all, so it streams the file.
+    fn all(&self) -> Result<Box<dyn Iterator<Item = Value> + '_>, String> {
+        match self {
+            Source::Memory(history) => Ok(Box::new(history.iter().cloned())),
+            Source::File(path) => crate::sessions::all_items(path)
+                .map(|items| Box::new(items) as Box<dyn Iterator<Item = Value>>)
+                .map_err(|e| self.unreadable(e)),
+        }
+    }
+
+    /// `f` on the record's index, brought up to date with the file.
+    fn indexed<T>(
+        &self,
+        path: &Path,
+        f: impl FnOnce(&Index) -> std::io::Result<T>,
+    ) -> Result<T, String> {
+        let index = {
+            let mut all = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(all.entry(path.to_path_buf()).or_default())
+        };
+        let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+        index
+            .refresh(path)
+            .and_then(|()| f(&index))
+            .map_err(|e| self.unreadable(e))
+    }
+
+    /// The items that carry call `id`, each with its 0-based number.
+    fn call(&self, id: &str) -> Result<Vec<(usize, Value)>, String> {
+        match self {
+            Source::Memory(history) => Ok(history
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| call_id(item) == Some(id))
+                .map(|(index, item)| (index, item.clone()))
+                .collect()),
+            Source::File(path) => self.indexed(path, |index| {
+                let positions = index.calls(id);
+                let items = index.read(path, positions)?;
+                Ok(positions.iter().copied().zip(items).collect())
+            }),
+        }
+    }
+
+    /// How many items there are, and item `position` (1-based) with the items of its
+    /// call up to it.
+    fn item(&self, position: usize) -> Result<(usize, Found), String> {
+        match self {
+            Source::Memory(history) => {
+                let found = history.get(position - 1).map(|item| {
+                    let related = match call_id(item) {
+                        Some(id) => history[..position]
+                            .iter()
+                            .filter(|other| call_id(other) == Some(id))
+                            .cloned()
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    (item.clone(), related)
+                });
+                Ok((history.len(), found))
+            }
+            Source::File(path) => self.indexed(path, |index| {
+                if position > index.count() {
+                    return Ok((index.count(), None));
+                }
+                let mut item = index.read(path, &[position - 1])?;
+                let item = item.pop().unwrap_or_default();
+                let related = match call_id(&item) {
+                    Some(id) => {
+                        let positions: Vec<usize> = index
+                            .calls(id)
+                            .iter()
+                            .copied()
+                            .filter(|&other| other < position)
+                            .collect();
+                        index.read(path, &positions)?
+                    }
+                    None => Vec::new(),
+                };
+                Ok((index.count(), Some((item, related))))
+            }),
+        }
+    }
+}
+
+fn answer(source: &Source, ask: &Ask) -> Result<String, String> {
     match ask {
-        Ask::Search { query, limit } => Ok(search(items, query, *limit)),
-        Ask::Call { id, offset } => fetch_call(items, id, *offset),
-        Ask::Item { position, offset } => fetch_item(items, *position, *offset),
+        Ask::Search { query, limit } => Ok(search(source.all()?, query, *limit)),
+        Ask::Call { id, offset } => fetch_call(source.call(id)?, id, *offset),
+        Ask::Item { position, offset } => {
+            let (total, found) = source.item(*position)?;
+            fetch_item(total, found, *position, *offset)
+        }
     }
 }
 
@@ -448,17 +568,11 @@ fn search(items: impl Iterator<Item = Value>, query: &str, limit: usize) -> Stri
     serde_json::to_string_pretty(&out).unwrap_or_default()
 }
 
-fn fetch_call(
-    items: impl Iterator<Item = Value>,
-    id: &str,
-    offset: usize,
-) -> Result<String, String> {
+/// `items` are those that carry call `id`, each with its 0-based number.
+fn fetch_call(items: Vec<(usize, Value)>, id: &str, offset: usize) -> Result<String, String> {
     let mut calls = Calls::default();
     let (mut call, mut output) = (None, None);
-    for (index, item) in items.enumerate() {
-        if item.get("call_id").and_then(Value::as_str) != Some(id) {
-            continue;
-        }
+    for (index, item) in items {
         let Some((kind, text)) = entry(&item) else {
             continue;
         };
@@ -530,32 +644,32 @@ fn arguments_field(head: &mut serde_json::Map<String, Value>, arguments: &str, p
     head.insert("arguments".into(), value);
 }
 
+/// `found` is the item with the items of its call up to it, out of `total`.
 fn fetch_item(
-    items: impl Iterator<Item = Value>,
+    total: usize,
+    found: Found,
     position: usize,
     offset: usize,
 ) -> Result<String, String> {
+    let Some((item, related)) = found else {
+        return Err(format!(
+            "No item {position}: this record has {total} items."
+        ));
+    };
     let mut calls = Calls::default();
-    let mut seen = 0;
-    for (index, item) in items.enumerate() {
-        seen = index + 1;
-        let entry = entry(&item);
-        if let Some(("call", text)) = &entry {
-            calls.note(&item, text);
+    for other in &related {
+        if let Some(("call", text)) = entry(other) {
+            calls.note(other, &text);
         }
-        if seen != position {
-            continue;
-        }
-        let Some((kind, text)) = entry else {
-            return Err(format!("Item {position} holds no text to show."));
-        };
-        let mut head = serde_json::Map::new();
-        head.insert("item".into(), json!(position));
-        head.insert("kind".into(), json!(kind));
-        calls.describe(&item, &mut head);
-        return Ok(page(head, &text, offset));
     }
-    Err(format!("No item {position}: this record has {seen} items."))
+    let Some((kind, text)) = entry(&item) else {
+        return Err(format!("Item {position} holds no text to show."));
+    };
+    let mut head = serde_json::Map::new();
+    head.insert("item".into(), json!(position));
+    head.insert("kind".into(), json!(kind));
+    calls.describe(&item, &mut head);
+    Ok(page(head, &text, offset))
 }
 
 /// `head` as JSON, then `PAGE` bytes of `text` from `offset` as they are, then how to
@@ -722,6 +836,13 @@ mod tests {
         // Newest first among equal scores.
         assert_eq!(found["matches"][0]["call_id"], "c59");
         assert!(found["more"].as_str().unwrap().starts_with("30 more"));
+        // The index the earlier fetches built reaches what was appended since.
+        let (out, ok) = recall.execute(&json!({"call_id": "c59"})).await;
+        assert!(ok && head(&out)["item"] == 64, "{out}");
+        let (out, ok) = recall.execute(&json!({"item": 64})).await;
+        assert!(ok && head(&out)["call_id"] == "c59", "{out}");
+        let (out, ok) = recall.execute(&json!({"item": 65})).await;
+        assert!(!ok && out.contains("has 64 items"), "{out}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -811,6 +932,10 @@ mod tests {
         let args = json!({"query": "x", "scope": "parent"});
         let (out, ok) = session.execute(&args).await;
         assert!(!ok && out.contains("no parent session record"), "{out}");
+        // A `--workflow` step: its transcript is under a session that saved nothing.
+        let step = Recall::child(&dir.join("unsaved").join("child-c3.jsonl"));
+        let (out, ok) = step.execute(&args).await;
+        assert!(!ok && out.contains("no saved record yet"), "{out}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -877,5 +1002,56 @@ mod tests {
         ] {
             assert!(recall.describe(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// Times a fetch against a scan of the whole file on a large synthetic session:
+    /// `cargo test --release -- --ignored --nocapture a_fetch_from_a_large_record`.
+    #[tokio::test]
+    #[ignore]
+    async fn a_fetch_from_a_large_record_reads_only_what_grew() {
+        let dir = temp_dir();
+        let mut writer = Writer::create(&dir, Header::new("big", "general", "gpt-5", "high", &dir));
+        let text: String = (0..60)
+            .map(|n| format!("row {n} of some output\n"))
+            .collect();
+        let calls = 40_000;
+        for n in 0..calls {
+            writer
+                .append(&call(&format!("c{n}"), "cargo test"))
+                .unwrap();
+            writer.append(&output(&format!("c{n}"), &text)).unwrap();
+        }
+        drop(writer);
+        let path = crate::sessions::path(&dir, "big");
+        let size = std::fs::metadata(&path).unwrap().len();
+        let recall = Recall::session(&dir, "big");
+        let time = |started: std::time::Instant| started.elapsed().as_secs_f64() * 1000.0;
+
+        let started = std::time::Instant::now();
+        let scanned = crate::sessions::all_items(&path).unwrap().count();
+        let scan = time(started);
+        assert_eq!(scanned, 2 * calls);
+        let started = std::time::Instant::now();
+        let (out, ok) = recall.execute(&json!({"call_id": "c7"})).await;
+        let first = time(started);
+        assert!(ok, "{out}");
+        let mut later = Vec::new();
+        for n in [0, calls / 2, calls - 1] {
+            let started = std::time::Instant::now();
+            let (out, ok) = recall.execute(&json!({"call_id": format!("c{n}")})).await;
+            later.push(time(started));
+            assert!(ok && head(&out)["item"] == 2 * n + 2, "{out}");
+        }
+        let started = std::time::Instant::now();
+        let (out, ok) = recall.execute(&json!({"query": "row 59"})).await;
+        let search = time(started);
+        assert!(ok, "{out}");
+        println!(
+            "{} MiB, {} items: scan {scan:.0} ms, first fetch {first:.0} ms, \
+             later fetches {later:.1?} ms, search {search:.0} ms",
+            size >> 20,
+            2 * calls
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
