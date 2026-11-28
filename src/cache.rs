@@ -242,7 +242,7 @@ pub struct CacheMonitor {
     read: Option<Stamp>,
     /// A resumed conversation's last call before this process made one: when it was
     /// resumed and how long the call had been idle by then. Kept as a span, not an
-    /// stamp in the past, whose `Instant` may be before the clock's start.
+    /// earlier stamp, whose `Instant` may be before the clock's start.
     resumed: Option<(Stamp, Duration)>,
     /// The input the resumed conversation's next call reads, before a call says.
     resumed_input: Option<u64>,
