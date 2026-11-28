@@ -1459,7 +1459,8 @@ pub(crate) async fn run_configured(
                             // Nothing tells a step its commands exited, so none report
                             // to this agent either.
                             Some(delegation) => {
-                                tools::bash::OWNER.scope(None, workflow::run(workflow::Run {
+                                let context = || report(&prompt, &history, &calls, tokenizer);
+                                let run = tools::bash::OWNER.scope(None, workflow::run(workflow::Run {
                                     workflow: &workflow,
                                     input: &input,
                                     delegation,
@@ -1471,7 +1472,19 @@ pub(crate) async fn run_configured(
                                     judge: judge.as_deref(),
                                     transcripts: transcripts.clone(),
                                     cache_root: cache_root.clone(),
-                                }))
+                                }));
+                                answering(run, &mut rx_control, Running {
+                                    context: &context,
+                                    model: model.as_ref(),
+                                    judge: judge.as_deref(),
+                                    goal: &goal,
+                                    plan: &plan,
+                                    history: &history,
+                                    shown: &mut shown,
+                                    memory: &mut memory,
+                                    tx: &tx,
+                                    compact: None,
+                                })
                                 .await;
                             }
                             None => {
@@ -1727,7 +1740,23 @@ pub(crate) async fn run_configured(
                 candidates: sink.candidates(),
                 saved: sink.saved(),
             };
-            if let Err(e) = pass.run(&mut history, Trigger::Asked, &mut sink).await {
+            let snapshot = history.clone();
+            let context = || report(&prompt, &snapshot, &calls, tokenizer);
+            let run = pass.run(&mut history, Trigger::Asked, &mut sink);
+            let ran = answering(run, &mut rx_control, Running {
+                context: &context,
+                model: model.as_ref(),
+                judge: judge.as_deref(),
+                goal: &goal,
+                plan: &plan,
+                history: &snapshot,
+                shown: &mut shown,
+                memory: &mut memory,
+                tx: &tx,
+                compact: None,
+            })
+            .await;
+            if let Err(e) = ran {
                 let _ = tx.send(AgentEvent::Error(format!("compaction: {e:#}")));
             }
             (calls, monitor) = (Vec::new(), CacheMonitor::default());
@@ -1918,63 +1947,20 @@ pub(crate) async fn run_configured(
                 None,
             )
             .instrument(span);
-            tokio::pin!(turn);
-            loop {
-                tokio::select! {
-                    result = &mut turn => break result,
-                    Some(control) = rx_control.recv() => match control {
-                        Control::Context(reply) => {
-                            let _ = reply.send(report(&prompt, &before, &calls_before, tokenizer));
-                        }
-                        Control::Fast(on) => set_fast(model.as_ref(), on, &tx),
-                        Control::Memory(settings) => memory = Some(settings),
-                        Control::Typing => {}
-                        // Never while a tool call may be pending: once the turn is over.
-                        Control::Compact(prompt) => {
-                            compact_next = true;
-                            asked = prompt;
-                        }
-                        // The goal is shared with the turn, which reads it between steps.
-                        Control::Goal(command) => {
-                            goal_authorization(judge.as_deref(), &command, &before);
-                            steer_goal(&goal, &plan, command, &tx);
-                            announce(&goal, &mut shown, &tx);
-                        }
-                        // The session refuses either while a turn runs, so neither can
-                        // happen; a switch mid-call would answer with the wrong model.
-                        Control::Workflow { .. } => {
-                            let _ = tx.send(AgentEvent::Error(
-                                "a workflow cannot start while a turn is running".to_string(),
-                            ));
-                        }
-                        Control::Model { .. } => {
-                            let _ = tx.send(AgentEvent::Error(
-                                "the model cannot change while a turn is running".to_string(),
-                            ));
-                        }
-                        Control::Private(privacy) => {
-                            privacy.finish(false);
-                            let _ = tx.send(AgentEvent::Error("cannot enable private mode while a turn runs; interrupt it first".into()));
-                        }
-                        Control::Clear => {
-                            let _ = tx.send(AgentEvent::Error(
-                                "the history cannot be dropped while a turn is running"
-                                    .to_string(),
-                            ));
-                        }
-                        Control::AuthorizationRecovery(_)
-                        | Control::Retry
-                        | Control::Resume
-                        | Control::Forked(_)
-                        | Control::Btw(_)
-                        | Control::ForkSession => {
-                            let _ = tx.send(AgentEvent::Error(
-                                "a turn is already running".to_string(),
-                            ));
-                        }
-                    },
-                }
-            }
+            let context = || report(&prompt, &before, &calls_before, tokenizer);
+            answering(turn, &mut rx_control, Running {
+                context: &context,
+                model: model.as_ref(),
+                judge: judge.as_deref(),
+                goal: &goal,
+                plan: &plan,
+                history: &before,
+                shown: &mut shown,
+                memory: &mut memory,
+                tx: &tx,
+                compact: Some((&mut compact_next, &mut asked)),
+            })
+            .await
         };
         if let Some(judge) = &judge
             && let Sink::Session(writer) = &mut sink
@@ -2114,7 +2100,23 @@ pub(crate) async fn run_configured(
                 Some(size) if !compact_next => Trigger::Size(size),
                 _ => Trigger::Asked,
             };
-            match pass.run(&mut history, trigger, &mut sink).await {
+            let snapshot = history.clone();
+            let context = || report(&prompt, &snapshot, &calls, tokenizer);
+            let run = pass.run(&mut history, trigger, &mut sink);
+            let ran = answering(run, &mut rx_control, Running {
+                context: &context,
+                model: model.as_ref(),
+                judge: judge.as_deref(),
+                goal: &goal,
+                plan: &plan,
+                history: &snapshot,
+                shown: &mut shown,
+                memory: &mut memory,
+                tx: &tx,
+                compact: None,
+            })
+            .await;
+            match ran {
                 Ok(changed) => compacted = changed,
                 Err(e) => {
                     let _ = tx.send(AgentEvent::Error(format!("compaction: {e:#}")));
@@ -2145,6 +2147,98 @@ pub(crate) async fn run_configured(
         let _ = tx.send(AgentEvent::TurnEnd);
     }
     })).await;
+}
+
+/// What a control request may reach while a turn, a workflow or a compaction runs.
+struct Running<'a> {
+    /// The profile of the history as it was when the work started.
+    context: &'a (dyn Fn() -> Profile + Sync),
+    model: &'a dyn Model,
+    judge: Option<&'a Judge>,
+    goal: &'a goal::Shared,
+    plan: &'a crate::plan::Shared,
+    history: &'a [Value],
+    shown: &'a mut Option<Goal>,
+    memory: &'a mut Option<crate::consolidate::Settings>,
+    tx: &'a mpsc::UnboundedSender<AgentEvent>,
+    /// Where a `/compact` waits for the turn to end; `None` refuses it.
+    compact: Option<(&'a mut bool, &'a mut Option<String>)>,
+}
+
+impl Running<'_> {
+    fn take(&mut self, control: Control) {
+        let tx = self.tx;
+        match control {
+            Control::Context(reply) => {
+                let _ = reply.send((self.context)());
+            }
+            Control::Fast(on) => set_fast(self.model, on, tx),
+            Control::Memory(settings) => *self.memory = Some(settings),
+            Control::Typing => {}
+            // Never while a tool call may be pending: once the turn is over.
+            Control::Compact(prompt) => match &mut self.compact {
+                Some((next, asked)) => {
+                    **next = true;
+                    **asked = prompt;
+                }
+                None => {
+                    let _ = tx.send(AgentEvent::Error("a turn is already running".to_string()));
+                }
+            },
+            // The goal is shared with the turn, which reads it between steps.
+            Control::Goal(command) => {
+                goal_authorization(self.judge, &command, self.history);
+                steer_goal(self.goal, self.plan, command, tx);
+                announce(self.goal, self.shown, tx);
+            }
+            // The session refuses either while a turn runs, so neither can happen; a
+            // switch mid-call would answer with the wrong model.
+            Control::Workflow { .. } => {
+                let _ = tx.send(AgentEvent::Error(
+                    "a workflow cannot start while a turn is running".to_string(),
+                ));
+            }
+            Control::Model { .. } => {
+                let _ = tx.send(AgentEvent::Error(
+                    "the model cannot change while a turn is running".to_string(),
+                ));
+            }
+            Control::Private(privacy) => {
+                privacy.finish(false);
+                let _ = tx.send(AgentEvent::Error(
+                    "cannot enable private mode while a turn runs; interrupt it first".into(),
+                ));
+            }
+            Control::Clear => {
+                let _ = tx.send(AgentEvent::Error(
+                    "the history cannot be dropped while a turn is running".to_string(),
+                ));
+            }
+            Control::AuthorizationRecovery(_)
+            | Control::Retry
+            | Control::Resume
+            | Control::Forked(_)
+            | Control::Btw(_)
+            | Control::ForkSession => {
+                let _ = tx.send(AgentEvent::Error("a turn is already running".to_string()));
+            }
+        }
+    }
+}
+
+/// Run `work`, handing each control request that arrives meanwhile to `running`.
+async fn answering<T>(
+    work: impl std::future::Future<Output = T>,
+    rx_control: &mut mpsc::Receiver<Control>,
+    mut running: Running<'_>,
+) -> T {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => break result,
+            Some(control) = rx_control.recv() => running.take(control),
+        }
+    }
 }
 
 fn lock_goal(goal: &goal::Shared) -> std::sync::MutexGuard<'_, Option<Goal>> {
@@ -5286,6 +5380,112 @@ mod tests {
         assert!(labels.contains(&"tool: bash"));
         assert!(labels.contains(&"tool: edit"));
         assert!(profile.calibration.is_none());
+    }
+
+    /// `sized` compacts after a turn over the trigger rather than on `/compact`.
+    async fn context_during_compaction(sized: bool) {
+        use fake::{Fake, SILENT_HANG, say, step};
+
+        let summarising = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&summarising);
+        let mut fake = Fake::new(vec![vec![say("one")], vec![say("two")], step(SILENT_HANG)])
+            .during(move |made| {
+                if made == 2 {
+                    notify.notify_one();
+                }
+            });
+        let mut limits = Limits::default();
+        if sized {
+            // Past the trigger after every turn, but the first has nothing to fold.
+            fake = fake.with_usage(Usage {
+                input: 900,
+                ..fake::USAGE
+            });
+            limits.window = Some(1_000);
+        }
+        let cancel = Arc::new(Cancel::default());
+        let (tx_user, rx_user) = mpsc::channel(1);
+        let (tx_control, rx_control) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_with(
+            Arc::new(fake),
+            "sess".to_string(),
+            crate::prompt::system_prompt(&[], Vec::new()),
+            Arc::new(Policy::default()),
+            None,
+            None,
+            rx_user,
+            None,
+            rx_control,
+            tx,
+            Arc::clone(&cancel),
+            None,
+            None,
+            None,
+            limits,
+        ));
+        let context = async || {
+            let (reply, wait) = oneshot::channel();
+            tx_control.send(Control::Context(reply)).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+                .await
+                .expect("/context was not answered")
+                .unwrap()
+        };
+        drive(&tx_user, &mut rx, &cancel, "first", &[]).await;
+        let first = context().await;
+        if sized {
+            cancel.clear();
+            tx_user.send("second".into()).await.unwrap();
+        } else {
+            drive(&tx_user, &mut rx, &cancel, "second", &[]).await;
+        }
+        // Sized, the turn may not have started yet.
+        let idle = match sized {
+            true => None,
+            false => Some(context().await),
+        };
+        if !sized {
+            tx_control.send(Control::Compact(None)).await.unwrap();
+        }
+        summarising.notified().await;
+        let during = context().await;
+        assert!(
+            during.estimated_tokens > first.estimated_tokens,
+            "the second turn is missing"
+        );
+        if let Some(idle) = idle {
+            assert_eq!(
+                during.tokens, idle.tokens,
+                "not the history as the pass found it"
+            );
+        }
+        tx_control.send(Control::Clear).await.unwrap();
+        // Answered in order, so the refusal is out by the time this is.
+        context().await;
+        cancel.stop();
+        let events = settle(&mut rx).await;
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Error(text) if text.contains("the history cannot be dropped")
+            )),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Cleared)),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_is_answered_while_an_asked_compaction_runs_and_the_rest_is_refused() {
+        context_during_compaction(false).await;
+    }
+
+    #[tokio::test]
+    async fn context_is_answered_while_a_compaction_after_a_turn_runs() {
+        context_during_compaction(true).await;
     }
 
     #[tokio::test]
