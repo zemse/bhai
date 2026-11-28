@@ -10,7 +10,7 @@ async fn arm_failure_or_timeout_after_cloud_creation_keeps_schedule_without_capa
     ] {
         let f = Fixture::new();
         f.set(fault, &json!(true));
-        let error = f.tool.run(&f.arm_args()).await.unwrap_err();
+        let error = f.hung(f.tool.run(&f.arm_args())).await.unwrap_err();
         assert_eq!(f.mutations(), "arm\n", "{fault}: {error}");
         if fault.starts_with("hang") {
             assert!(error.contains("timed out"), "{fault}: {error}");

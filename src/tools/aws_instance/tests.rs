@@ -25,7 +25,7 @@ service=$1
 action=$2
 shift 2
 if test -f fail; then echo 'cloud unavailable' >&2; exit 1; fi
-if test -f hang; then exec sleep 2; fi
+if test -f hang; then touch hanging; exec sleep 600; fi
 case "$service:$action" in
 sts:get-caller-identity) cat identity ;;
 ec2:describe-instances) cat instance ;;
@@ -44,11 +44,11 @@ scheduler:create-schedule)
   echo arm >> mutations
   if test -f bad_arm; then echo '{}' > schedule; fi
   if test -f fail_create; then exit 1; fi
-  if test -f hang_create; then exec sleep 2; fi
+  if test -f hang_create; then touch hanging; exec sleep 600; fi
   echo '{}' ;;
 scheduler:get-schedule)
   if test -f fail_readback; then exit 1; fi
-  if test -f hang_readback; then exec sleep 2; fi
+  if test -f hang_readback; then touch hanging; exec sleep 600; fi
   cat schedule ;;
 *) echo 'unexpected call' >&2; exit 1 ;;
 esac
@@ -58,7 +58,7 @@ esac
         let tool = AwsInstance {
             root,
             cli,
-            timeout: Duration::from_secs(1),
+            timeout: Duration::from_secs(30),
             authorization: None,
         };
         let fixture = Self { tool };
@@ -89,6 +89,24 @@ esac
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    /// Runs `call` until the fake CLI hangs, then pauses the clock so the timeout fires
+    /// as soon as the runtime idles. Slow calls before the hang still get real time.
+    async fn hung<T>(&self, call: impl std::future::Future<Output = T>) -> T {
+        let marker = self.tool.root.join("hanging");
+        let mut call = std::pin::pin!(call);
+        loop {
+            tokio::select! {
+                out = &mut call => return out,
+                _ = tokio::time::sleep(Duration::from_millis(5)) => if marker.exists() {
+                    tokio::time::pause();
+                    let out = call.await;
+                    tokio::time::resume();
+                    return out;
+                },
+            }
+        }
     }
 
     fn call(&self, action: &str, id: &str) -> Value {
