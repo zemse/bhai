@@ -159,7 +159,8 @@ fn create_terminal_directory() -> Result<PathBuf> {
     Ok(directory)
 }
 
-pub async fn launch(args: Vec<String>) -> Result<Ended> {
+/// `light` is the terminal's background, passed down to the session it starts.
+pub async fn launch(args: Vec<String>, light: Option<bool>) -> Result<Ended> {
     let directory = create_terminal_directory()?;
     let path = directory.join(format!(
         "{}.sock",
@@ -174,6 +175,9 @@ pub async fn launch(args: Vec<String>) -> Result<Ended> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(light) = light {
+        command.env(crate::backdrop::ENV, crate::backdrop::value(light));
+    }
     // SAFETY: the closure only invokes async-signal-safe process setup functions.
     unsafe {
         command.pre_exec(|| {

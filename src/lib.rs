@@ -38,6 +38,7 @@ pub mod agent;
 mod app;
 mod askpass;
 mod auth;
+mod backdrop;
 pub mod background;
 mod bgview;
 mod branch;

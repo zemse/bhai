@@ -126,7 +126,10 @@ async fn command(
     if !native_child && native_session(&args) {
         use std::io::IsTerminal as _;
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            if crate::terminal_host::launch(forwarded).await?
+            // Asked while this process holds the real terminal: the session starts on a
+            // pty that nothing may be attached to yet, and reads it from the environment.
+            let light = crate::backdrop::detect();
+            if crate::terminal_host::launch(forwarded, light).await?
                 == crate::terminal_host::Ended::Detached
             {
                 println!(
@@ -317,6 +320,11 @@ async fn command(
             .clone()
             .unwrap_or_else(|| identity::DEFAULT.to_string()),
     };
+    let interactive = !args.headless && args.workflow.is_none() && args.exec.is_none();
+    // Only what the tui draws is coloured, so only it asks the terminal.
+    if interactive && let Some(light) = crate::backdrop::light(!native_child) {
+        syntax::set_light(light);
+    }
     let Setup {
         session: _,
         prompt,
@@ -457,7 +465,6 @@ async fn command(
     // project. Until it is answered the session is in `ask`, whatever the config asked
     // for, since `auto` and `bypass` run code the project supplies.
     let held_back = policy.mode() != policy.wanted();
-    let interactive = !args.headless && args.workflow.is_none() && args.exec.is_none();
     let trust_gate = (held_back && interactive).then(|| app::TrustGate {
         root: cwd.display().to_string(),
         rules: policy.repo_rules(),

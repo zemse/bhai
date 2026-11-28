@@ -68,7 +68,7 @@ pub struct Config {
     /// `image_gen`: offer the `image_gen` tool, which runs on the Codex backend only.
     pub image_gen: bool,
     /// `code_theme`: the syntect theme fenced code is coloured with. `None` for the
-    /// default, which is dark like the rest of what bhai draws.
+    /// default: dark like the rest of what bhai draws, light on a light terminal.
     pub code_theme: Option<String>,
     /// Rules from Claude Code's `settings.json` files.
     pub import_claude_permissions: bool,

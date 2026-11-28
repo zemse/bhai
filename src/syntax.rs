@@ -18,17 +18,28 @@ use crate::palette;
 /// and the indent every code line carries.
 pub const PLAIN: Style = Style::new().fg(Color::Gray);
 
-/// The theme when the config names none. Dark, like the rest of what bhai draws.
+/// The theme when the config names none and the terminal's background is not known to
+/// be light. Dark, like the rest of what bhai draws.
 pub const DEFAULT_THEME: &str = "base16-ocean.dark";
+
+/// The theme when the config names none and the terminal's background is light.
+pub const LIGHT_THEME: &str = "InspiredGitHub";
 
 static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
 static THEMES: OnceLock<ThemeSet> = OnceLock::new();
 static CHOSEN: OnceLock<String> = OnceLock::new();
+static LIGHT: OnceLock<bool> = OnceLock::new();
 
 /// Name the theme for this process. Called once at startup; later calls do nothing,
 /// since a theme that changed mid-session would repaint only what is redrawn.
 pub fn set_theme(name: &str) {
     let _ = CHOSEN.set(name.to_string());
+}
+
+/// Say the terminal's background is light, for when the config names no theme. Once,
+/// like `set_theme`.
+pub fn set_light(light: bool) {
+    let _ = LIGHT.set(light);
 }
 
 /// The theme names available, sorted, for the config error that lists them.
@@ -48,10 +59,22 @@ fn theme_set() -> &'static ThemeSet {
 
 fn theme() -> Option<&'static Theme> {
     let set = theme_set();
-    let chosen = CHOSEN.get().map(String::as_str).unwrap_or(DEFAULT_THEME);
+    let chosen = chosen(
+        CHOSEN.get().map(String::as_str),
+        LIGHT.get().copied().unwrap_or(false),
+    );
     set.themes
         .get(chosen)
         .or_else(|| set.themes.get(DEFAULT_THEME))
+}
+
+/// The theme to draw with: the one the config named, else one for the background.
+fn chosen(named: Option<&str>, light: bool) -> &str {
+    match named {
+        Some(name) => name,
+        None if light => LIGHT_THEME,
+        None => DEFAULT_THEME,
+    }
 }
 
 /// Every char of `code` with the style it is drawn in, newlines included, so the caller
@@ -168,10 +191,23 @@ mod tests {
 
     #[test]
     fn the_default_theme_is_one_syntect_ships() {
-        assert!(
-            themes().iter().any(|t| t == DEFAULT_THEME),
-            "{:?}",
-            themes()
+        for theme in [DEFAULT_THEME, LIGHT_THEME] {
+            assert!(
+                themes().iter().any(|t| t == theme),
+                "{theme}: {:?}",
+                themes()
+            );
+        }
+    }
+
+    #[test]
+    fn a_light_background_picks_the_light_theme_unless_one_is_named() {
+        assert_eq!(chosen(None, true), LIGHT_THEME);
+        assert_eq!(chosen(None, false), DEFAULT_THEME);
+        assert_eq!(chosen(Some("Solarized (dark)"), true), "Solarized (dark)");
+        assert_eq!(
+            chosen(Some("Solarized (light)"), false),
+            "Solarized (light)"
         );
     }
 }

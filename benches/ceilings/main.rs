@@ -16,6 +16,8 @@ mod app;
 mod askpass;
 #[path = "../../src/auth.rs"]
 mod auth;
+#[path = "../../src/backdrop.rs"]
+mod backdrop;
 #[path = "../../src/background.rs"]
 mod background;
 #[path = "../../src/bgview.rs"]
