@@ -345,8 +345,11 @@ struct Steer {
     text: String,
 }
 
+/// The session as `/state` reports it, with the title it was given, if it was.
 async fn state(State(session): State<Arc<Session>>) -> Response {
-    Json(session.state()).into_response()
+    let mut state = serde_json::to_value(session.state()).unwrap_or_default();
+    state["title"] = json!(session.title());
+    Json(state).into_response()
 }
 
 /// `/state` with the whole transcript as the tui shows it, which is what `bhai attach`

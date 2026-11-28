@@ -563,9 +563,9 @@ allow it.",
         prompt,
         policy,
         judge,
-        // Only the terminal shows a title, so a run with no terminal does not pay for
-        // one: `--headless`, `--workflow` and `exec` all end without ever drawing a frame.
-        titled && interactive,
+        // A run that stays up is watched, in the terminal, `bhai attach` or `/sessions`;
+        // `--workflow` and `exec` end with no one to show a title to.
+        titled && args.workflow.is_none() && args.exec.is_none(),
         usage_log,
         delegation,
         saved,
@@ -841,7 +841,12 @@ async fn serve(port: Option<u16>, open: bool, args: Args) -> Result<()> {
     .map(|(_, flag)| flag.to_string())
     .collect();
     let daemon = daemon::Daemon::new(std::env::current_exe()?, std::env::current_dir()?, common);
-    if open {
+    // A unit restarted after the daemon was killed picks up its `--open` session again
+    // rather than opening another.
+    let recovered = daemon.recover().await;
+    if let Some(id) = recovered.filter(|_| open) {
+        eprintln!("bhai: session {id}");
+    } else if open {
         let first = daemon::Open {
             model: args.model,
             effort: args.effort,

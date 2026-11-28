@@ -3,7 +3,8 @@
 //! working directory, `[notify]`) is one per process. This server starts them, lists and
 //! stops them, and forwards `/sessions/{id}/...` to each one's server.
 
-use std::path::PathBuf;
+use std::io::{Seek as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,7 +16,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::net::TcpListener;
@@ -32,9 +33,12 @@ const START: Duration = Duration::from_secs(60);
 const GRACE: Duration = Duration::from_secs(5);
 /// How long `/sessions` waits on each session's `/state`.
 const ASK: Duration = Duration::from_secs(5);
+/// Where the daemon keeps a record of each running session, under its root: what a
+/// daemon that was killed left running, for the next one to recover.
+const RECORDS: &str = ".bhai/serve";
 
 /// What a session is opened with, from `POST /sessions/new` or the command line.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Open {
     /// The project root, relative to the daemon's; the daemon's own when left out.
@@ -75,6 +79,84 @@ struct Served {
     created: chrono::DateTime<chrono::Local>,
     pid: i32,
     ended: watch::Receiver<bool>,
+    /// What it was opened with, the project made absolute, for its record.
+    open: Open,
+    /// Its record under [`RECORDS`], locked while this daemon runs, so a daemon starting
+    /// on the same root can tell a live one's sessions from those a killed one left.
+    record: Mutex<Option<std::fs::File>>,
+}
+
+/// What [`RECORDS`] holds of one running session.
+#[derive(Debug, Serialize, Deserialize)]
+struct Record {
+    id: String,
+    pid: i32,
+    /// The session the unprefixed routes reached.
+    default: bool,
+    open: Open,
+}
+
+impl Served {
+    /// Rewrite its record in place, through the handle that holds the lock.
+    fn save(&self, default: bool) {
+        let record = Record {
+            id: self.id.clone(),
+            pid: self.pid,
+            default,
+            open: self.open.clone(),
+        };
+        let mut held = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(file) = held.as_mut() else {
+            return;
+        };
+        let written = serde_json::to_vec(&record)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| {
+                file.set_len(0)?;
+                file.rewind()?;
+                file.write_all(&bytes)
+            });
+        if let Err(e) = written {
+            eprintln!("bhai: could not record session {}: {e}", self.id);
+        }
+    }
+}
+
+/// Create and lock the record for session `id` under `root`. Locked before it is
+/// written, so no other daemon ever reads it as left behind.
+fn hold_record(root: &Path, id: &str) -> std::io::Result<std::fs::File> {
+    let dir = root.join(RECORDS);
+    sessions::private_dir(&dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(dir.join(format!("{id}.json")))?;
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => std::io::Error::other("held by another daemon"),
+        std::fs::TryLockError::Error(e) => e,
+    })?;
+    Ok(file)
+}
+
+/// Whether some process holds the session file at `path`, as a running bhai does.
+fn in_use(path: &Path) -> bool {
+    std::fs::File::open(path)
+        .ok()
+        .is_some_and(|file| file.try_lock().is_err())
+}
+
+/// Whether `pid` still runs as the leader of its own group, as each session this daemon
+/// starts does; a pid reused by something else seldom is.
+fn leads_its_group(pid: i32) -> bool {
+    #[allow(unsafe_code)]
+    // SAFETY: both only ask about the process; neither changes anything.
+    unsafe {
+        pid > 0 && libc::kill(pid, 0) == 0 && libc::getpgid(pid) == pid
+    }
 }
 
 /// A refusal, as the route answers it.
@@ -259,6 +341,14 @@ impl Daemon {
             }
         });
         let (ended_tx, ended) = watch::channel(false);
+        let record = hold_record(&self.root, &id)
+            .inspect_err(|e| eprintln!("bhai: could not record session {id}: {e}"))
+            .ok();
+        let recorded = Open {
+            project: Some(project.clone()),
+            resume: None,
+            ..open
+        };
         let served = Arc::new(Served {
             id: id.clone(),
             project,
@@ -267,17 +357,23 @@ impl Daemon {
             created: chrono::Local::now(),
             pid,
             ended,
+            open: recorded,
+            record: Mutex::new(record),
         });
+        served.save(false);
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(served);
         let daemon = Arc::downgrade(self);
         let reaped = id.clone();
+        let record = self.root.join(RECORDS).join(format!("{id}.json"));
         tokio::spawn(async move {
             let status = child.wait().await;
             // Its last lines, the resume hint among them, before it counts as gone.
             let _ = tokio::time::timeout(Duration::from_secs(1), relay).await;
+            // Removed while still locked, so no other daemon sees it left behind.
+            let _ = std::fs::remove_file(&record);
             if let Some(daemon) = daemon.upgrade() {
                 daemon
                     .sessions
@@ -295,6 +391,75 @@ impl Daemon {
     /// Make `id` the session the unprefixed routes reach.
     pub fn set_default(&self, id: &str) {
         *self.default.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+        for served in self.running() {
+            served.save(served.id == id);
+        }
+    }
+
+    /// Recover what a daemon on this root left running when it was killed: each session
+    /// still alive is stopped as SIGTERM stops one, then each is resumed here. Answers the
+    /// one that was the default, which is the default again.
+    pub async fn recover(self: &Arc<Self>) -> Option<String> {
+        let dir = self.root.join(RECORDS);
+        let mut left = Vec::new();
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            // A daemon that runs holds its records; a killed one held them no longer.
+            if file.try_lock().is_err() {
+                continue;
+            }
+            let record = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok());
+            let _ = std::fs::remove_file(&path);
+            if let Some(record) = record {
+                left.push(record);
+            }
+        }
+        let mut default = None;
+        for record in left {
+            let Some(project) = record.open.project.clone() else {
+                continue;
+            };
+            let file = sessions::path(&project.join(sessions::DIR), &record.id);
+            if in_use(&file) && leads_its_group(record.pid) {
+                eprintln!(
+                    "bhai: stopping session {}, which outlived the daemon that started it",
+                    record.id
+                );
+                reap(record.pid, &file).await;
+            }
+            if in_use(&file) {
+                eprintln!(
+                    "bhai: leaving session {} as it is, open in another bhai",
+                    record.id
+                );
+                continue;
+            }
+            let open = Open {
+                resume: Some(record.id.clone()),
+                ..record.open
+            };
+            match self.open(open).await {
+                Ok(id) => {
+                    eprintln!("bhai: recovered session {id}");
+                    if record.default {
+                        self.set_default(&id);
+                        default = Some(id);
+                    }
+                }
+                Err((_, message)) => {
+                    eprintln!("bhai: could not recover session {}: {message}", record.id);
+                }
+            }
+        }
+        default
     }
 
     /// Stop every session as SIGTERM stops one, together.
@@ -320,17 +485,7 @@ impl Daemon {
                 None => Value::Null,
             };
             let file = sessions::path(&served.project.join(sessions::DIR), &served.id);
-            let title = sessions::load(&file)
-                .ok()
-                .and_then(|loaded| loaded.items.iter().find_map(sessions::user_text))
-                .map(|text| {
-                    text.lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(80)
-                        .collect::<String>()
-                });
+            let title = title(&state, &file);
             let updated = std::fs::metadata(&file)
                 .and_then(|m| m.modified())
                 .map(|t| chrono::DateTime::<chrono::Local>::from(t).to_rfc3339())
@@ -402,6 +557,28 @@ impl Daemon {
     }
 }
 
+/// What `/sessions` calls a session: the name the user gave it, else the title the
+/// session was given, else the first line of its first prompt.
+fn title(state: &Value, file: &Path) -> Option<String> {
+    let given = ["name", "title"]
+        .iter()
+        .find_map(|key| state[key].as_str().filter(|t| !t.is_empty()));
+    if let Some(given) = given {
+        return Some(given.to_string());
+    }
+    sessions::load(file)
+        .ok()
+        .and_then(|loaded| loaded.items.iter().find_map(sessions::user_text))
+        .map(|text| {
+            text.lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(80)
+                .collect::<String>()
+        })
+}
+
 const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
 
 /// SIGTERM `served`, as `kill` would stop a lone session, and wait for it to end; one
@@ -422,9 +599,29 @@ async fn stop(served: &Served) {
     }
 }
 
+/// Stop `pid`, a session no daemon owns any more, and wait until it lets go of `file`.
+/// Not this process's child, so its end is seen as the lock on its session file going.
+async fn reap(pid: i32, file: &Path) {
+    let released = |wait: Duration| async move {
+        tokio::time::timeout(wait, async {
+            while in_use(file) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .is_ok()
+    };
+    signal(pid, libc::SIGTERM);
+    if !released(shutdown::SETTLE + GRACE).await {
+        signal(pid, libc::SIGKILL);
+        released(GRACE).await;
+    }
+}
+
 fn signal(pid: i32, signal: i32) {
     #[allow(unsafe_code)]
-    // SAFETY: only sends a signal, to a session this daemon started and has not reaped.
+    // SAFETY: only sends a signal, to a session this daemon started and has not reaped,
+    // or to one a killed daemon on this root left, checked to still lead its group.
     unsafe {
         libc::kill(pid, signal);
     }
@@ -598,5 +795,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unstartable.status(), 500);
+    }
+
+    #[test]
+    fn a_session_is_called_its_name_then_its_title_then_its_first_prompt() {
+        let missing = std::path::Path::new("/nonexistent/session.jsonl");
+        let both = json!({ "name": "release", "title": "fixing ci" });
+        assert_eq!(title(&both, missing).as_deref(), Some("release"));
+        let titled = json!({ "name": null, "title": "fixing ci" });
+        assert_eq!(title(&titled, missing).as_deref(), Some("fixing ci"));
+        assert_eq!(title(&json!({ "title": "" }), missing), None);
+        assert_eq!(title(&Value::Null, missing), None);
+    }
+
+    #[tokio::test]
+    async fn only_records_no_running_daemon_holds_are_recovered() {
+        let root = crate::tools::temp_dir();
+        let mut held = hold_record(&root, "abc").unwrap();
+        let record = Record {
+            id: "abc".into(),
+            pid: 0,
+            default: true,
+            open: Open {
+                project: Some(root.join("gone")),
+                ..Open::default()
+            },
+        };
+        held.write_all(&serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        let path = root.join(RECORDS).join("abc.json");
+        let daemon = Daemon::new(PathBuf::from("/nonexistent/bhai"), root.clone(), Vec::new());
+        assert_eq!(daemon.recover().await, None);
+        assert!(path.exists(), "a live daemon's record is left alone");
+        drop(held);
+        assert_eq!(daemon.recover().await, None, "its project is gone");
+        assert!(!path.exists(), "a killed daemon's record is taken up once");
+        assert!(daemon.running().is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

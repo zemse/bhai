@@ -111,6 +111,7 @@ Unprefixed routes reach the --open session while it runs, else the only one open
 --model, --mode, --resume and the other session options shape the --open session; --profile, --bare and the like apply to all.
 An approval waits for /approve (or bhai attach) and fires [notify]. auto and bypass need trust: --trust, \"trust\": true or POST /sessions/ID/trust.
 SIGTERM, SIGHUP or SIGINT stops every session, each with its 10s wind-down, then exits; {\"resume\": ID} or bhai -r ID picks one up again.
+After a SIGKILL or crash, the next bhai serve in the same directory stops what was left running and resumes it.
 Under systemd, set KillMode=mixed so only the daemon gets the SIGTERM (the README has a unit).
   bhai serve 7878 --token-file ~/.config/bhai/server-token --open --mode auto --trust
   bhai attach 7878 --token-file ~/.config/bhai/remote-token --session ID";

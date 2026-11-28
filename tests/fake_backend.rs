@@ -93,7 +93,18 @@ async fn search(State(fake): State<Arc<Fake>>, headers: HeaderMap, body: String)
 }
 
 async fn responses(State(fake): State<Arc<Fake>>, headers: HeaderMap, body: String) -> Response {
-    let body = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    // The session's naming call runs beside its first turn, so it is answered apart
+    // from the queue rather than racing the turn for a reply.
+    let key = body["prompt_cache_key"].as_str().unwrap_or_default();
+    if key.ends_with("-title") {
+        fake.seen.lock().unwrap().push(Seen {
+            path: TITLE,
+            headers,
+            body,
+        });
+        return ([(header::CONTENT_TYPE, "text/event-stream")], says(NAMED)).into_response();
+    }
     let cwd = working_directory(&body);
     fake.seen.lock().unwrap().push(Seen {
         path: "/codex/responses",
@@ -127,6 +138,10 @@ fn working_directory(body: &Value) -> String {
         .unwrap_or_default()
         .to_string()
 }
+
+/// A naming call as the fake records it, and the title it answers.
+const TITLE: &str = "title";
+const NAMED: &str = "fake work";
 
 /// An upgrade to `/codex/responses` as the fake records it.
 const UPGRADE: &str = "ws upgrade";
@@ -404,7 +419,7 @@ impl Bhai {
         prepare: impl FnOnce(&std::path::Path, &std::path::Path),
     ) -> Bhai {
         let dir = std::env::temp_dir().join(format!("bhai-fake-{}", uuid::Uuid::new_v4()));
-        let (home, codex) = logged_in(&dir);
+        let (home, _) = logged_in(&dir);
         if let Some(config) = config {
             let path = home.join(".config/bhai/config.toml");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -413,6 +428,18 @@ impl Bhai {
         let project = dir.join("project");
         std::fs::create_dir_all(&project).unwrap();
         prepare(&home, &project);
+        Self::launch_at(dir, backend, lead, flags, env).await
+    }
+
+    /// As `launch`, in `dir` as an earlier `launch` left it.
+    async fn launch_at(
+        dir: PathBuf,
+        backend: &str,
+        lead: &[&str],
+        flags: &[&str],
+        env: &[(&str, &str)],
+    ) -> Bhai {
+        let (home, codex, project) = (dir.join("home"), dir.join("codex"), dir.join("project"));
 
         let mut child = Command::new(env!("CARGO_BIN_EXE_bhai"))
             .args(lead)
@@ -1217,6 +1244,9 @@ async fn serve_opens_lists_forwards_to_and_closes_sessions() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     events.until("turn_end").await;
     assert_eq!(events.text(), "from the first");
+    if !events.kinds().contains(&"titled") {
+        events.until("titled").await;
+    }
 
     let (status, opened) = bhai
         .post("/sessions/new", json!({ "project": "sub" }))
@@ -1230,7 +1260,12 @@ async fn serve_opens_lists_forwards_to_and_closes_sessions() {
         rows[1]["project"].as_str().unwrap().ends_with("/sub"),
         "{listed}"
     );
-    assert_eq!(rows[0]["title"], "one", "{listed}");
+    assert_eq!(rows[0]["title"], NAMED, "{listed}");
+    assert_eq!(
+        fake.requests(TITLE).len(),
+        1,
+        "a headless session is named once"
+    );
     assert_eq!(rows[0]["working"], false, "{listed}");
     let (status, _) = bhai
         .post("/sessions/new", json!({ "resume": first.as_str() }))
@@ -1305,6 +1340,108 @@ async fn serve_opens_lists_forwards_to_and_closes_sessions() {
     assert!(exited.unwrap().success());
     let saved = bhai.project().join("sub/.bhai/sessions");
     assert!(saved.join(format!("{second}.jsonl")).exists());
+}
+
+/// Stands in for systemd restarting a daemon that was SIGKILLed: the session it left
+/// running is stopped and resumed by the next daemon, and a clean stop leaves none.
+#[tokio::test]
+async fn a_restarted_daemon_recovers_the_session_a_killed_one_left() {
+    let fake = Arc::new(Fake::default());
+    fake.replies
+        .lock()
+        .unwrap()
+        .extend([says("before the kill"), says("after the restart")]);
+    let backend = serve_fake(fake.clone()).await;
+    let lead = ["serve", "0", "--open"];
+    let mut killed = Bhai::launch(&backend, &lead, &[], &[], None, |_, _| {}).await;
+    let opened = |bhai: &Bhai| {
+        bhai.said
+            .lines()
+            .find_map(|l| l.strip_prefix("bhai: session "))
+            .expect("the daemon names its --open session")
+            .to_string()
+    };
+    let id = opened(&killed);
+    let mut events = killed.events().await;
+    let (status, answer) = killed.post("/prompt", json!({ "text": "one" })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    events.until("turn_end").await;
+    drop(events);
+
+    let records = killed.project().join(".bhai/serve");
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(records.join(format!("{id}.json"))).unwrap())
+            .unwrap();
+    assert_eq!(record["default"], true, "{record}");
+    let orphan = i32::try_from(record["pid"].as_i64().unwrap()).unwrap();
+    killed.child.start_kill().unwrap();
+    killed.child.wait().await.unwrap();
+    let alive = |pid: i32| {
+        #[allow(unsafe_code)]
+        // SAFETY: signal 0 only asks whether the process exists.
+        unsafe {
+            libc::kill(pid, 0) == 0
+        }
+    };
+    assert!(alive(orphan), "the session outlives a SIGKILLed daemon");
+
+    // The restarted daemon takes the directory over; only the last one removes it.
+    let dir = std::mem::replace(&mut killed.dir, std::env::temp_dir().join("bhai-fake-gone"));
+    let mut restarted = Bhai::launch_at(dir, &backend, &lead, &[], &[]).await;
+    assert!(
+        restarted
+            .said
+            .contains(&format!("stopping session {id}, which outlived")),
+        "{}",
+        restarted.said
+    );
+    assert_eq!(
+        opened(&restarted),
+        id,
+        "the --open session is the recovered one"
+    );
+    assert!(!alive(orphan), "the orphan was stopped");
+    let listed: Value = restarted
+        .http
+        .get(format!("{}/sessions", restarted.base))
+        .header("x-bhai-token", &restarted.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = listed["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["id"], id.as_str(), "{listed}");
+    assert_eq!(
+        rows[0]["title"], "one",
+        "the first prompt until it is named: {listed}"
+    );
+
+    let mut events = restarted.events().await;
+    let (status, answer) = restarted.post("/prompt", json!({ "text": "two" })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    events.until("turn_end").await;
+    assert_eq!(events.text(), "after the restart");
+    let sent = fake.responses();
+    assert!(
+        mentions(&sent.last().unwrap().body, "before the kill"),
+        "the resumed session carries what came before"
+    );
+
+    let pid = i32::try_from(restarted.child.id().unwrap()).unwrap();
+    #[allow(unsafe_code)]
+    // SAFETY: only sends a signal, to the daemon this test started.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let exited = timeout(WAIT, restarted.child.wait())
+        .await
+        .expect("the daemon did not stop on SIGTERM");
+    assert!(exited.unwrap().success());
+    let left: Vec<_> = std::fs::read_dir(&records).unwrap().collect();
+    assert!(left.is_empty(), "a clean stop leaves nothing to recover");
 }
 
 /// Without `--serve`, `exec` still refuses what is left at ask, at once.
