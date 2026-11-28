@@ -139,6 +139,8 @@ pub enum Kind {
     Auth,
     /// The weekly quota is nearly spent.
     Quota,
+    /// An idle memory review changed `.bhai/MEMORY.md`, or tried to.
+    Memory,
 }
 
 impl Kind {
@@ -148,6 +150,7 @@ impl Kind {
             Kind::Done => "done",
             Kind::Auth => "auth",
             Kind::Quota => "quota",
+            Kind::Memory => "memory",
         }
     }
 }
@@ -298,6 +301,9 @@ fn about(event: &session::Event, seen: &mut Seen, now: i64) -> Option<(Kind, Str
         }
         session::Event::TurnEnd if std::mem::take(&mut seen.failed) => None,
         session::Event::TurnEnd => Some((Kind::Done, "done".to_string())),
+        session::Event::Info(text) if text.starts_with(crate::consolidate::NOTICE) => {
+            Some((Kind::Memory, text.clone()))
+        }
         // A report without the weekly window says nothing about it.
         session::Event::RateLimits(limits)
             if limits
@@ -406,6 +412,11 @@ mod tests {
         assert_eq!(
             about(&session::Event::Info("x".to_string()), &mut seen, 0),
             None
+        );
+        let review = "memory review rewrote .bhai/MEMORY.md: 1 lines added, 0 removed";
+        assert_eq!(
+            about(&session::Event::Info(review.to_string()), &mut seen, 0),
+            Some((Kind::Memory, review.to_string()))
         );
     }
 

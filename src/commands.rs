@@ -98,6 +98,11 @@ pub const COMMANDS: &[Command] = &[
         args: "",
         help: "stop trusting them",
     },
+    Command {
+        name: "memory-undo",
+        args: "",
+        help: "put .bhai/MEMORY.md back as it was before the last memory review",
+    },
     // No args hint, though it takes words to filter by: the list is the usual way in.
     Command {
         name: "sessions",

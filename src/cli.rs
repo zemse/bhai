@@ -509,6 +509,10 @@ allow it.",
         .map(|reload| (reload, prompt.identity.clone()));
     let workflows = workflow::discover(&instructions::Roots::from_env(cwd.clone()));
     notices.extend(workflows.errors.iter().cloned());
+    // A review runs while no one watches, so the next run that stays up says what it did.
+    if !private && args.workflow.is_none() && args.exec.is_none() {
+        notices.extend(crate::consolidate::last_review(&delegation.cache_root));
+    }
     startup::mark("session");
 
     // Bind before taking over the terminal so a busy port or a bad token is a plain error.

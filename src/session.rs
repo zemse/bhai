@@ -28,6 +28,10 @@ pub const EVENT_LOG: usize = 4096;
 /// The longest message `steer` posts to a child, in bytes.
 pub const STEER_MAX: usize = 2048;
 
+/// The least time between two [`Session::typing`] reports. Under a minute, the shortest
+/// `idle_minutes` past zero, so a memory review started mid-draft stops at the next key.
+const TYPING_EVERY: Duration = Duration::from_secs(5);
+
 /// The recent events, each with its `seq`: 1 for the first of the run, then one more for
 /// each, so a gap in what a reader holds is a gap in what it saw.
 #[derive(Default)]
@@ -771,6 +775,8 @@ pub struct Session {
     /// Set when this session only shows one served elsewhere: what the user does goes
     /// there, and what happens there arrives through [`Session::mirror`].
     link: std::sync::OnceLock<Arc<Link>>,
+    /// When [`Session::typing`] last told the loop.
+    typed: Mutex<Option<Instant>>,
 }
 
 impl Drop for Session {
@@ -821,6 +827,7 @@ impl Session {
             monitors: std::sync::OnceLock::new(),
             quota: crate::tools::status::Quota::default(),
             link: std::sync::OnceLock::new(),
+            typed: Mutex::default(),
         })
     }
 
@@ -1863,6 +1870,22 @@ impl Session {
         self.tx_control
             .try_send(Control::Fast(on))
             .map_err(|_| SubmitError::Closed)
+    }
+
+    /// The user is editing the prompt: a memory review running now stops, and the idle
+    /// stretch starts over. A running turn has none to stop, and an attached view's
+    /// keystrokes stay on this machine.
+    pub fn typing(&self) {
+        if self.link().is_some() || self.lock().working {
+            return;
+        }
+        let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
+        if typed.is_some_and(|at| at.elapsed() < TYPING_EVERY) {
+            return;
+        }
+        if self.tx_control.try_send(Control::Typing).is_ok() {
+            *typed = Some(Instant::now());
+        }
     }
 
     /// Tokens the next message would re-read uncached, once the last call is older than
@@ -4733,6 +4756,22 @@ mod tests {
             events.try_recv(),
             Ok(Event::Model { effort, .. }) if effort == "medium"
         ));
+    }
+
+    #[test]
+    fn typing_tells_the_loop_at_most_once_in_a_while_and_never_mid_turn() {
+        let (session, mut control) = on("gpt-5.5");
+        session.typing();
+        session.typing();
+        assert!(matches!(control.try_recv(), Ok(Control::Typing)));
+        assert!(control.try_recv().is_err(), "once in TYPING_EVERY");
+        *session.typed.lock().unwrap() = Some(Instant::now() - TYPING_EVERY);
+        session.lock().start();
+        session.typing();
+        assert!(control.try_recv().is_err(), "a turn has no review to stop");
+        session.lock().working = false;
+        session.typing();
+        assert!(matches!(control.try_recv(), Ok(Control::Typing)));
     }
 
     #[test]

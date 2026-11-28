@@ -887,6 +887,7 @@ impl App {
             _ => {
                 if let Some(request) = input_request(key) {
                     self.input.handle(request, shift);
+                    self.session.typing();
                 }
             }
         }
@@ -919,6 +920,7 @@ impl App {
                 return;
             }
             self.input.insert(text);
+            self.session.typing();
             self.refresh_menu();
         }
     }
@@ -2370,6 +2372,18 @@ impl App {
             self.note(match result {
                 Ok(text) => Entry::Info(text),
                 Err(e) => Entry::Error(format!("{e:#}")),
+            });
+            return;
+        }
+        if message == crate::consolidate::UNDO {
+            self.follow = true;
+            let bhai = std::env::current_dir().unwrap_or_default().join(".bhai");
+            self.note(match self.session.privacy.active() {
+                true => Entry::Error("project memory is unavailable in private mode".into()),
+                false => match crate::consolidate::undo(&bhai) {
+                    Ok(text) => Entry::Info(text),
+                    Err(e) => Entry::Error(e),
+                },
             });
             return;
         }

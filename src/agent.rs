@@ -325,6 +325,9 @@ pub enum Control {
     /// Review the project's memory file when the session goes idle, as these say. Only
     /// the main session of a run that stays up is sent it.
     Memory(crate::consolidate::Settings),
+    /// The user is at the prompt, so a memory review stops and the idle stretch starts
+    /// over.
+    Typing,
 }
 
 /// A model backend. `Client` is the real one; tests drive the loop with a fake.
@@ -1284,6 +1287,7 @@ pub(crate) async fn run_configured(
                         quiet = true;
                         continue;
                     }
+                    Control::Typing => continue,
                     Control::Context(reply) => {
                         let _ = reply.send(report(&prompt, &history, &calls, tokenizer));
                         quiet = true;
@@ -1838,6 +1842,7 @@ pub(crate) async fn run_configured(
                         }
                         Control::Fast(on) => set_fast(model.as_ref(), on, &tx),
                         Control::Memory(settings) => memory = Some(settings),
+                        Control::Typing => {}
                         // Never while a tool call may be pending: once the turn is over.
                         Control::Compact(prompt) => {
                             compact_next = true;

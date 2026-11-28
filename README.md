@@ -129,26 +129,26 @@ this controls bhai's conversation recording, not model-provider retention, termi
 
 ### notifications
 
-`[notify] command` in `~/.config/bhai/config.toml` runs when the session wants you: an approval waiting (`approval`), a turn ended (`done`), the Codex login failed (`auth`) or weekly usage reached 98% (`quota`, once per weekly window). it runs through `$SHELL -c` whether or not the terminal has focus, and under `--headless` too. details arrive as `BHAI_NOTIFY_KIND`, `BHAI_NOTIFY_TITLE`, `BHAI_NOTIFY_BODY`, `BHAI_SESSION_ID` and `BHAI_PROJECT` in its environment, never in the command line. output is discarded, a run is killed after 30 seconds, and each kind runs at most once every 10 seconds. `events` limits the kinds; a project file cannot set `[notify]`.
+`[notify] command` in `~/.config/bhai/config.toml` runs when the session wants you: an approval waiting (`approval`), a turn ended (`done`), the Codex login failed (`auth`), weekly usage reached 98% (`quota`, once per weekly window) or an idle memory review rewrote `.bhai/MEMORY.md` or was refused (`memory`). it runs through `$SHELL -c` whether or not the terminal has focus, and under `--headless` too. details arrive as `BHAI_NOTIFY_KIND`, `BHAI_NOTIFY_TITLE`, `BHAI_NOTIFY_BODY`, `BHAI_SESSION_ID` and `BHAI_PROJECT` in its environment, never in the command line. output is discarded, a run is killed after 30 seconds, and each kind runs at most once every 10 seconds. `events` limits the kinds; a project file cannot set `[notify]`.
 
 a failed login (a token refresh refused, or a 401 after one) fails the turn once with `auth failed` and holds the session: queued prompts, schedules and monitors wait until you run `codex login` and send a message, and a goal pauses as on any failed turn.
 
 ```toml
 [notify]
 command = 'curl -s -d "$BHAI_NOTIFY_TITLE: $BHAI_NOTIFY_BODY" ntfy.sh/my-topic'
-events = ["approval", "done", "auth", "quota"]
+events = ["approval", "done", "auth", "quota", "memory"]
 ```
 
 ### project memory
 
-`.bhai/MEMORY.md` holds dated one-line notes that load into every session's system prompt (the newest 4 KB). the agent adds one with `remember`, after the same review as any other approval. when the main session has sat idle for 10 minutes with something new since the last review (new messages, changed session notes, or facts a summary proposed in `.bhai/sessions/<id>/memory-candidates.md`), bhai reviews the file in one model call with no tools: it reads the file, the candidates, the session notes and the session's own user and assistant messages (never tool output or fetched content), and writes the whole file back within 4 KB, keeping, correcting, merging or dropping lines and adding facts a later session would otherwise rediscover. every added or changed line goes through the rules and, in `auto`, the judge, as a `remember` call would; a line that would need you to approve it is dropped, since the review never asks. a reply that is not dated lines within the caps writes nothing. the previous file is kept as `.bhai/MEMORY.md.bak`, each review is logged with its added, removed and rejected lines in `.bhai/memory-log.jsonl`, and the session says what changed. it runs at most once every 6 hours per project, not in private mode, not for subagents, workflows or `exec`, not while 5h or weekly quota is above 80%, and a prompt or anything else that starts a turn stops it with nothing written.
+`.bhai/MEMORY.md` holds dated one-line notes that load into every session's system prompt (the newest 4 KB). the agent adds one with `remember`, after the same review as any other approval. when the main session has sat idle for 10 minutes with something new since the last review (new messages, changed session notes, or facts a summary proposed in `.bhai/sessions/<id>/memory-candidates.md`), bhai reviews the file in one model call with no tools: it reads the file, the candidates, the session notes and the session's own user and assistant messages (never tool output or fetched content), and writes the whole file back within 4 KB, keeping, correcting, merging or dropping lines and adding facts a later session would otherwise rediscover. every added or changed line goes through the rules and, in `auto`, the judge, as a `remember` call would; a line that would need you to approve it is dropped, since the review never asks. a reply that is not dated lines within the caps writes nothing. the previous file is kept as `.bhai/MEMORY.md.bak`, each review is logged with its added, removed and rejected lines in `.bhai/memory-log.jsonl`, and the session says what changed; the next session to start says it too, once, since a review runs while no one is watching. `/memory-undo` puts the file back as it was before the last review that rewrote it, keeping the reviewed file as `.bhai/MEMORY.md.bak` in turn. it runs at most once every 6 hours per project, not in private mode, not for subagents, workflows or `exec`, not while 5h or weekly quota is above 80%, and a prompt, anything else that starts a turn, or typing in the prompt stops it with nothing written.
 
 ```toml
 [memory]
 consolidate = true      # false turns the review off
 idle_minutes = 10
 interval_hours = 6
-# model = "..."         # the session's model when unset; a cheaper one from /model is enough
+# model = "gpt-6-luna"  # the session's model when unset; a cheaper one is enough
 ```
 
 a project file may set `consolidate = false`; only `~/.config/bhai/config.toml` sets the rest.

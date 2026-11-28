@@ -32,6 +32,10 @@ pub const LOG: &str = "memory-log.jsonl";
 pub const BACKUP: &str = "MEMORY.md.bak";
 /// What the last pass of a session read, in its state directory.
 const WATERMARK: &str = "memory-watermark.json";
+/// How every line a pass tells the session starts, which `[notify]` keys on.
+pub const NOTICE: &str = "memory review";
+/// The command that puts back the file a pass replaced.
+pub const UNDO: &str = "/memory-undo";
 
 /// A window past this share of the subscription quota waits for the next idle stretch.
 const MAX_QUOTA: f64 = 80.0;
@@ -231,7 +235,7 @@ impl Outcome {
             Outcome::Skipped(_) => None,
             Outcome::Unchanged { rejected: r } if r.is_empty() => None,
             Outcome::Unchanged { rejected: r } => Some(format!(
-                "memory review: no change to .bhai/MEMORY.md{}; see .bhai/{LOG}",
+                "{NOTICE}: no change to .bhai/MEMORY.md{}; see .bhai/{LOG}",
                 rejected(r)
             )),
             Outcome::Written {
@@ -239,14 +243,14 @@ impl Outcome {
                 removed,
                 rejected: r,
             } => Some(format!(
-                "memory review rewrote .bhai/MEMORY.md: {} lines added, {} removed{}. The old file is .bhai/{BACKUP}; the changes are in .bhai/{LOG}",
+                "{NOTICE} rewrote .bhai/MEMORY.md: {} lines added, {} removed{}. The old file is .bhai/{BACKUP} ({UNDO} puts it back); the changes are in .bhai/{LOG}",
                 added.len(),
                 removed.len(),
                 rejected(r)
             )),
-            Outcome::Refused(why) => Some(format!(
-                "memory review wrote nothing: {why}; see .bhai/{LOG}"
-            )),
+            Outcome::Refused(why) => {
+                Some(format!("{NOTICE} wrote nothing: {why}; see .bhai/{LOG}"))
+            }
         }
     }
 }
@@ -565,7 +569,10 @@ impl Pass {
                 entry["added"] = json!(added);
                 entry["removed"] = json!(removed);
                 entry["rejected"] = json!(rejected);
-                entry["backup"] = json!(BACKUP);
+                // With no file there was nothing to keep, and an older backup may linger.
+                if !material.memory.is_empty() {
+                    entry["backup"] = json!(BACKUP);
+                }
             }
             Outcome::Unchanged { rejected } => {
                 entry["outcome"] = json!("unchanged");
@@ -685,6 +692,113 @@ fn last_called(log: &Path) -> Option<i64> {
         let at = entry["at"].as_str()?;
         Some(chrono::DateTime::parse_from_rfc3339(at).ok()?.timestamp())
     })
+}
+
+/// The log's entries, newest first, skipping any line that does not parse.
+fn entries(log: &Path) -> std::io::Result<Vec<Value>> {
+    Ok(memory::read(log)?
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect())
+}
+
+/// When `entry` was written, on the local clock.
+fn when(entry: &Value) -> String {
+    entry["at"]
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "an unknown time".to_string())
+}
+
+/// What a session starting now is told of the last pass that rewrote the file or was
+/// refused, once: the log then says it was shown. `None` when there is nothing new.
+pub fn last_review(bhai: &Path) -> Option<String> {
+    let log = bhai.join(LOG);
+    let entry = entries(&log).ok()?.into_iter().find(|entry| {
+        matches!(
+            entry["outcome"].as_str(),
+            Some("written" | "refused" | "reverted" | "shown")
+        )
+    })?;
+    let count = |key: &str| entry[key].as_array().map_or(0, Vec::len);
+    let said = match entry["outcome"].as_str()? {
+        "written" => format!(
+            "the {NOTICE} of {} rewrote .bhai/MEMORY.md: {} lines added, {} removed{}; {UNDO} puts the old file back",
+            when(&entry),
+            count("added"),
+            count("removed"),
+            match count("rejected") {
+                0 => String::new(),
+                n => format!(", {n} rejected by review"),
+            }
+        ),
+        "refused" => format!(
+            "the {NOTICE} of {} wrote nothing: {}",
+            when(&entry),
+            entry["reason"].as_str().unwrap_or("no reason logged")
+        ),
+        _ => return None,
+    };
+    let shown = json!({
+        "at": chrono::Utc::now().to_rfc3339(),
+        "called": false,
+        "outcome": "shown",
+        "of": entry["at"],
+    });
+    if let Err(e) = memory::append(&log, &shown.to_string()) {
+        tracing::warn!("could not log the memory review notice: {e}");
+    }
+    Some(said)
+}
+
+/// Put back the file as it was before the last pass rewrote it, for `/memory-undo`. The
+/// file the pass wrote is kept at `BACKUP` in its place.
+pub fn undo(bhai: &Path) -> Result<String, String> {
+    let log = bhai.join(LOG);
+    let last = entries(&log)
+        .map_err(|e| format!("could not read .bhai/{LOG}: {e}"))?
+        .into_iter()
+        .find(|entry| matches!(entry["outcome"].as_str(), Some("written" | "reverted")));
+    let last = match last {
+        Some(entry) if entry["outcome"] == "written" => entry,
+        Some(_) => return Err(format!("the last {NOTICE} is already undone")),
+        None => return Err(format!("no {NOTICE} has rewritten .bhai/MEMORY.md")),
+    };
+    let backup = bhai.join(BACKUP);
+    let old = match last.get("backup") {
+        Some(_) if backup.symlink_metadata().is_err() => {
+            return Err(format!(
+                ".bhai/{BACKUP} is gone, so there is nothing to put back"
+            ));
+        }
+        Some(_) => {
+            memory::read(&backup).map_err(|e| format!("could not read .bhai/{BACKUP}: {e}"))?
+        }
+        // The pass started from no file.
+        None => String::new(),
+    };
+    memory::replace(&memory::path(bhai), &old, &backup)
+        .map_err(|e| format!("could not write .bhai/{}: {e}", memory::FILE))?;
+    let reverted = json!({
+        "at": chrono::Utc::now().to_rfc3339(),
+        "called": false,
+        "outcome": "reverted",
+        "of": last["at"],
+    });
+    let logged = match memory::append(&log, &reverted.to_string()) {
+        Ok(()) => String::new(),
+        Err(e) => format!(" (could not log it: {e})"),
+    };
+    Ok(format!(
+        "put back .bhai/MEMORY.md as it was before the {NOTICE} of {}; the file it wrote is now .bhai/{BACKUP}{logged}",
+        when(&last)
+    ))
 }
 
 #[cfg(test)]
@@ -1179,6 +1293,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn the_next_session_is_told_once_and_the_rewrite_can_be_undone() {
+        let (dir, paths) = project(&[message("user", "build it")]);
+        let old = "- 2026-11-01: uses pnpm\n- 2026-11-02: tests run with `make`\n";
+        std::fs::write(paths.memory(), old).unwrap();
+        assert_eq!(last_review(&paths.bhai), None);
+        assert!(undo(&paths.bhai).unwrap_err().contains("no memory review"));
+        let fake = Fake::new(vec![vec![say(&format!(
+            "- 2026-11-01: uses pnpm\n{TODAY_LINE}"
+        ))]]);
+        let mut reviewed = pass(&fake, policy(Mode::Bypass, &[], &dir), &paths);
+        reviewed.judge = Some(approving(&dir).0);
+        let outcome = reviewed.run(&Arc::default()).await;
+        assert!(matches!(outcome, Outcome::Written { .. }), "{outcome:?}");
+        let new = read(&paths.memory());
+
+        let said = last_review(&paths.bhai).unwrap();
+        assert!(said.starts_with("the memory review of "), "{said}");
+        assert!(
+            said.contains("1 lines added, 1 removed; /memory-undo"),
+            "{said}"
+        );
+        assert_eq!(last_review(&paths.bhai), None, "told once");
+
+        let said = undo(&paths.bhai).unwrap();
+        assert!(said.starts_with("put back .bhai/MEMORY.md"), "{said}");
+        assert_eq!(read(&paths.memory()), old);
+        assert_eq!(read(&paths.bhai.join(BACKUP)), new);
+        assert!(undo(&paths.bhai).unwrap_err().contains("already undone"));
+        assert_eq!(last_review(&paths.bhai), None);
+        // Neither the notice nor the undo is a call, so neither holds the next pass.
+        let calls = log(&paths)
+            .iter()
+            .filter(|entry| entry["called"] == true)
+            .count();
+        assert_eq!(calls, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn undoing_a_review_that_started_from_no_file_empties_it() {
+        let (dir, paths) = project(&[message("user", "build it")]);
+        // Left by a pass long ago, and not what this one replaced.
+        std::fs::write(paths.bhai.join(BACKUP), "- 2026-01-01: stale\n").unwrap();
+        let fake = Fake::new(vec![vec![say(TODAY_LINE)]]);
+        let mut reviewed = pass(&fake, policy(Mode::Bypass, &[], &dir), &paths);
+        reviewed.judge = Some(approving(&dir).0);
+        reviewed.run(&Arc::default()).await;
+        assert_eq!(read(&paths.memory()), format!("{TODAY_LINE}\n"));
+        undo(&paths.bhai).unwrap();
+        assert_eq!(read(&paths.memory()), "");
+        assert_eq!(read(&paths.bhai.join(BACKUP)), format!("{TODAY_LINE}\n"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refused_review_is_told_with_its_reason() {
+        let (dir, paths) = project(&[]);
+        let entry = json!({"at": "2026-11-27T10:00:00Z", "called": true,
+            "outcome": "refused", "reason": "the reply would empty the file"});
+        memory::append(&paths.bhai.join(LOG), &entry.to_string()).unwrap();
+        let said = last_review(&paths.bhai).unwrap();
+        assert!(
+            said.ends_with("wrote nothing: the reply would empty the file"),
+            "{said}"
+        );
+        assert!(undo(&paths.bhai).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// What the loop says until the turn ends.
     async fn turn(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<String> {
         let mut said = Vec::new();
@@ -1193,14 +1377,14 @@ mod tests {
     }
 
     /// The loop end to end: an idle main session reviews the file once its delay is up,
-    /// and not at all when the review is off, or when a turn starts first.
+    /// and not at all when the review is off, or when a turn starts or the user types first.
     #[tokio::test]
     async fn an_idle_session_reviews_the_file_unless_it_is_off_or_busy() {
         use crate::agent::{Control, Delegation, Saved, UserInput};
         use crate::identity::Identity;
         use crate::sessions::{Header, Writer};
 
-        for case in ["on", "off", "busy"] {
+        for case in ["on", "off", "busy", "typing"] {
             let dir = crate::tools::temp_dir();
             let sessions = dir.join(".bhai").join("sessions");
             let fake = Fake::new(vec![
@@ -1211,7 +1395,7 @@ mod tests {
             // When busy, the judge takes its time over the line, and the user is back
             // before it rules.
             let (policy, judge, backend) = match case {
-                "busy" => {
+                "busy" | "typing" => {
                     use crate::permissions::{Relax, Trust};
                     let policy = Policy::new(Mode::Auto, Rules::default(), None, dir.clone())
                         .with_relax(Relax {
@@ -1322,8 +1506,16 @@ mod tests {
                         }))
                         .await
                         .unwrap();
-                    tx_user.send("again".into()).await.unwrap();
-                    let mut said = turn(&mut rx).await;
+                    let mut said = match case {
+                        "busy" => {
+                            tx_user.send("again".into()).await.unwrap();
+                            turn(&mut rx).await
+                        }
+                        _ => {
+                            tx_control.send(Control::Typing).await.unwrap();
+                            Vec::new()
+                        }
+                    };
                     // Past when the judge would have ruled.
                     tokio::time::sleep(Duration::from_millis(600)).await;
                     while let Ok(event) = rx.try_recv() {
