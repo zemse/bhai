@@ -368,9 +368,102 @@ pub struct State {
     pub pending: Option<Approval>,
     /// Transcript entries with token attribution, as the hover badges show them.
     pub entries: Vec<EntryTokens>,
+    /// What the status bar reads off the latest calls.
+    pub readout: Readout,
     /// The `seq` of the last event published before this was read. Every event this
     /// state does not reflect comes after it, so `/events` from here misses nothing.
     pub seq: u64,
+}
+
+/// What the status bar shows of the latest calls, which only events set: kept so a view
+/// that starts from `/snapshot` shows it before the next one. The speed fields replay
+/// into [`crate::speed::Speed`], timed from when they are read.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Readout {
+    /// The field whose change broke the parent's last call's cache, if one did.
+    pub cache_break: Option<String>,
+    /// The last judged call's hit.
+    pub cache_hit: Option<Hit>,
+    pub cache_stalled: bool,
+    /// The call the judge is deciding.
+    pub judging: Option<String>,
+    /// A model call is on the wire.
+    pub streaming: bool,
+    /// The estimated prompt of the latest call.
+    pub prompt: u64,
+    /// That call has sent but shown no output yet.
+    pub waiting: bool,
+    /// Its output since the attempt began, the newest few.
+    pub output: Vec<crate::client::Output>,
+    pub input: Option<crate::client::Input>,
+}
+
+/// Two samples give a rate, and a stop after them says it is final.
+const READOUT_OUTPUTS: usize = 3;
+
+impl Readout {
+    /// Follow `event` as the status bar does.
+    fn take(&mut self, event: &Event) {
+        use crate::client::Output;
+        match event {
+            Event::Cache(found) => self.cache_break = found.as_ref().map(|f| f.field.clone()),
+            Event::CacheHit(hit) => {
+                self.cache_hit = Some(*hit);
+                self.cache_stalled &= hit.miss();
+            }
+            Event::CacheStalled(_) => self.cache_stalled = true,
+            Event::Judging(what) => self.judging = what.clone(),
+            Event::Interrupted | Event::TurnEnd => self.judging = None,
+            Event::Sending(tokens) => {
+                self.prompt = *tokens;
+                self.waiting = true;
+                self.output.clear();
+                self.input = None;
+            }
+            Event::Streaming(on) => {
+                self.streaming = *on;
+                if !on {
+                    self.waiting = false;
+                }
+            }
+            Event::Output(sample) if self.streaming => {
+                match sample {
+                    Output::Waiting => {
+                        self.output.clear();
+                        self.input = None;
+                        self.waiting = true;
+                    }
+                    Output::Stopped | Output::Sample { .. } => self.waiting = false,
+                }
+                if *sample != Output::Waiting {
+                    if self.output.len() == READOUT_OUTPUTS {
+                        self.output.remove(0);
+                    }
+                    self.output.push(*sample);
+                }
+            }
+            Event::Input(sample) if self.streaming => self.input = Some(*sample),
+            _ => {}
+        }
+    }
+
+    /// Set `speed` to what these events left it at, as of `now`.
+    pub fn replay(&self, speed: &mut crate::speed::Speed, now: Instant) {
+        *speed = crate::speed::Speed::default();
+        speed.start(now);
+        if self.waiting || !self.output.is_empty() {
+            speed.sending(now, self.prompt);
+        }
+        for sample in &self.output {
+            speed.observe(now, *sample);
+        }
+        if let Some(input) = self.input {
+            speed.evaluated(input);
+        }
+        if !self.streaming {
+            speed.end(now);
+        }
+    }
 }
 
 /// A submitted prompt: what the agent is sent, and what the transcript shows. The two
@@ -746,6 +839,7 @@ pub struct Session {
     gate: Mutex<()>,
     /// What the last [`Event::Titled`] said.
     title: Mutex<Option<String>>,
+    readout: Mutex<Readout>,
     name: Mutex<Option<String>>,
     name_path: std::sync::OnceLock<std::path::PathBuf>,
     inner: Mutex<Inner>,
@@ -777,6 +871,10 @@ pub struct Session {
     link: std::sync::OnceLock<Arc<Link>>,
     /// When [`Session::typing`] last told the loop.
     typed: Mutex<Option<Instant>>,
+    /// The skills the user can name, for `/skills`; the agent keeps its own list.
+    skills: Mutex<Vec<crate::skills::Skill>>,
+    /// Where the Ollama backend is asked what it serves, for `/models`.
+    ollama_url: std::sync::OnceLock<String>,
 }
 
 impl Drop for Session {
@@ -810,6 +908,7 @@ impl Session {
             latest: watch::Sender::new(0),
             gate: Mutex::default(),
             title: Mutex::default(),
+            readout: Mutex::default(),
             name: Mutex::default(),
             name_path: std::sync::OnceLock::new(),
             inner: Mutex::default(),
@@ -828,6 +927,8 @@ impl Session {
             quota: crate::tools::status::Quota::default(),
             link: std::sync::OnceLock::new(),
             typed: Mutex::default(),
+            skills: Mutex::default(),
+            ollama_url: std::sync::OnceLock::new(),
         })
     }
 
@@ -838,6 +939,28 @@ impl Session {
 
     pub fn link(&self) -> Option<&Arc<Link>> {
         self.link.get()
+    }
+
+    pub fn set_skills(&self, skills: Vec<crate::skills::Skill>) {
+        *self.skills.lock().unwrap_or_else(|e| e.into_inner()) = skills;
+    }
+
+    pub fn skills(&self) -> Vec<crate::skills::Skill> {
+        self.skills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Set once, by the run that made the client.
+    pub fn set_ollama_url(&self, url: String) {
+        let _ = self.ollama_url.set(url);
+    }
+
+    pub fn ollama_url(&self) -> &str {
+        self.ollama_url
+            .get()
+            .map_or(crate::ollama::DEFAULT_URL, String::as_str)
     }
 
     /// Start over from a snapshot of the session this one shows.
@@ -903,6 +1026,8 @@ impl Session {
         inner.goal = read(state, "goal");
         inner.plan = read(state, "plan");
         inner.last_cache_break = read(state, "last_cache_break");
+        *self.readout.lock().unwrap_or_else(|e| e.into_inner()) =
+            read(state, "readout").unwrap_or_default();
         *self.name.lock().unwrap_or_else(|e| e.into_inner()) = read(state, "name");
         if title.is_some() {
             *self.title.lock().unwrap_or_else(|e| e.into_inner()) = title;
@@ -1248,6 +1373,11 @@ impl Session {
                 .front()
                 .map(|(approval, _, _)| approval.clone()),
             entries: self.entries().attributed(),
+            readout: self
+                .readout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             seq,
         }
     }
@@ -2738,6 +2868,10 @@ A background session can be polled with write_stdin.",
         if let Event::Named(name) = &event {
             *self.name.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
         }
+        self.readout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(&event);
         self.route(&event);
         self.entries().apply(&event);
         self.record(&event);

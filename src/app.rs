@@ -405,6 +405,7 @@ const ATTACHED: &[&str] = &[
     "fork",
     "compact-then",
     "permissions",
+    "skills",
     "allow",
     "trust",
     "untrust",
@@ -438,13 +439,13 @@ fn remote_context(profile: &serde_json::Value) -> String {
 }
 
 /// What of `message` cannot be done while attached, by name: `!` commands run here, as
-/// do most slash commands and every skill, which this machine's list would name.
-fn refused_attached(message: &str) -> Option<String> {
+/// do most slash commands. `skills` are the served session's, so naming one goes there.
+fn refused_attached(message: &str, skills: &[Skill]) -> Option<String> {
     if shell_command(message).is_some() {
         return Some(message.trim_start()[..1].to_string());
     }
     let (name, rest) = command(message)?;
-    let allowed = ATTACHED.contains(&name)
+    let allowed = (ATTACHED.contains(&name) || commands::skill(name, skills).is_some())
         && !(name == "permissions" && rest.trim_start().starts_with("recover"))
         && !(name == "queue" && !rest.trim().is_empty());
     (!allowed).then(|| format!("/{name}"))
@@ -1027,6 +1028,7 @@ impl App {
 
     /// Update slash suggestions without changing the conversation.
     pub fn set_skills(&mut self, skills: Vec<Skill>) {
+        self.session.set_skills(skills.clone());
         self.skills = skills;
         self.refresh_menu();
     }
@@ -1985,16 +1987,26 @@ impl App {
     /// falls behind has events dropped, not delayed, so the parts of the view that are a
     /// running total of events would stay wrong until the next turn: whether a turn is
     /// running, what is waiting for an answer, the mode, the model, the queue, the token
-    /// counts and what the bar reads off the last call.
+    /// counts and what the bar reads off the last call. Attached, the skills too, which
+    /// are the served session's.
     pub fn resync(&mut self) {
         let state = self.session.state();
         (self.tokens_in, self.tokens_out) = self.session.totals();
         self.last_usage = state.last_usage;
         self.rate_limits = state.rate_limits;
         self.working = state.working;
-        self.speed = Speed::default();
-        if self.working {
-            self.speed.start(Instant::now());
+        let readout = state.readout;
+        readout.replay(&mut self.speed, Instant::now());
+        self.cache_break = readout.cache_break;
+        self.cache_miss = readout
+            .cache_hit
+            .and_then(|hit| hit.hit_ratio.filter(|_| hit.miss()))
+            .map(|ratio| ratio * 100.0);
+        self.cache_stalled = readout.cache_stalled;
+        self.judging = readout.judging;
+        if self.attached().is_some() {
+            self.skills = self.session.skills();
+            self.refresh_menu();
         }
         self.queued = state.queued;
         self.pending = state.pending;
@@ -2128,7 +2140,7 @@ impl App {
             return;
         }
         if self.attached().is_some()
-            && let Some(name) = refused_attached(&message)
+            && let Some(name) = refused_attached(&message, &self.skills)
         {
             self.follow = true;
             self.note(Entry::Error(format!(
@@ -2712,15 +2724,19 @@ ctx, the token totals, the cache rate, cache alerts, the rate limits and the hin
     /// [effort]` skips both questions, for a model already known by name.
     fn model_command(&mut self, rest: &str) {
         if rest.is_empty() {
-            let mut picker = Picker::new(&self.model, &self.effort);
-            // The served session says nothing of what its backends serve.
-            if self.attached().is_some() {
-                picker.note = Some(format!(
-                    "this machine's list; the session there runs {}",
-                    self.model
-                ));
+            let picker = Picker::new(&self.model, &self.effort);
+            // Attached, the list is what the served session's backends serve.
+            match self.attached() {
+                Some(link) => picker.ask_served(
+                    (link.get)("/models".to_string()),
+                    &self.ollama_url,
+                    format!(
+                        "this machine's list; the session there runs {} and did not list its own",
+                        self.model
+                    ),
+                ),
+                None => picker.ask(&self.ollama_url),
             }
-            picker.ask(&self.ollama_url);
             self.picker = Some(picker);
             return;
         }
@@ -3901,6 +3917,12 @@ mod tests {
 
     #[test]
     fn attached_only_the_commands_that_reach_the_session_are_taken() {
+        let served = [Skill {
+            name: "served-skill".to_string(),
+            description: String::new(),
+            dir: Default::default(),
+            source: String::new(),
+        }];
         for allowed in [
             "hi",
             "/model gpt-5.5",
@@ -3908,9 +3930,11 @@ mod tests {
             "/btw why",
             "/queue",
             "/permissions",
+            "/skills",
             "/allow Bash(ls)",
+            "/served-skill go",
         ] {
-            assert_eq!(refused_attached(allowed), None, "{allowed}");
+            assert_eq!(refused_attached(allowed, &served), None, "{allowed}");
         }
         for (refused, name) in [
             ("!ls", "!"),
@@ -3923,7 +3947,7 @@ mod tests {
             ("/some-skill go", "/some-skill"),
         ] {
             assert_eq!(
-                refused_attached(refused).as_deref(),
+                refused_attached(refused, &served).as_deref(),
                 Some(name),
                 "{refused}"
             );

@@ -577,6 +577,7 @@ pub async fn connect(remote: Remote) -> Result<Attached> {
     session.attach(Arc::clone(&link));
     session.seed(seed);
     refresh_permissions(&remote, &link).await;
+    refresh_skills(&remote, &session).await;
     refresh_lists(&remote, &session).await;
     let (tx_resync, resync) = mpsc::unbounded_channel();
     let wake = Arc::new(Notify::new());
@@ -611,6 +612,29 @@ async fn refresh_permissions(remote: &Remote, link: &Link) {
     {
         *link.permissions.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
     }
+}
+
+/// The served session's skills, which `/<skill>` names there. A server that lists none
+/// leaves what was read before.
+async fn refresh_skills(remote: &Remote, session: &Session) {
+    let Ok(body) = remote.get("/skills").await else {
+        return;
+    };
+    let text = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
+    let skills = body["skills"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|row| row["name"].is_string())
+        .map(|row| crate::skills::Skill {
+            name: text(row, "name"),
+            description: text(row, "description"),
+            dir: std::path::PathBuf::new(),
+            source: text(row, "source"),
+        })
+        .collect();
+    session.set_skills(skills);
 }
 
 /// Read again what the served session lists outside its event stream: what runs in the
@@ -683,6 +707,7 @@ async fn reseed(remote: &Remote, session: &Session) -> Option<(u64, Skips)> {
     if let Some(link) = session.link() {
         refresh_permissions(remote, link).await;
     }
+    refresh_skills(remote, session).await;
     refresh_lists(remote, session).await;
     Some((after, skips))
 }
@@ -706,6 +731,7 @@ async fn follow(
         match remote.events(after).await {
             Ok(response) => {
                 if !link.connected.swap(true, Ordering::Relaxed) {
+                    refresh_skills(&remote, &session).await;
                     session.publish(session::Event::Info(format!("reconnected to {}", link.url)));
                     wake.notify_one();
                     let _ = resync.send(());
@@ -1907,6 +1933,74 @@ mod tests {
             ]
         );
         assert_eq!(pane(&here, "a1"), pane(&served.session, "a1"));
+    }
+
+    /// What the bar reads off the call in flight, and the served session's skills, show
+    /// as soon as it attaches rather than from the next event.
+    #[tokio::test]
+    async fn attach_shows_the_call_in_flight_and_the_served_skills() {
+        use crate::client::Output;
+        let served = served().await;
+        served.session.set_skills(vec![crate::skills::Skill {
+            name: "served-skill".into(),
+            description: "only over there".into(),
+            dir: "/srv/skills/served-skill".into(),
+            source: "~/.claude/skills".into(),
+        }]);
+        let sample = |ms, tokens| {
+            AgentEvent::Output(Output::Sample {
+                elapsed: Duration::from_millis(ms),
+                tokens,
+                finished: false,
+            })
+        };
+        for event in [
+            AgentEvent::Cache(Some(crate::cache::CacheBreak {
+                field: "tools".into(),
+                detail: "a tool was added".into(),
+            })),
+            AgentEvent::CacheHit(crate::cache::Hit {
+                expected_cached: Some(1000),
+                hit_ratio: Some(0.4),
+            }),
+            AgentEvent::CacheStalled(3),
+            AgentEvent::Sending(9000),
+            AgentEvent::Streaming(true),
+            sample(500, 50),
+            sample(1000, 100),
+            AgentEvent::Judging(Some("bash: ls".into())),
+        ] {
+            served.agent.send(event).unwrap();
+        }
+        until("the call is under way there", || {
+            served.session.state().readout.judging.is_some()
+        })
+        .await;
+
+        let attached = connect(attach_to(served.port)).await.unwrap();
+        let here = attached.session;
+        assert_eq!(here.state().readout, served.session.state().readout);
+        let app = crate::app::App::new(Arc::clone(&here));
+        assert_eq!(app.cache_break.as_deref(), Some("tools"));
+        assert_eq!(app.cache_miss, Some(40.0));
+        assert!(app.cache_stalled);
+        assert_eq!(app.judging.as_deref(), Some("bash: ls"));
+        let rate = app
+            .speed
+            .rate(Instant::now())
+            .expect("a rate from the samples");
+        assert!((rate - 100.0).abs() < 1.0, "{rate}");
+        assert!(!app.speed.finished());
+        let skills: Vec<_> = app.skills.iter().map(|s| (&*s.name, &*s.source)).collect();
+        assert_eq!(skills, [("served-skill", "~/.claude/skills")]);
+        assert_eq!(app.skills[0].dir, std::path::PathBuf::new());
+
+        // The call ends there, and a view started now reads its rate as final.
+        served.agent.send(AgentEvent::Streaming(false)).unwrap();
+        until("the call ends here", || !here.state().readout.streaming).await;
+        let app = crate::app::App::new(Arc::clone(&here));
+        assert!(app.speed.finished());
+        assert_eq!(app.speed.rate(Instant::now()), Some(100.0));
     }
 
     /// In front of `port`, a server as built before `/snapshot` carried the children

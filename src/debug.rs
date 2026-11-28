@@ -469,6 +469,7 @@ mod tests {
                 plan: None,
                 pending: None,
                 entries: Vec::new(),
+                readout: Default::default(),
                 seq: 0,
             },
             wanted_mode: Mode::Auto,

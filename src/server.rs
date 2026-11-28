@@ -170,6 +170,8 @@ pub(crate) fn router(session: Arc<Session>, token: String) -> Router {
         .route("/fast", post(fast))
         .route("/context", get(context))
         .route("/permissions", get(permissions))
+        .route("/skills", get(skills))
+        .route("/models", get(models))
         .route("/allow", post(allow))
         .route("/trust", post(trust))
         .route("/untrust", post(untrust))
@@ -753,6 +755,23 @@ async fn fast(State(session): State<Arc<Session>>, Json(body): Json<FastBody>) -
 /// The rules in force, as `/permissions` shows them.
 async fn permissions(State(session): State<Arc<Session>>) -> Response {
     Json(json!({ "permissions": session.permissions() })).into_response()
+}
+
+/// The skills the user can name with `/<skill>`, as `/skills` lists them. Where each one
+/// lives is the server's business, so only the root it came from is said.
+async fn skills(State(session): State<Arc<Session>>) -> Response {
+    let skills: Vec<_> = session
+        .skills()
+        .into_iter()
+        .map(|s| json!({ "name": s.name, "description": s.description, "source": s.source }))
+        .collect();
+    Json(json!({ "skills": skills })).into_response()
+}
+
+/// What this session's backends will serve, as `/model` lists it.
+async fn models(State(session): State<Arc<Session>>) -> Response {
+    let (model, _) = session.model();
+    Json(crate::models::load(session.ollama_url(), &model).await).into_response()
 }
 
 /// `/allow`, for a session nobody is sitting in front of: a headless run is exactly where

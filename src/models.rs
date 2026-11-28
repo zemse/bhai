@@ -37,7 +37,7 @@ const CLIENT_VERSION: &str = "0.172.0";
 const FALLBACK_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 /// One model on offer.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Model {
     /// What `--model` would be given: `gpt-5.5`, or `ollama:<name>`.
     pub id: String,
@@ -68,14 +68,14 @@ impl Model {
 }
 
 /// One reasoning effort a model takes.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Effort {
     pub name: String,
     pub detail: String,
 }
 
 /// The models on offer, and a note for each backend that could not be asked.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Catalogue {
     pub models: Vec<Model>,
     pub notes: Vec<String>,
@@ -494,6 +494,32 @@ impl Picker {
         });
     }
 
+    /// Ask a served session's backends, through `listed`, a read of its `/models`. A
+    /// server that cannot answer leaves this machine's list, headed by `fallback`.
+    pub fn ask_served(
+        &self,
+        listed: impl std::future::Future<Output = Result<Value, String>> + Send + 'static,
+        ollama_url: &str,
+        fallback: String,
+    ) {
+        let (into, url) = (Arc::clone(&self.incoming), ollama_url.to_string());
+        let current = self.current.0.clone();
+        tokio::spawn(async move {
+            let served = listed
+                .await
+                .and_then(|body| serde_json::from_value(body).map_err(|e| e.to_string()));
+            let found = match served {
+                Ok(found) => found,
+                Err(why) => {
+                    let mut found = load(&url, &current).await;
+                    found.notes.insert(0, format!("{fallback} ({why})"));
+                    found
+                }
+            };
+            *into.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+        });
+    }
+
     /// Take the backends' answer if it has arrived. Returns whether it just did.
     pub fn poll(&mut self) -> bool {
         if self.catalogue.is_some() {
@@ -884,6 +910,23 @@ mod tests {
         let mut picker = Picker::new(model, effort);
         picker.fill(picked());
         picker
+    }
+
+    /// Attached, the list is the one the served session's `/models` answered.
+    #[tokio::test]
+    async fn a_served_list_is_shown_as_it_was_read() {
+        let mut picker = Picker::new("gpt-5.5", "high");
+        let body = serde_json::to_value(picked()).unwrap();
+        picker.ask_served(async move { Ok(body) }, "http://unused", "fallback".into());
+        let filled = tokio::time::timeout(Duration::from_secs(5), async {
+            while !picker.poll() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(filled.is_ok(), "the list never arrived");
+        assert_eq!(picker.catalogue, Some(picked()));
+        assert_eq!(picker.selected, 1);
     }
 
     #[test]

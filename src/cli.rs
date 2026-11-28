@@ -573,6 +573,9 @@ allow it.",
         // Like schedules, only for a run that stays up.
         (args.workflow.is_none() && args.exec.is_none()).then_some(memory),
     );
+    // What the server answers `/skills` and `/models` with.
+    session.set_skills(skills.clone());
+    session.set_ollama_url(ollama_url.clone());
     if private {
         start_private(&session).await?;
     }
@@ -676,6 +679,19 @@ allow it.",
         session.entries().restore(&history);
         if let Some(schedules) = schedules {
             session.run_schedules(schedules);
+        }
+        // With no tui to hear of them, new skills go straight to the session.
+        if let Some((reload, identity)) = skill_reload {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tokio::spawn(watch_skills(reload, identity, skills, tx));
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                while let Some(event) = rx.recv().await {
+                    if let Event::Skills(skills) = event {
+                        session.set_skills(skills);
+                    }
+                }
+            });
         }
         for notice in &notices {
             eprintln!("bhai: {notice}");
