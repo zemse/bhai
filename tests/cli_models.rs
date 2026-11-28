@@ -1,5 +1,8 @@
 //! CLI discovery uses model-list endpoints, never inference or a saved agent session.
 
+#[path = "support/temp_root.rs"]
+mod temp_root;
+
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};

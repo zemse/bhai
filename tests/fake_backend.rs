@@ -4,6 +4,9 @@
 //! `BHAI_TEST_BASE_URL` only moves the backend in a debug build, so these only run there.
 #![cfg(debug_assertions)]
 
+#[path = "support/temp_root.rs"]
+mod temp_root;
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;

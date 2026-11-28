@@ -1,6 +1,9 @@
 //! `evals/run.py` against the checked-in tasks, with the reference solutions and with fake
 //! `bhai` and `codex` scripts in place of the agents, so no model is called.
 
+#[path = "support/temp_root.rs"]
+mod temp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

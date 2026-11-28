@@ -1,6 +1,9 @@
 //! Public transcript resume and runtime summarisation on scripted models only.
 //! Summary fidelity is scripted, not a durable job ledger or external-effect recovery.
 
+#[path = "support/temp_root.rs"]
+mod temp_root;
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

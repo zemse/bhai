@@ -1,5 +1,8 @@
 //! Command-line help and input validation never need credentials or a model server.
 
+#[path = "support/temp_root.rs"]
+mod temp_root;
+
 use std::process::{Command, Output, Stdio};
 
 fn run(args: &[&str]) -> Output {

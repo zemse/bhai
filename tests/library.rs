@@ -1,5 +1,8 @@
 //! The embedding API on a scripted model, without credentials or a model server.
 
+#[path = "support/temp_root.rs"]
+mod temp_root;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

@@ -5270,27 +5270,44 @@ mod tests {
             "role": "user",
             "content": [{ "type": "input_text", "text": "look" }],
         })];
-        let done = turn(
-            fake,
-            &registry,
-            &policy,
-            None,
-            &schemas,
-            "",
-            &mut history,
-            &tx,
-            &Arc::new(AtomicBool::new(false)),
-            &mut Vec::new(),
-            &mut CacheMonitor::default(),
-            None,
-            &mut Sink::Discard,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await;
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let (mut queued, mut cache, mut sink) =
+            (Vec::new(), CacheMonitor::default(), Sink::Discard);
         let mut events = Vec::new();
+        // Nothing answers an approval here, so one would hold the turn forever.
+        let done = {
+            let ran = turn(
+                fake,
+                &registry,
+                &policy,
+                None,
+                &schemas,
+                "",
+                &mut history,
+                &tx,
+                &interrupted,
+                &mut queued,
+                &mut cache,
+                None,
+                &mut sink,
+                None,
+                None,
+                None,
+                None,
+            );
+            tokio::pin!(ran);
+            loop {
+                tokio::select! {
+                    done = &mut ran => break done,
+                    Some(event) = rx.recv() => {
+                        if let AgentEvent::Approval { command, .. } = &event {
+                            panic!("the turn asked to approve {command}");
+                        }
+                        events.push(event);
+                    }
+                }
+            }
+        };
         while let Ok(event) = rx.try_recv() {
             events.push(event);
         }

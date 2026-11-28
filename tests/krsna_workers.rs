@@ -1,6 +1,9 @@
 //! Host-only fake processes, not guest containment or a production worker adapter.
 //! No built-in executable tools, workflow controls, listeners or real backends.
 
+#[path = "support/temp_root.rs"]
+mod temp_root;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
