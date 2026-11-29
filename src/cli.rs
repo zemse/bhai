@@ -1898,6 +1898,7 @@ async fn probe(setup: Setup, prompt: Option<String>) -> Result<()> {
             }
             AgentEvent::Fork(None) => {}
             AgentEvent::Effort(effort) => println!("[info] effort {effort}"),
+            AgentEvent::ModelKept { model, .. } => println!("[info] model {model}"),
             AgentEvent::Fast(on) => println!("[info] fast {}", if on { "on" } else { "off" }),
             AgentEvent::Usage(u) => println!(
                 "\n[usage] input={} cached={} output={} reasoning={}",
@@ -2086,6 +2087,7 @@ fn cache_check_tools(registry: tools::Registry) -> tools::Registry {
         .with_plan(tools::plan::UpdatePlan {
             plan: Default::default(),
             tx: mpsc::unbounded_channel().0,
+            policy: None,
         })
         .with_notes(Default::default())
         .with_tool(Box::new(tools::title::UpdateTitle {

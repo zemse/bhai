@@ -88,12 +88,13 @@ enum Handler {
 
 impl Handler {
     /// SessionEnd holds up the exit, so as in Claude Code it gets 1.5 seconds unless the
-    /// handler asks for more, and never more than 60.
+    /// handler asks for more, and never more than 60. PreModelSwitch holds up `/model`.
     fn timeout(&self, event: Event) -> Duration {
         let (Self::Command { timeout, .. } | Self::Http { timeout, .. }) = self;
         match (event, timeout) {
             (Event::SessionEnd, None) => Duration::from_millis(1500),
             (Event::SessionEnd, Some(secs)) => Duration::from_secs((*secs).min(60)),
+            (Event::PreModelSwitch, None) => Duration::from_secs(30),
             (_, timeout) => Duration::from_secs(timeout.unwrap_or(60)),
         }
     }
@@ -264,6 +265,13 @@ impl Hooks {
         self
     }
 
+    /// The hooks `policy` puts in force, with its mode, run in its working directory.
+    pub async fn of(policy: &crate::permissions::Policy) -> (Self, Vec<String>) {
+        let (home, cwd, trusted) = policy.hook_roots();
+        let (hooks, notices) = Self::load(home, cwd, trusted).await;
+        (hooks.with_mode(policy.mode()), notices)
+    }
+
     /// Whether any handler is configured for `event`, so a caller can skip building input.
     pub fn any(&self, event: Event) -> bool {
         self.settings.iter().any(|s| s.hooks.contains_key(&event))
@@ -342,7 +350,13 @@ impl Hooks {
                                     .push(format!("hook exited with {code}: {}", stderr.trim()));
                             } else if !stdout.trim().is_empty() {
                                 match serde_json::from_str::<Value>(&stdout) {
-                                    Ok(value) => apply(event, &value, &mut outcome),
+                                    Ok(value) if value.is_object() || !plain(event) => {
+                                        apply(event, &value, &mut outcome)
+                                    }
+                                    _ if plain(event) => {
+                                        outcome.context.push(stdout.trim().to_string())
+                                    }
+                                    Ok(_) => {}
                                     Err(error) => {
                                         outcome.notices.push(format!("invalid hook JSON: {error}"))
                                     }
@@ -350,6 +364,11 @@ impl Hooks {
                             }
                         }
                         Ok(Err(error)) => outcome.notices.push(format!("hook failed: {error:#}")),
+                        // A switch nobody answered for is not taken, as in Claude Code.
+                        Err(_) if event == Event::PreModelSwitch => {
+                            outcome.blocked = Some("a PreModelSwitch hook timed out".into());
+                            outcome.notices.push("hook timed out".into());
+                        }
                         Err(_) => outcome.notices.push("hook timed out".into()),
                     }
                 }
@@ -491,7 +510,15 @@ fn wired(event: Event) -> bool {
             | Event::PostToolBatch
             | Event::Stop
             | Event::StopFailure
+            | Event::SubagentStart
             | Event::SubagentStop
+            | Event::TaskCreated
+            | Event::TaskCompleted
+            | Event::InstructionsLoaded
+            | Event::PreCompact
+            | Event::PostCompact
+            | Event::PreModelSwitch
+            | Event::PostModelSwitch
     )
 }
 
@@ -499,8 +526,18 @@ fn wired(event: Event) -> bool {
 fn takes_matcher(event: Event) -> bool {
     !matches!(
         event,
-        Event::UserPromptSubmit | Event::Stop | Event::PostToolBatch
+        Event::UserPromptSubmit
+            | Event::Stop
+            | Event::PostToolBatch
+            | Event::TaskCreated
+            | Event::TaskCompleted
     )
+}
+
+/// Events whose plain-text stdout is meant for bhai: instructions for the summary, or
+/// context for the next request.
+fn plain(event: Event) -> bool {
+    matches!(event, Event::PreCompact | Event::PostModelSwitch)
 }
 
 /// Exit code 2 and `decision: "block"` decide these; PermissionRequest decides only
@@ -518,8 +555,25 @@ fn blocks(event: Event) -> bool {
             | Event::TaskCompleted
             | Event::TeammateIdle
             | Event::ConfigChange
+            | Event::PreCompact
             | Event::PreModelSwitch
     )
+}
+
+/// Where `continue: false` refuses what the event asks for. Claude Code discards it on
+/// the rest, and on a stop it means the opposite of carrying on.
+fn halt_blocks(event: Event) -> bool {
+    blocks(event)
+        && !matches!(
+            event,
+            Event::Stop
+                | Event::SubagentStop
+                | Event::TaskCreated
+                | Event::TaskCompleted
+                | Event::ConfigChange
+                | Event::PreCompact
+                | Event::PreModelSwitch
+        )
 }
 
 fn apply(event: Event, value: &Value, outcome: &mut Outcome) {
@@ -540,12 +594,10 @@ fn apply(event: Event, value: &Value, outcome: &mut Outcome) {
                 .unwrap_or_else(reason),
         );
     }
-    // On a stop, blocking is carrying on, which `continue: false` is the opposite of.
-    let stops = matches!(event, Event::Stop | Event::SubagentStop);
-    if blocks(event)
-        && ((halted && !stops) || value.get("decision").and_then(Value::as_str) == Some("block"))
+    let refuses = halted && halt_blocks(event);
+    if blocks(event) && (refuses || value.get("decision").and_then(Value::as_str) == Some("block"))
     {
-        outcome.blocked = Some(match halted && !stops {
+        outcome.blocked = Some(match refuses {
             true => outcome.halt.clone().unwrap_or_else(reason),
             false => reason(),
         });
@@ -593,31 +645,39 @@ fn apply(event: Event, value: &Value, outcome: &mut Outcome) {
             _ => {}
         }
     }
-    if event == Event::PreToolUse {
+    if matches!(event, Event::PreToolUse | Event::PreModelSwitch) {
+        let why = |or: &str| {
+            specific
+                .get("permissionDecisionReason")
+                .and_then(Value::as_str)
+                .unwrap_or(or)
+                .to_string()
+        };
         match specific.get("permissionDecision").and_then(Value::as_str) {
-            Some("deny") => {
-                outcome.blocked = Some(
-                    specific
-                        .get("permissionDecisionReason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Denied by a lifecycle hook")
-                        .to_string(),
-                )
+            Some("deny") => outcome.blocked = Some(why("Denied by a lifecycle hook")),
+            // bhai has no prompt to confirm a switch on, so as on Claude Code's other
+            // surfaces an ask refuses it; a deny's reason still wins.
+            Some("ask") if event == Event::PreModelSwitch => {
+                outcome
+                    .blocked
+                    .get_or_insert_with(|| why("a PreModelSwitch hook asked to confirm"));
             }
             Some("ask") => outcome.ask = true,
-            Some("allow") => outcome
+            Some("allow") if event == Event::PreToolUse => outcome
                 .notices
                 .push("hook allow does not override bhai's permission policy".into()),
             _ => {}
         }
-        if let Some(updated) = specific.get("updatedInput") {
-            if updated.is_object() {
-                outcome.updated_input = Some(updated.clone());
-            } else {
-                outcome
-                    .notices
-                    .push("hook updatedInput must be an object".into());
-            }
+    }
+    if event == Event::PreToolUse
+        && let Some(updated) = specific.get("updatedInput")
+    {
+        if updated.is_object() {
+            outcome.updated_input = Some(updated.clone());
+        } else {
+            outcome
+                .notices
+                .push("hook updatedInput must be an object".into());
         }
     }
 }
@@ -953,5 +1013,92 @@ mod tests {
         let (_, notices) = Hooks::load(None, &dir, true).await;
         assert_eq!(notices.len(), 1);
         tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[test]
+    fn a_model_switch_is_refused_by_a_deny_or_an_ask() {
+        let decide = |decision: &str| {
+            let mut result = Outcome::default();
+            apply(
+                Event::PreModelSwitch,
+                &json!({"hookSpecificOutput":{"hookEventName":"PreModelSwitch","permissionDecision":decision,"permissionDecisionReason":decision}}),
+                &mut result,
+            );
+            result
+        };
+        assert_eq!(decide("deny").blocked.as_deref(), Some("deny"));
+        assert_eq!(decide("ask").blocked.as_deref(), Some("ask"));
+        assert_eq!(decide("allow"), Outcome::default());
+        let mut result = decide("ask");
+        apply(
+            Event::PreModelSwitch,
+            &json!({"hookSpecificOutput":{"hookEventName":"PreModelSwitch","permissionDecision":"deny","permissionDecisionReason":"no"}}),
+            &mut result,
+        );
+        assert_eq!(result.blocked.as_deref(), Some("no"));
+        let mut result = Outcome::default();
+        apply(
+            Event::PreModelSwitch,
+            &json!({"continue": false}),
+            &mut result,
+        );
+        assert!(result.blocked.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_model_switch_is_refused() {
+        let engine = Hooks {
+            settings: vec![serde_json::from_value(json!({"hooks":{"PreModelSwitch":[{"hooks":[{"type":"command","command":"exec sleep 5","timeout":1}]}]}})).unwrap()],
+            cwd: std::env::temp_dir(),
+            mode: None,
+        };
+        let result = engine.fire(Event::PreModelSwitch, "gpt-x", json!({})).await;
+        assert!(result.blocked.is_some());
+        let handler: Handler =
+            serde_json::from_value(json!({"type":"command","command":"true"})).unwrap();
+        assert_eq!(
+            handler.timeout(Event::PreModelSwitch),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_output_is_context_where_the_event_reads_it() {
+        let result = engine(
+            "PreCompact",
+            "manual",
+            "cat >/dev/null; echo keep the API names",
+        )
+        .fire(Event::PreCompact, "manual", json!({}))
+        .await;
+        assert_eq!(result.context, ["keep the API names"]);
+        assert!(result.notices.is_empty());
+        let result = engine(
+            "PreCompact",
+            "auto",
+            "cat >/dev/null; echo '{\"decision\":\"block\"}'",
+        )
+        .fire(Event::PreCompact, "auto", json!({}))
+        .await;
+        assert!(result.blocked.is_some() && result.context.is_empty());
+        let result = engine("PostCompact", "auto", "cat >/dev/null; echo summary seen")
+            .fire(Event::PostCompact, "auto", json!({}))
+            .await;
+        assert_eq!(result.notices.len(), 1);
+        assert!(result.context.is_empty());
+    }
+
+    #[tokio::test]
+    async fn task_events_ignore_matchers_and_continue_false() {
+        let engine = engine(
+            "TaskCreated",
+            "ignored",
+            "cat >/dev/null; echo '{\"continue\":false}'",
+        );
+        let result = engine.fire(Event::TaskCreated, "", json!({})).await;
+        assert!(result.blocked.is_none() && result.halt.is_some());
+        let engine = self::engine("TaskCompleted", "ignored", "cat >/dev/null; exit 2");
+        let result = engine.fire(Event::TaskCompleted, "", json!({})).await;
+        assert!(result.blocked.is_some());
     }
 }

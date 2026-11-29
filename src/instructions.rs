@@ -310,6 +310,53 @@ impl Reload {
     pub fn files(&self) -> Vec<File> {
         load(&self.config, &self.roots).files
     }
+
+    pub fn roots(&self) -> &Roots {
+        &self.roots
+    }
+}
+
+/// Where each of `files`, as `load` ordered them, came from: its scope under Claude
+/// Code's names (`User`, `Project` or `Local`), and the file that imported it, if one did.
+pub fn origins(files: &[File], roots: &Roots) -> Vec<(&'static str, Option<PathBuf>)> {
+    let global: Vec<PathBuf> = [
+        roots
+            .home
+            .as_ref()
+            .map(|home| home.join(".claude/CLAUDE.md")),
+        roots
+            .home
+            .as_ref()
+            .map(|home| home.join(".agents/AGENTS.md")),
+        roots
+            .codex_home
+            .as_ref()
+            .map(|codex| codex.join("AGENTS.md")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut found: Vec<(&'static str, Option<PathBuf>)> = Vec::new();
+    for (at, file) in files.iter().enumerate() {
+        // An import follows the file that brought it in, so it is never seen before it.
+        let real = file.path.canonicalize().ok();
+        let parent = real.and_then(|real| {
+            (0..at).rev().find(|&earlier| {
+                let from = &files[earlier];
+                unfenced(&from.content)
+                    .filter_map(|line| import(line, &from.path, roots.home.as_deref()))
+                    .any(|target| target.canonicalize().ok().as_ref() == Some(&real))
+            })
+        });
+        let scope = match parent {
+            Some(parent) => found[parent].0,
+            None if global.contains(&file.path) => "User",
+            None if file.label.ends_with(".local.md") => "Local",
+            None => "Project",
+        };
+        found.push((scope, parent.map(|parent| files[parent].path.clone())));
+    }
+    found
 }
 
 /// What an update item's text opens with, the file's label following.
@@ -377,6 +424,12 @@ pub fn restated(history: &[Value]) -> Vec<Value> {
         }
     }
     last.into_iter().map(|(_, item)| item.clone()).collect()
+}
+
+/// The label of the file an update item carries the text of; `None` for one removed.
+pub fn reloaded(item: &Value) -> Option<String> {
+    let (label, content) = parsed(item)?;
+    content.map(|_| label)
 }
 
 /// The transcript's line for an update item: `instructions changed: ./CLAUDE.md`.

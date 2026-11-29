@@ -172,6 +172,12 @@ pub enum AgentEvent {
     /// The model runs at this effort again, after the backend refused an update to
     /// another one.
     Effort(String),
+    /// A PreModelSwitch hook refused `/model`, so the session is still on this model at
+    /// this effort; an empty effort is one the backend does not say.
+    ModelKept {
+        model: String,
+        effort: String,
+    },
     /// Whether later calls ask for the priority tier, as `/fast` left it.
     Fast(bool),
     /// Token counts for the model call that just finished.
@@ -379,6 +385,11 @@ pub trait Model: Send + Sync {
     /// The model's name, which picks its tokenizer.
     fn name(&self) -> &str;
 
+    /// The effort calls ask for; empty for a backend that does not say.
+    fn effort(&self) -> &str {
+        ""
+    }
+
     /// The id the backend knows this conversation by, which a web search is filed under.
     fn conversation(&self) -> &str {
         ""
@@ -462,6 +473,10 @@ impl Model for Client {
 
     fn name(&self) -> &str {
         self.model()
+    }
+
+    fn effort(&self) -> &str {
+        Client::effort(self)
     }
 
     fn conversation(&self) -> &str {
@@ -1205,6 +1220,7 @@ pub(crate) async fn run_configured(
             .with_plan(tools::plan::UpdatePlan {
                 plan: plan.clone(),
                 tx: tx.clone(),
+                policy: Some(Arc::clone(&policy)),
             })
             .with_notes(Arc::clone(&notes))
             .with_tool(Box::new(tools::title::UpdateTitle {
@@ -1316,6 +1332,9 @@ pub(crate) async fn run_configured(
     if let Some(title) = started.title {
         retitle(title, &title_updated, &mut namer, &tx);
     }
+    let never = Arc::new(AtomicBool::new(false));
+    let reload = prompt.reload.as_ref();
+    instructions_loaded(&policy, &registry, reload, &prompt.instructions, None, &never, &tx).await;
     // Lifecycle handlers' context for the next turn that opens.
     let mut hook_context = started.context;
     let mut ending: Option<oneshot::Sender<()>> = None;
@@ -1493,6 +1512,8 @@ pub(crate) async fn run_configured(
                         if let Some(title) = started.title {
                             retitle(title, &title_updated, &mut namer, &tx);
                         }
+                        let reload = prompt.reload.as_ref();
+                        instructions_loaded(&policy, &registry, reload, &prompt.instructions, None, &never, &tx).await;
                         hook_context = started.context;
                         let _ = tx.send(AgentEvent::Cleared);
                         let _ = tx.send(AgentEvent::TurnEnd);
@@ -1556,6 +1577,15 @@ pub(crate) async fn run_configured(
                     Control::Model { model: name, effort, window } => {
                         let same = name == model.name();
                         let updates = same && model.effort_updates().is_some();
+                        let input = switch_input(model.name(), &name, &calls, &monitor);
+                        if !same && let Some(why) = pre_switch(&policy, &registry, &name, input.clone(), &tx).await {
+                            let _ = tx.send(AgentEvent::Error(format!("the model stays {}: {why}", model.name())));
+                            let _ = tx.send(AgentEvent::ModelKept {
+                                model: model.name().to_string(),
+                                effort: model.effort().to_string(),
+                            });
+                            continue;
+                        }
                         match model.switch(&name, &effort) {
                             Some(switched) => {
                                 // The copy was summarised by, and for, the old model.
@@ -1598,6 +1628,11 @@ pub(crate) async fn run_configured(
                                         let _ = tx
                                             .send(AgentEvent::Error(format!("{TRANSCRIPT_ERROR}{e:#}")));
                                     }
+                                }
+                                if !same {
+                                    let event = crate::hooks::Event::PostModelSwitch;
+                                    let after = session_hook(&policy, &registry, event, &name, input, &tx).await;
+                                    hook_context.extend(after.context);
                                 }
                             }
                             None => {
@@ -1718,6 +1753,9 @@ pub(crate) async fn run_configured(
                 plan: plan.get(),
                 candidates: writer.as_ref().map(Writer::candidates_path),
                 saved: writer.is_some() && !crate::privacy::active(),
+                // A copy the session may never continue from is not a compaction.
+                hooks: None,
+                manual: false,
             };
             match pass.fork(&history).await {
                 Ok(Some(made)) => {
@@ -1789,6 +1827,8 @@ pub(crate) async fn run_configured(
                 plan: plan.get(),
                 candidates: sink.candidates(),
                 saved: sink.saved(),
+                hooks: Some((&policy, &registry)),
+                manual: true,
             };
             let snapshot = history.clone();
             let context = || report(&prompt, &snapshot, &calls, tokenizer);
@@ -1861,11 +1901,16 @@ pub(crate) async fn run_configured(
             if let Some(judge) = &judge {
                 judge.project_context(&files);
             }
+            let mut changed = Vec::new();
             for update in crate::instructions::updates(&history, &prompt.instructions, &files) {
                 if let Some(note) = crate::instructions::note(&update) {
                     let _ = tx.send(AgentEvent::Info(note));
                 }
+                changed.extend(crate::instructions::reloaded(&update));
                 history.push(update);
+            }
+            if !changed.is_empty() {
+                instructions_loaded(&policy, &registry, Some(reload), &files, Some(&changed), &cancel, &tx).await;
             }
         }
         if opens
@@ -2168,6 +2213,8 @@ pub(crate) async fn run_configured(
                 plan: plan.get(),
                 candidates: sink.candidates(),
                 saved: sink.saved(),
+                hooks: Some((&policy, &registry)),
+                manual: false,
             };
             let trigger = match size {
                 _ if overflowed => Trigger::Overflow,
@@ -3140,6 +3187,8 @@ async fn turn(
                 plan: goal_context.and_then(|context| context.plan.get()),
                 candidates: sink.candidates(),
                 saved: sink.saved(),
+                hooks: Some((policy, registry)),
+                manual: false,
             };
             if let Err(e) = pass.run(history, Trigger::Asked, sink).await {
                 let _ = tx.send(AgentEvent::Error(format!("compaction: {e:#}")));
@@ -3675,9 +3724,71 @@ struct Compaction<'a> {
     candidates: Option<PathBuf>,
     /// Whether a record keeps the folded turns for `recall`.
     saved: bool,
+    /// Where PreCompact and PostCompact handlers come from; `None` fires neither.
+    hooks: Option<(&'a Policy, &'a Registry)>,
+    /// The user asked for this one with `/compact`, which handlers see as `manual`.
+    manual: bool,
 }
 
+/// The most of one PreCompact handler's stdout a summary request carries, as in Claude Code.
+const PRE_COMPACT_LIMIT: usize = 10_000;
+
 impl Compaction<'_> {
+    fn trigger(&self) -> &'static str {
+        match self.manual {
+            true => "manual",
+            false => "auto",
+        }
+    }
+
+    /// What PreCompact handlers add to the summary request, or why they refuse a summary.
+    async fn pre_compact(&self) -> Result<Vec<String>, String> {
+        let Some((policy, registry)) = self.hooks else {
+            return Ok(Vec::new());
+        };
+        let input = json!({"trigger": self.trigger(), "custom_instructions": self.asked});
+        let event = crate::hooks::Event::PreCompact;
+        let found = hook(
+            policy,
+            registry,
+            event,
+            self.trigger(),
+            input,
+            self.cancel,
+            self.tx,
+        )
+        .await
+        .ok_or_else(|| "interrupted".to_string())?;
+        if let Some(why) = found.blocked {
+            return Err(why);
+        }
+        Ok(found
+            .context
+            .into_iter()
+            .map(|text| text.chars().take(PRE_COMPACT_LIMIT).collect())
+            .collect())
+    }
+
+    /// Tell PostCompact handlers what the history was folded into: empty for a summary
+    /// only the backend can read, or none at all.
+    async fn post_compact(&self, summary: &str) {
+        let Some((policy, registry)) = self.hooks else {
+            return;
+        };
+        let input = json!({"trigger": self.trigger(), "compact_summary": summary});
+        let event = crate::hooks::Event::PostCompact;
+        hook(
+            policy,
+            registry,
+            event,
+            self.trigger(),
+            input,
+            self.cancel,
+            self.tx,
+        )
+        .await;
+    }
+
     /// Bring `history` under the target: evict old tool outputs, then summarise if that
     /// is not enough. Says whether `history` changed.
     async fn run(
@@ -3715,17 +3826,38 @@ impl Compaction<'_> {
             ));
             return Ok(false);
         }
+        // Evicting old outputs is not what handlers know as compaction; the summary is.
+        let asked = match self.pre_compact().await {
+            Ok(added) => {
+                let asked: Vec<String> = self.asked.iter().cloned().chain(added).collect();
+                (!asked.is_empty()).then(|| asked.join("\n\n"))
+            }
+            Err(why) => {
+                let changed = next != *history;
+                if changed {
+                    self.commit(before, before, next, Compacted::Evicted, history, sink);
+                }
+                let why = format!("a PreCompact hook refused the summary: {why}");
+                // Uncompacted, a refused request is refused again.
+                if let Trigger::Overflow = trigger {
+                    return Err(anyhow!(why));
+                }
+                let _ = self.tx.send(AgentEvent::Info(why));
+                return Ok(changed);
+            }
+        };
         if next != *history {
             // The summary call already sends the evicted outputs.
             self.model.reset("compaction: evict before summary");
         }
         // The summary call is the last one read, and it read `next` and the request.
         let sent = compact::estimate(&next, tokenizer);
-        let read = sent + compact::estimate(&[compact::request(self.asked.as_deref())], tokenizer);
-        let summary = match self.on_server(&next).await {
+        let read = sent + compact::estimate(&[compact::request(asked.as_deref())], tokenizer);
+        let summary = match self.on_server(&next, asked.is_some()).await {
             Some(Ok(item)) => {
                 let installed = self.install(&next, item);
                 self.commit(before, sent, installed, Compacted::OnServer, history, sink);
+                self.post_compact("").await;
                 return Ok(true);
             }
             // A summary call would be refused or cut off the same way.
@@ -3740,16 +3872,23 @@ impl Compaction<'_> {
                 )));
                 // The cache guard recorded the request that failed, not the one that follows.
                 self.model.reset("compaction: server compaction failed");
-                self.summarize(&next).await
+                self.summarize(&next, asked.as_deref()).await
             }
-            None => self.summarize(&next).await,
+            None => self.summarize(&next, asked.as_deref()).await,
         };
         match summary {
             Ok(summary) => {
                 let restated = crate::plan::restated(&summary, self.plan.as_ref());
                 let folded = compact::fold(&next, &restated, self.saved).expect("checked above");
-                let summary = Compacted::Summarised(summary);
-                self.commit(before, read, folded, summary, history, sink);
+                self.commit(
+                    before,
+                    read,
+                    folded,
+                    Compacted::Summarised(summary.clone()),
+                    history,
+                    sink,
+                );
+                self.post_compact(&summary).await;
                 Ok(true)
             }
             // Left as it is, the history could never be sent again, so the earlier turns
@@ -3760,6 +3899,7 @@ impl Compaction<'_> {
                     compact::fold(&next, &unsummarised, self.saved).expect("checked above");
                 compact::evict(&mut folded, tokenizer, sink.saved());
                 self.commit(before, read, folded, Compacted::Dropped, history, sink);
+                self.post_compact("").await;
                 Ok(true)
             }
             Err(e) => {
@@ -3777,7 +3917,7 @@ impl Compaction<'_> {
         if compact::fold(history, "", self.saved).is_none() {
             return Ok(None);
         }
-        let summary = self.summarize(history).await?;
+        let summary = self.summarize(history, self.asked.as_deref()).await?;
         let folded = compact::fold(
             history,
             &crate::plan::restated(&summary, self.plan.as_ref()),
@@ -3793,9 +3933,9 @@ impl Compaction<'_> {
     /// One model call on `history` with a request for a summary appended. The facts it
     /// proposes for later sessions go to the candidates file, not into the summary. A
     /// summary cut off at the output limit is an error, so it never replaces the history.
-    async fn summarize(&self, history: &[Value]) -> anyhow::Result<String> {
+    async fn summarize(&self, history: &[Value], asked: Option<&str>) -> anyhow::Result<String> {
         let mut input = history.to_vec();
-        input.push(compact::request(self.asked.as_deref()));
+        input.push(compact::request(asked));
         let (items, cut) = match self.model.capped(compact::SUMMARY_OUTPUT) {
             Some(capped) => match self.call_on(capped.as_ref(), &input).await {
                 Err(e) if crate::client::cap_refused(&e) => {
@@ -3830,11 +3970,11 @@ impl Compaction<'_> {
 
     /// One call on `history` with a `compaction_trigger` after it, and the one
     /// `compaction` item it answered with. `None` where the backend does not compact, or
-    /// the user asked the summary to keep something, which only a written one can. It
-    /// proposes no memory candidates: the item is opaque, and the trigger carries no
-    /// request, so only an extra call could ask for them.
-    async fn on_server(&self, history: &[Value]) -> Option<anyhow::Result<Value>> {
-        if !self.model.compacts_on_server() || self.asked.is_some() {
+    /// the user or a handler `asked` the summary to keep something, which only a written
+    /// one can. It proposes no memory candidates: the item is opaque, and the trigger
+    /// carries no request, so only an extra call could ask for them.
+    async fn on_server(&self, history: &[Value], asked: bool) -> Option<anyhow::Result<Value>> {
+        if !self.model.compacts_on_server() || asked {
             return None;
         }
         let mut input = history.to_vec();
@@ -4206,18 +4346,38 @@ pub async fn run_child(child: Child<'_>) -> Finished {
     let (tx_child, mut rx_child) = mpsc::unbounded_channel();
     let (done, mut completed) = oneshot::channel();
     let scope = crate::hooks::Scope::current().child(child.id, &identity, child.transcript);
+    let kind = identity.clone();
     // Boxed, which keeps the type of the task that spawns a child within the recursion limit.
     let work: BoxFuture<(Turn, Vec<Value>)> = Box::pin(scope.run(async move {
         let mut sink = Sink::from(child.transcript);
         let mut history = child.history;
         let mut inherited = 0;
+        let event = crate::hooks::Event::SubagentStart;
+        let started = hook(
+            child.policy,
+            &registry,
+            event,
+            &kind,
+            json!({}),
+            child.cancel,
+            &tx_child,
+        )
+        .await
+        .unwrap_or_default();
+        let note = (!started.context.is_empty())
+            .then(|| hook_note("hook_context", &started.context.join("\n\n")));
         match child.fork {
-            // The task is in the output of the call that started it.
+            // The task is in the output of the call that started it, and the parent's
+            // cached prefix runs up to it, so the note follows.
             Some(fork) => {
                 history = fork.history;
                 history.extend(fork.appended.iter().cloned());
                 record(&mut sink, &fork.appended, &tx_child);
                 inherited = prompt_tokens(child.model.name(), &instructions, &tools, &history);
+                if let Some(note) = note {
+                    history.push(note.clone());
+                    record(&mut sink, &[note], &tx_child);
+                }
             }
             None => {
                 let task = json!({
@@ -4225,8 +4385,9 @@ pub async fn run_child(child: Child<'_>) -> Finished {
                     "role": "user",
                     "content": [{ "type": "input_text", "text": child.task }],
                 });
-                history.push(task.clone());
-                record(&mut sink, &[task], &tx_child);
+                let opening: Vec<Value> = note.into_iter().chain([task]).collect();
+                history.extend(opening.iter().cloned());
+                record(&mut sink, &opening, &tx_child);
             }
         }
         let mut ledger = Vec::new();
@@ -4329,7 +4490,8 @@ pub async fn run_child(child: Child<'_>) -> Finished {
                 | AgentEvent::Cleared
                 | AgentEvent::Fork(_)
                 // A child's effort is its own request's, never an update.
-                | AgentEvent::Effort(_) => continue,
+                | AgentEvent::Effort(_)
+                | AgentEvent::ModelKept { .. } => continue,
                 // An approval is modal, so it is answered where every other one is,
                 // with the tag saying which child is asking.
                 AgentEvent::Approval {
@@ -4887,14 +5049,11 @@ async fn hooks_for(
     registry: &Registry,
     tx: &mpsc::UnboundedSender<AgentEvent>,
 ) -> crate::hooks::Hooks {
-    let (home, cwd, trusted) = policy.hook_roots();
-    let (hooks, notices) = crate::hooks::Hooks::load(home, cwd, trusted).await;
+    let (hooks, notices) = crate::hooks::Hooks::of(policy).await;
     for notice in notices {
         let _ = tx.send(AgentEvent::Info(notice));
     }
-    hooks
-        .with_workdir(registry.workdir(cwd))
-        .with_mode(policy.mode())
+    hooks.with_workdir(registry.workdir(policy.hook_roots().1))
 }
 
 /// Fire `event` with its notices shown; `None` when the turn was interrupted first.
@@ -5068,6 +5227,75 @@ async fn session_start(
     let input = json!({"source": source, "model": model});
     let event = crate::hooks::Event::SessionStart;
     session_hook(policy, registry, event, source, input, tx).await
+}
+
+/// Tell InstructionsLoaded handlers of the instruction files the model is given: all of
+/// `files` as a session starts, or the `changed` ones a turn carries anew, which is
+/// bhai's own `load_reason`, since the system prompt keeps the text they replace.
+async fn instructions_loaded(
+    policy: &Policy,
+    registry: &Registry,
+    reload: Option<&crate::instructions::Reload>,
+    files: &[crate::instructions::File],
+    changed: Option<&[String]>,
+    cancel: &Arc<AtomicBool>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    let event = crate::hooks::Event::InstructionsLoaded;
+    let Some(reload) = reload else {
+        return;
+    };
+    let hooks = hooks_for(policy, registry, tx).await;
+    if !hooks.any(event) {
+        return;
+    }
+    let origins = crate::instructions::origins(files, reload.roots());
+    for (file, (scope, parent)) in files.iter().zip(origins) {
+        let reason = match (changed, &parent) {
+            (Some(changed), _) if !changed.contains(&file.label) => continue,
+            (Some(_), _) => "changed",
+            (None, Some(_)) => "include",
+            (None, None) => "session_start",
+        };
+        let mut input =
+            json!({"file_path": file.path, "memory_type": scope, "load_reason": reason});
+        if let (Some(parent), "include") = (parent, reason) {
+            input["parent_file_path"] = json!(parent);
+        }
+        let Some(outcome) =
+            client::unless_cancelled(hooks.fire(event, reason, input), cancel).await
+        else {
+            return;
+        };
+        for notice in outcome.notices {
+            let _ = tx.send(AgentEvent::Info(notice));
+        }
+    }
+}
+
+/// What PreModelSwitch and PostModelSwitch handlers are told of a `/model` switch. bhai
+/// prices nothing, so Claude Code's cost fields are left out.
+fn switch_input(from: &str, to: &str, calls: &[Call], monitor: &CacheMonitor) -> Value {
+    let tokens = calls
+        .last()
+        .map_or(0, |call| call.usage.input + call.usage.output);
+    let warm = monitor.last_sent().is_some() && !monitor.cold(cache::Stamp::now());
+    json!({"from_model": from, "to_model": to, "requested_model": to, "source": "command",
+        "context_tokens": tokens, "prompt_cache_warm": warm})
+}
+
+/// Why PreModelSwitch handlers refuse a switch to `to`, if they do.
+async fn pre_switch(
+    policy: &Policy,
+    registry: &Registry,
+    to: &str,
+    input: Value,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> Option<String> {
+    let event = crate::hooks::Event::PreModelSwitch;
+    session_hook(policy, registry, event, to, input, tx)
+        .await
+        .blocked
 }
 
 /// A handler's title, which stands as `update_title`'s would.
@@ -5610,6 +5838,10 @@ pub mod fake {
 
         fn name(&self) -> &str {
             &self.model
+        }
+
+        fn effort(&self) -> &str {
+            &self.effort
         }
 
         fn effort_updates(&self) -> Option<(&str, &str)> {
@@ -8874,6 +9106,7 @@ mod tests {
             .with_plan(tools::plan::UpdatePlan {
                 plan: plan.clone(),
                 tx: tx.clone(),
+                policy: None,
             });
         let check_path = path.clone();
         let fake = Fake::new(vec![
@@ -10449,6 +10682,302 @@ mod tests {
         assert_eq!(input["agent_id"], "c1");
         assert_eq!(input["stop_hook_active"], true);
         assert_eq!(input["last_assistant_message"], "second");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_subagent_start_hook_opens_the_childs_conversation() {
+        use fake::{Fake, say};
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("start.json");
+        let context = json!({"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"follow the guide"}});
+        let policy = hooked(
+            &dir,
+            json!({"SubagentStart":[{"matcher":"*","hooks":[{"type":"command","command":format!("cat > {input:?}; printf '%s' '{context}'")}]}]}),
+        );
+        let fake = Fake::new(vec![vec![say("done")]]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let prompt = crate::prompt::system_prompt(&[], Vec::new());
+        let identity = prompt.identity.name.clone();
+        let finished = run_child(Child {
+            id: "c1",
+            description: "look around",
+            task: "go",
+            prompt,
+            model: &fake,
+            policy: &policy,
+            tx: &tx,
+            cancel: &Arc::new(AtomicBool::new(false)),
+            transcript: None,
+            children: &Children::default(),
+            steer: None,
+            judge: None,
+            contract: None,
+            history: Vec::new(),
+            workdir: None,
+            fork: None,
+        })
+        .await;
+        assert_eq!(finished.result.unwrap(), "done");
+        let fired: Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+        assert_eq!(fired["hook_event_name"], "SubagentStart");
+        assert_eq!(fired["agent_id"], "c1");
+        assert_eq!(fired["agent_type"], json!(identity));
+        let bodies = fake.bodies.lock().unwrap();
+        let sent = bodies[0].1["input"].as_array().unwrap();
+        let at = sent.len() - 2;
+        assert_eq!(
+            notes(&sent[at..at + 1], "hook_context"),
+            ["<hook_context>\nfollow the guide\n</hook_context>"]
+        );
+        assert_eq!(sent[at + 1]["content"][0]["text"], "go");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_switch_hooks_refuse_a_switch_or_brief_the_next_turn() {
+        use fake::{Fake, say};
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("switch.json");
+        let policy = hooked(
+            &dir,
+            json!({
+                "PreModelSwitch":[{"matcher":"gpt-retired","hooks":[{"type":"command","command":format!("cat > {input:?}; echo retired >&2; exit 2")}]}],
+                "PostModelSwitch":[{"matcher":"gpt-new","hooks":[{"type":"command","command":"cat >/dev/null; echo delegate more"}]}],
+            }),
+        );
+        let fake = Fake::new(vec![vec![say("ok")]]);
+        let (tx_user, rx_user) = mpsc::channel(1);
+        let (tx_control, rx_control) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_with(
+            Arc::new(fake.clone()),
+            "sess".to_string(),
+            SystemPrompt::default(),
+            Arc::new(policy),
+            None,
+            None,
+            rx_user,
+            None,
+            rx_control,
+            tx,
+            Arc::new(Cancel::default()),
+            None,
+            None,
+            None,
+            Limits::default(),
+        ));
+        let switch = |model: &str| Control::Model {
+            model: model.to_string(),
+            effort: "high".to_string(),
+            window: None,
+        };
+        tx_control.send(switch("gpt-retired")).await.unwrap();
+        let mut said = Vec::new();
+        let kept = loop {
+            match rx.recv().await.unwrap() {
+                AgentEvent::ModelKept { model, effort } => break (model, effort),
+                event => said.push(event),
+            }
+        };
+        assert_eq!(kept, ("fake".to_string(), "medium".to_string()));
+        assert!(
+            said.iter()
+                .any(|e| matches!(e, AgentEvent::Error(why) if why.contains("retired"))),
+            "{said:?}"
+        );
+        let fired: Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
+        assert_eq!(fired["hook_event_name"], "PreModelSwitch");
+        assert_eq!(fired["from_model"], "fake");
+        assert_eq!(fired["to_model"], "gpt-retired");
+        assert_eq!(fired["source"], "command");
+        assert_eq!(fired["context_tokens"], 0);
+        assert_eq!(fired["prompt_cache_warm"], false);
+        tx_control.send(switch("gpt-new")).await.unwrap();
+        tx_user.send("hi".into()).await.unwrap();
+        settle(&mut rx).await;
+        let bodies = fake.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].1["model"], "gpt-new");
+        let sent = bodies[0].1["input"].as_array().unwrap();
+        assert_eq!(
+            notes(sent, "hook_context"),
+            ["<hook_context>\ndelegate more\n</hook_context>"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn compaction_hooks_instruct_hear_and_refuse_the_summary() {
+        use fake::{Fake, say};
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let after = dir.join("after.json");
+        let policy = hooked(
+            &dir,
+            json!({
+                "PreCompact":[{"matcher":"manual","hooks":[{"type":"command","command":"cat >/dev/null; echo keep the API names"}]}],
+                "PostCompact":[{"hooks":[{"type":"command","command":format!("cat > {after:?}")}]}],
+            }),
+        );
+        let registry = Registry::new(Vec::new());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let history = vec![
+            compact::user_message("first"),
+            say("one"),
+            compact::user_message("second"),
+            say("two"),
+        ];
+        let fake = Fake::new(vec![vec![say("the summary")]]);
+        let pass = |model, manual| Compaction {
+            model,
+            tools: &[],
+            instructions: "",
+            limits: Limits::default(),
+            tx: &tx,
+            cancel: &cancel,
+            asked: None,
+            plan: None,
+            candidates: None,
+            saved: false,
+            hooks: Some((&policy, &registry)),
+            manual,
+        };
+        let mut compacted = history.clone();
+        let changed = pass(&fake, true)
+            .run(&mut compacted, Trigger::Asked, &mut Sink::Discard)
+            .await
+            .unwrap();
+        assert!(changed);
+        let request = fake.bodies.lock().unwrap()[0].1["input"].to_string();
+        assert!(request.contains("keep the API names"), "{request}");
+        let fired: Value = serde_json::from_slice(&std::fs::read(&after).unwrap()).unwrap();
+        assert_eq!(fired["trigger"], "manual");
+        assert_eq!(fired["compact_summary"], "the summary");
+
+        let policy = hooked(
+            &dir,
+            json!({"PreCompact":[{"hooks":[{"type":"command","command":"cat >/dev/null; echo not now >&2; exit 2"}]}]}),
+        );
+        let pass = |model, manual| Compaction {
+            hooks: Some((&policy, &registry)),
+            ..pass(model, manual)
+        };
+        let fake = Fake::new(Vec::new());
+        let mut kept = history.clone();
+        let changed = pass(&fake, false)
+            .run(&mut kept, Trigger::Size(1_000_000), &mut Sink::Discard)
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(kept, history);
+        assert!(fake.bodies.lock().unwrap().is_empty());
+        let mut said = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            said.push(event);
+        }
+        assert!(
+            said.iter().any(
+                |e| matches!(e, AgentEvent::Info(why) if why.contains("PreCompact hook refused the summary: not now"))
+            ),
+            "{said:?}"
+        );
+        // Refused when the request was too long, the error stands.
+        let error = pass(&fake, false)
+            .run(&mut kept, Trigger::Overflow, &mut Sink::Discard)
+            .await
+            .unwrap_err();
+        assert!(format!("{error}").contains("not now"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn instruction_hooks_hear_each_file_with_its_scope_and_reason() {
+        let dir = tools::temp_dir();
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::write(project.join("CLAUDE.md"), "rules\n@extra.md\n").unwrap();
+        std::fs::write(project.join("extra.md"), "more rules\n").unwrap();
+        std::fs::write(project.join("CLAUDE.local.md"), "mine\n").unwrap();
+        let log = dir.join("log");
+        let policy = hooked(
+            &dir,
+            json!({"InstructionsLoaded":[{"matcher":"session_start|include|changed","hooks":[{"type":"command","command":format!("cat >> {log:?}; echo >> {log:?}")}]}]}),
+        );
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/CLAUDE.md"), "global\n").unwrap();
+        let roots = crate::instructions::Roots {
+            home: Some(home.clone()),
+            codex_home: None,
+            cwd: project.clone(),
+        };
+        let config = crate::config::Config::default();
+        let files = crate::instructions::load(&config, &roots).files;
+        let reload = crate::instructions::Reload::new(config, roots);
+        let registry = Registry::new(Vec::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        instructions_loaded(
+            &policy,
+            &registry,
+            Some(&reload),
+            &files,
+            None,
+            &cancel,
+            &tx,
+        )
+        .await;
+        let changed = ["./CLAUDE.local.md".to_string()];
+        instructions_loaded(
+            &policy,
+            &registry,
+            Some(&reload),
+            &files,
+            Some(&changed),
+            &cancel,
+            &tx,
+        )
+        .await;
+        let fired: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let seen: Vec<(String, &str, &str)> = fired
+            .iter()
+            .map(|input| {
+                let path = Path::new(input["file_path"].as_str().unwrap());
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (
+                    name,
+                    input["memory_type"].as_str().unwrap(),
+                    input["load_reason"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let row = |name: &str, scope, reason| (name.to_string(), scope, reason);
+        assert_eq!(
+            seen,
+            [
+                row("CLAUDE.md", "User", "session_start"),
+                row("CLAUDE.md", "Project", "session_start"),
+                row("extra.md", "Project", "include"),
+                row("CLAUDE.local.md", "Local", "session_start"),
+                row("CLAUDE.local.md", "Local", "changed"),
+            ]
+        );
+        assert!(
+            fired[2]["parent_file_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("project/CLAUDE.md")
+        );
+        assert!(fired[1].get("parent_file_path").is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -13430,8 +13959,10 @@ mod tests {
                 plan: None,
                 candidates: None,
                 saved: false,
+                hooks: None,
+                manual: false,
             };
-            let summarized = pass.summarize(&history).await;
+            let summarized = pass.summarize(&history, None).await;
             assert_eq!(summarized.ok().as_deref(), summary);
             let bodies = model.bodies.lock().unwrap();
             assert_eq!(bodies.len(), sent);
@@ -13464,6 +13995,8 @@ mod tests {
             plan,
             candidates: None,
             saved: false,
+            hooks: None,
+            manual: false,
         };
         let history = vec![compact::user_message("first")];
         let installed = pass.install(&history, compaction());

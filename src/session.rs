@@ -2836,6 +2836,18 @@ A background session can be polled with write_stdin.",
                     effort,
                 }
             }
+            // `set_model` showed the switch as it sent it.
+            AgentEvent::ModelKept { model, effort } => {
+                let mut current = self.model.lock().unwrap_or_else(|e| e.into_inner());
+                current.0 = model;
+                if !effort.is_empty() {
+                    current.1 = effort;
+                }
+                Event::Model {
+                    model: current.0.clone(),
+                    effort: current.1.clone(),
+                }
+            }
             AgentEvent::Fast(on) => {
                 let was = inner.fast.take();
                 let notice = fast_notice(on, was, inner.rate_limits);
