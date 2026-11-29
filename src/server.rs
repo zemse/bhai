@@ -170,6 +170,7 @@ pub(crate) fn router(session: Arc<Session>, token: String) -> Router {
         .route("/fast", post(fast))
         .route("/context", get(context))
         .route("/permissions", get(permissions))
+        .route("/hooks", get(hooks))
         .route("/skills", get(skills))
         .route("/models", get(models))
         .route("/allow", post(allow))
@@ -804,6 +805,14 @@ async fn fast(State(session): State<Arc<Session>>, Json(body): Json<FastBody>) -
 /// The rules in force, as `/permissions` shows them.
 async fn permissions(State(session): State<Arc<Session>>) -> Response {
     Json(json!({ "permissions": session.permissions() })).into_response()
+}
+
+/// The lifecycle hooks in force, as `/hooks` lists them.
+async fn hooks(State(session): State<Arc<Session>>) -> Response {
+    match session.hooks() {
+        Ok(text) => Json(json!({ "hooks": text })).into_response(),
+        Err(e) => error(StatusCode::CONFLICT, &e.to_string()),
+    }
 }
 
 /// The skills the user can name with `/<skill>`, as `/skills` lists them. Where each one
@@ -1728,6 +1737,17 @@ mod tests {
             get_json(&http, format!("{base}/state")).await["model"],
             "test-model"
         );
+    }
+
+    #[tokio::test]
+    async fn hooks_are_listed_over_http() {
+        let (base, _) = start().await;
+        let http = reqwest::Client::new();
+        let listed = get_json(&http, format!("{base}/hooks")).await["hooks"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(listed.starts_with("no hooks: "), "{listed}");
     }
 
     /// A headless run is exactly where nobody can answer a prompt, so it is where a rule

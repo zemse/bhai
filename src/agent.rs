@@ -5005,22 +5005,19 @@ not retry it. Try a different approach, or ask the user."
         cancel,
         conversation,
     };
+    let started = Instant::now();
     let (mut output, ok, brought) = tool.execute_images(&args, live).await;
+    let mut input = json!({"tool_name": name, "tool_input": args, "tool_use_id": call.get("call_id"),
+        "session_id": conversation.map(|c| c.id), "duration_ms": started.elapsed().as_millis() as u64});
     let event = if ok {
+        input["tool_response"] = json!(output);
         crate::hooks::Event::PostToolUse
     } else {
+        input["error"] = json!(output);
+        input["is_interrupt"] = json!(cancel.load(Ordering::Relaxed));
         crate::hooks::Event::PostToolUseFailure
     };
-    let after = client::unless_cancelled(
-        hooks.fire(
-            event,
-            name,
-            json!({"tool_name": name, "tool_input": args, "tool_use_id": call.get("call_id"), "session_id": conversation.map(|c| c.id),
-                "tool_response": output, "error": if ok { None } else { Some(&output) }}),
-        ),
-        cancel,
-    )
-    .await;
+    let after = client::unless_cancelled(hooks.fire(event, name, input), cancel).await;
     for context in before.context.into_iter().chain(
         after
             .as_ref()
@@ -11363,6 +11360,295 @@ mod tests {
                 r#""session_id":"sess""#,
             ]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every input `fired` wrote into `inputs`, one file per handler run.
+    fn fired_into(inputs: &Path) -> Vec<Value> {
+        std::fs::read_dir(inputs)
+            .unwrap()
+            .filter_map(|entry| std::fs::read(entry.unwrap().path()).ok())
+            .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
+            .collect()
+    }
+
+    /// A session driven through every event the runtime fires, each heard by one handler
+    /// that records its input, checked against the fields the Claude Code hooks
+    /// reference documents for that event.
+    #[tokio::test]
+    async fn a_session_fires_every_wired_event_with_the_reference_fields() {
+        use crate::hooks::{Event, WIRED};
+        use fake::{FAIL, Fake, call, say, step};
+
+        let dir = tools::temp_dir();
+        let inputs = dir.join("inputs");
+        std::fs::create_dir_all(&inputs).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "rules\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        // Concurrent handlers each write a file of their own, so no input interleaves.
+        let record = format!("cat > \"$(mktemp {:?})\"", inputs.join("in.XXXXXX"));
+        let deny = json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest",
+            "decision":{"behavior":"deny","message":"not in this test"}}});
+        let hooks: serde_json::Map<String, Value> = WIRED
+            .iter()
+            .map(|event| {
+                let command = match event {
+                    Event::PermissionRequest => format!("{record}; printf '%s' '{deny}'"),
+                    _ => record.clone(),
+                };
+                (
+                    format!("{event:?}"),
+                    json!([{"hooks": [{"type": "command", "command": command}]}]),
+                )
+            })
+            .collect();
+        let policy = Arc::new(hooked(&dir, Value::Object(hooks)));
+
+        let roots = crate::instructions::Roots {
+            home: Some(dir.join("home")),
+            codex_home: None,
+            cwd: dir.clone(),
+        };
+        let config = crate::config::Config::default();
+        let prompt = SystemPrompt {
+            instructions: crate::instructions::load(&config, &roots).files,
+            reload: Some(crate::instructions::Reload::new(config, roots)),
+            ..SystemPrompt::default()
+        };
+        let fake = Fake::new(vec![
+            vec![
+                call("read", json!({"path": dir.join("a.txt")})),
+                call("read", json!({"path": dir.join("missing.txt")})),
+            ],
+            vec![call(
+                "write",
+                json!({"path": dir.join("b.txt"), "content": "b"}),
+            )],
+            vec![call(
+                "update_plan",
+                json!({"plan": [{"step": "look", "status": "completed", "reason": "looked"}]}),
+            )],
+            vec![call(
+                "agent",
+                json!({"description": "look around", "prompt": "go"}),
+            )],
+            vec![call("wait", json!({"timeout_secs": 30}))],
+            vec![say("done")],
+            vec![call(
+                "bash",
+                json!({"command": format!("touch {:?}", dir.join("c.txt"))}),
+            )],
+            vec![say("refused")],
+            vec![say("the summary")],
+            step(FAIL),
+        ])
+        .with_children(vec![vec![say("child done")]]);
+        let delegation = Delegation {
+            identities: vec![Identity::default()],
+            prompt: Arc::new(|identity: &Identity| SystemPrompt {
+                identity: identity.clone(),
+                ..SystemPrompt::default()
+            }),
+            sessions: dir.join("sessions"),
+            cache_root: dir.join("cache"),
+            mailboxes: Default::default(),
+            schedules: None,
+            monitors: None,
+        };
+        let (tx_user, rx_user) = mpsc::channel(1);
+        let (tx_control, rx_control) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ran = tokio::spawn(run_with(
+            Arc::new(fake.clone()),
+            "sess".to_string(),
+            prompt,
+            Arc::clone(&policy),
+            None,
+            None,
+            rx_user,
+            None,
+            rx_control,
+            tx,
+            Arc::new(Cancel::default()),
+            None,
+            Some(delegation),
+            None,
+            Limits::default(),
+        ));
+        tx_user
+            .send(UserInput {
+                text: "use the pdf skill on a.pdf".into(),
+                images: Vec::new(),
+                user_text: Some("/pdf a.pdf".into()),
+            })
+            .await
+            .unwrap();
+        settle(&mut rx).await;
+        // With no judge, auto mode refuses the command outright, which PermissionDenied hears.
+        policy.set_mode(Mode::Auto);
+        tx_user.send("write another".into()).await.unwrap();
+        settle(&mut rx).await;
+        policy.set_mode(Mode::Ask);
+        tx_control
+            .send(Control::Model {
+                model: "gpt-new".to_string(),
+                effort: "high".to_string(),
+                window: None,
+            })
+            .await
+            .unwrap();
+        tx_control.send(Control::Compact(None)).await.unwrap();
+        settle(&mut rx).await;
+        tx_user.send("fail now".into()).await.unwrap();
+        settle(&mut rx).await;
+        let (done, ended) = oneshot::channel();
+        tx_control.send(Control::End(done)).await.unwrap();
+        ended.await.unwrap();
+        ran.await.unwrap();
+
+        let fired = fired_into(&inputs);
+        let of = |event: Event| -> Vec<&Value> {
+            fired
+                .iter()
+                .filter(|input| input["hook_event_name"] == json!(event))
+                .collect()
+        };
+        for event in WIRED {
+            assert!(!of(*event).is_empty(), "{event:?} never fired");
+        }
+        // What every handler is told, and what each event adds, as the reference names them.
+        let common = ["session_id", "cwd", "hook_event_name", "permission_mode"];
+        let specific: &[(Event, &[&str])] = &[
+            (Event::SessionStart, &["source", "model"]),
+            (Event::SessionEnd, &["reason"]),
+            (Event::UserPromptSubmit, &["prompt"]),
+            (
+                Event::UserPromptExpansion,
+                &["expansion_type", "command_name", "command_args", "prompt"],
+            ),
+            (
+                Event::PreToolUse,
+                &["tool_name", "tool_input", "tool_use_id"],
+            ),
+            (
+                Event::PermissionRequest,
+                &["tool_name", "tool_input", "permission_suggestions"],
+            ),
+            (
+                Event::PermissionDenied,
+                &["tool_name", "tool_input", "tool_use_id", "reason"],
+            ),
+            (
+                Event::PostToolUse,
+                &[
+                    "tool_name",
+                    "tool_input",
+                    "tool_use_id",
+                    "tool_response",
+                    "duration_ms",
+                ],
+            ),
+            (
+                Event::PostToolUseFailure,
+                &[
+                    "tool_name",
+                    "tool_input",
+                    "tool_use_id",
+                    "error",
+                    "is_interrupt",
+                    "duration_ms",
+                ],
+            ),
+            (Event::PostToolBatch, &["tool_calls"]),
+            (Event::Stop, &["stop_hook_active", "last_assistant_message"]),
+            (
+                Event::StopFailure,
+                &["error", "error_details", "last_assistant_message"],
+            ),
+            (Event::SubagentStart, &["agent_id", "agent_type"]),
+            (
+                Event::SubagentStop,
+                &[
+                    "agent_id",
+                    "agent_type",
+                    "stop_hook_active",
+                    "last_assistant_message",
+                ],
+            ),
+            (Event::TaskCreated, &["task_id", "task_subject"]),
+            (Event::TaskCompleted, &["task_id", "task_subject"]),
+            (
+                Event::InstructionsLoaded,
+                &["file_path", "memory_type", "load_reason"],
+            ),
+            (Event::PreCompact, &["trigger", "custom_instructions"]),
+            (Event::PostCompact, &["trigger", "compact_summary"]),
+            (
+                Event::PreModelSwitch,
+                &[
+                    "from_model",
+                    "to_model",
+                    "requested_model",
+                    "source",
+                    "context_tokens",
+                ],
+            ),
+            (
+                Event::PostModelSwitch,
+                &[
+                    "from_model",
+                    "to_model",
+                    "requested_model",
+                    "source",
+                    "context_tokens",
+                ],
+            ),
+        ];
+        assert_eq!(
+            specific.iter().map(|(event, _)| *event).collect::<Vec<_>>(),
+            WIRED,
+            "every wired event has its fields checked"
+        );
+        for (event, fields) in specific {
+            for input in of(*event) {
+                for field in common.iter().chain(fields.iter()) {
+                    assert!(
+                        input.get(*field).is_some(),
+                        "{event:?} lacks {field}: {input}"
+                    );
+                }
+                assert_eq!(input["session_id"], "sess", "{input}");
+                assert_eq!(input["cwd"], json!(dir), "{input}");
+            }
+        }
+        // Each tool result goes where the reference puts it, and nowhere else.
+        assert!(
+            of(Event::PostToolUse)
+                .iter()
+                .all(|i| i.get("error").is_none())
+        );
+        assert!(
+            of(Event::PostToolUseFailure)
+                .iter()
+                .all(|i| i.get("tool_response").is_none() && i["is_interrupt"] == false)
+        );
+        let batch = &of(Event::PostToolBatch)[0]["tool_calls"][0];
+        for field in ["tool_name", "tool_input", "tool_use_id", "tool_response"] {
+            assert!(
+                batch.get(field).is_some(),
+                "batch call lacks {field}: {batch}"
+            );
+        }
+        assert_eq!(
+            of(Event::SubagentStart)[0]["agent_id"],
+            of(Event::SubagentStop)[0]["agent_id"]
+        );
+        assert_eq!(of(Event::PermissionDenied)[0]["permission_mode"], "auto");
+        assert_eq!(of(Event::PreCompact)[0]["trigger"], "manual");
+        assert_eq!(of(Event::PostModelSwitch)[0]["to_model"], "gpt-new");
+        assert_eq!(of(Event::SessionEnd)[0]["reason"], "other");
+        assert!(!dir.join("b.txt").exists() && !dir.join("c.txt").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

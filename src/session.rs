@@ -2389,6 +2389,16 @@ A background session can be polled with write_stdin.",
         Ok(notice)
     }
 
+    /// The lifecycle hooks in force and where they come from, for `/hooks`.
+    pub fn hooks(&self) -> anyhow::Result<String> {
+        if self.link().is_some() {
+            anyhow::bail!("/hooks lists the hooks where the session runs, not from attach");
+        }
+        let (home, cwd, trusted) = self.policy.hook_roots();
+        let listed = crate::hooks::describe(home, cwd, trusted);
+        Ok(crate::redact::apply(&listed).into_owned())
+    }
+
     /// Copy Claude Code's hooks into bhai's hook file, for `/hooks import [project]`.
     /// Never done unasked: those settings are another tool's executable configuration.
     pub fn import_hooks(&self, project: bool) -> anyhow::Result<String> {

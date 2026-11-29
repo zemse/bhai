@@ -90,8 +90,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "hooks",
-        args: " import [project]",
-        help: "copy Claude Code's hooks into bhai's hook file",
+        args: " [import [project]]",
+        help: "list the lifecycle hooks in force, or copy Claude Code's into bhai's file",
     },
     Command {
         name: "trust",

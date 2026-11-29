@@ -47,7 +47,7 @@ const WHEEL_LINES: usize = 3;
 /// A row past the edge is a line, so a small overshoot creeps and a big one travels.
 const EDGE_LINES: isize = 5;
 
-/// What bare `/hooks` prints.
+/// What `/hooks` prints after the hooks in force, and alone for anything it does not take.
 const HOOKS_USAGE: &str = "/hooks import copies the hooks in ~/.claude/settings.json into \
 ~/.config/bhai/hooks.json.
   /hooks import project   .claude/settings.json and settings.local.json into .bhai/hooks.json
@@ -2394,6 +2394,10 @@ impl App {
         if message == "/hooks" || message.starts_with("/hooks ") {
             self.follow = true;
             let result = match message.split_whitespace().collect::<Vec<_>>()[1..] {
+                [] => self
+                    .session
+                    .hooks()
+                    .map(|listed| format!("{listed}\n\n{HOOKS_USAGE}")),
                 ["import"] => self.session.import_hooks(false),
                 ["import", "project"] => self.session.import_hooks(true),
                 _ => Ok(HOOKS_USAGE.to_string()),

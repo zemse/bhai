@@ -183,6 +183,48 @@ impl Handler {
         }
     }
 
+    /// One line saying what the handler runs and how, for `/hooks`.
+    fn summary(&self) -> String {
+        let mut line = match self {
+            Self::Command {
+                command,
+                background,
+                ..
+            } => {
+                let mode = if *background { " async" } else { "" };
+                format!("command{mode} `{}`", clipped(command, 60))
+            }
+            Self::Http { url, .. } => format!("http {url}"),
+            Self::McpTool { server, tool, .. } => format!("mcp_tool mcp__{server}__{tool}"),
+            Self::Prompt {
+                prompt,
+                continue_on_block,
+                ..
+            } => {
+                let carry = if *continue_on_block {
+                    " continueOnBlock"
+                } else {
+                    ""
+                };
+                format!("prompt{carry} `{}`", clipped(prompt, 60))
+            }
+            Self::Agent { prompt, .. } => format!("agent `{}`", clipped(prompt, 60)),
+        };
+        if let Self::Prompt {
+            model: Some(model), ..
+        }
+        | Self::Agent {
+            model: Some(model), ..
+        } = self
+        {
+            line.push_str(&format!(" on {model}"));
+        }
+        if let Some(secs) = self.configured() {
+            line.push_str(&format!(", {secs}s timeout"));
+        }
+        line
+    }
+
     /// SessionEnd holds up the exit, so as in Claude Code it gets 1.5 seconds unless the
     /// handler asks for more, and never more than 60. PreModelSwitch holds up `/model`.
     fn timeout(&self, event: Event) -> Duration {
@@ -969,6 +1011,90 @@ pub fn import(home: &Path, cwd: &Path, project: bool) -> Result<String> {
     Ok(report)
 }
 
+/// The hooks in force and the files they come from, for `/hooks`: what each handler
+/// runs on, and why a file's hooks do not run, read as [`Hooks::load`] reads them.
+pub fn describe(home: Option<&Path>, cwd: &Path, trusted: bool) -> String {
+    let mut files = Vec::new();
+    if let Some(home) = home {
+        files.push((home.join(".config/bhai/hooks.json"), true));
+    }
+    files.push((cwd.join(PROJECT), trusted));
+    let mut out = Vec::new();
+    for (path, honoured) in files {
+        let shown = path.display();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                out.push(format!("{shown}: {error}"));
+                continue;
+            }
+        };
+        if !honoured {
+            out.push(format!(
+                "{shown}: held back until /trust covers the project"
+            ));
+            continue;
+        }
+        let parsed = match bytes.len() as u64 > OUTPUT_LIMIT {
+            true => Err(anyhow::anyhow!("hook file exceeds 64 KiB")),
+            false => serde_json::from_slice::<Settings>(&bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(checked),
+        };
+        let settings = match parsed {
+            Ok(settings) => settings,
+            Err(error) => {
+                out.push(format!("{shown}: {error:#}, so none of its hooks run"));
+                continue;
+            }
+        };
+        let raw: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        out.push(shown.to_string());
+        if settings.hooks.values().all(Vec::is_empty) {
+            out.push("  no hooks".into());
+        }
+        for (event, groups) in &settings.hooks {
+            for (at, group) in groups.iter().enumerate() {
+                let matcher = raw["hooks"][format!("{event:?}")][at]["matcher"]
+                    .as_str()
+                    .filter(|m| takes_matcher(*event) && !m.is_empty() && *m != "*");
+                let head = match matcher {
+                    Some(matcher) => format!("{event:?} {matcher}"),
+                    None => format!("{event:?}"),
+                };
+                let unfired = match wired(*event) {
+                    true => "",
+                    false => " (bhai does not fire it yet)",
+                };
+                for handler in &group.hooks {
+                    out.push(format!("  {head}: {}{unfired}", handler.summary()));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        let user = home.map_or_else(
+            || "~/.config/bhai/hooks.json".to_string(),
+            |home| home.join(".config/bhai/hooks.json").display().to_string(),
+        );
+        out.push(format!(
+            "no hooks: neither {user} nor {} exists",
+            cwd.join(PROJECT).display()
+        ));
+    }
+    out.join("\n")
+}
+
+/// `text` cut to `limit` characters on one line.
+fn clipped(text: &str, limit: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.chars().count() > limit {
+        true => format!("{}...", line.chars().take(limit).collect::<String>()),
+        false => line,
+    }
+}
+
 /// Whether `path` resolves to somewhere under `dir`.
 fn inside(path: &Path, dir: &Path) -> bool {
     match (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
@@ -1188,31 +1314,32 @@ fn substitute(template: &Value, input: &Value) -> Value {
 }
 
 /// The events the runtime fires. The rest load, with a notice, and never run.
+pub const WIRED: &[Event] = &[
+    Event::SessionStart,
+    Event::SessionEnd,
+    Event::UserPromptSubmit,
+    Event::UserPromptExpansion,
+    Event::PreToolUse,
+    Event::PermissionRequest,
+    Event::PermissionDenied,
+    Event::PostToolUse,
+    Event::PostToolUseFailure,
+    Event::PostToolBatch,
+    Event::Stop,
+    Event::StopFailure,
+    Event::SubagentStart,
+    Event::SubagentStop,
+    Event::TaskCreated,
+    Event::TaskCompleted,
+    Event::InstructionsLoaded,
+    Event::PreCompact,
+    Event::PostCompact,
+    Event::PreModelSwitch,
+    Event::PostModelSwitch,
+];
+
 fn wired(event: Event) -> bool {
-    matches!(
-        event,
-        Event::SessionStart
-            | Event::SessionEnd
-            | Event::UserPromptSubmit
-            | Event::UserPromptExpansion
-            | Event::PreToolUse
-            | Event::PermissionRequest
-            | Event::PermissionDenied
-            | Event::PostToolUse
-            | Event::PostToolUseFailure
-            | Event::PostToolBatch
-            | Event::Stop
-            | Event::StopFailure
-            | Event::SubagentStart
-            | Event::SubagentStop
-            | Event::TaskCreated
-            | Event::TaskCompleted
-            | Event::InstructionsLoaded
-            | Event::PreCompact
-            | Event::PostCompact
-            | Event::PreModelSwitch
-            | Event::PostModelSwitch
-    )
+    WIRED.contains(&event)
 }
 
 /// Claude Code ignores the matcher of the other events, so a group with one still runs.
@@ -2287,6 +2414,55 @@ command: \"cat >/dev/null; echo unfinished >&2; exit 2\"\n---\nCheck things.\n";
         // Untrusted, the imported project file is still not read.
         let (engine, _) = Hooks::load(None, &repo, false).await;
         assert!(engine.settings.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_listing_says_what_runs_where_and_what_is_held_back() {
+        let dir = crate::tools::temp_dir();
+        let (home, repo) = (dir.join("home"), dir.join("repo"));
+        std::fs::create_dir_all(home.join(".config/bhai")).unwrap();
+        std::fs::create_dir_all(repo.join(".bhai")).unwrap();
+        let listed = describe(Some(&home), &repo, false);
+        assert!(listed.starts_with("no hooks: neither "), "{listed}");
+        let user = json!({"hooks": {
+            "PreToolUse": [{"matcher": "bash|write", "hooks": [
+                {"type": "command", "command": "check.sh\n  --strict", "timeout": 5},
+                {"type": "command", "command": "log.sh", "async": true},
+            ]}],
+            "Stop": [{"matcher": "ignored", "hooks": [
+                {"type": "prompt", "prompt": "are the tests green?", "model": "small"},
+            ]}],
+            "Notification": [{"hooks": [{"type": "http", "url": "https://example.com/n"}]}],
+        }});
+        std::fs::write(
+            home.join(".config/bhai/hooks.json"),
+            serde_json::to_vec(&user).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(repo.join(PROJECT), "{\"hooks\": {\"Stop\": []}}").unwrap();
+        let listed = describe(Some(&home), &repo, false);
+        let lines: Vec<&str> = listed.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "  PreToolUse bash|write: command `check.sh --strict`, 5s timeout",
+                "  PreToolUse bash|write: command async `log.sh`",
+                "  Notification: http https://example.com/n (bhai does not fire it yet)",
+                "  Stop: prompt `are the tests green?` on small",
+                &format!(
+                    "{}: held back until /trust covers the project",
+                    repo.join(PROJECT).display()
+                ),
+            ]
+        );
+        std::fs::write(
+            repo.join(PROJECT),
+            "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"agent\"}]}]}}",
+        )
+        .unwrap();
+        let listed = describe(Some(&home), &repo, true);
+        assert!(listed.ends_with(", so none of its hooks run"), "{listed}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
