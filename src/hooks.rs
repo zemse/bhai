@@ -1,10 +1,13 @@
 //! Lifecycle hook configuration and bounded command, HTTP, MCP tool, prompt and agent
 //! handlers.
 
-use std::collections::BTreeMap;
+#[path = "hooks/pattern.rs"]
+mod pattern;
+
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -69,17 +72,60 @@ struct Settings {
 #[serde(deny_unknown_fields)]
 struct Group {
     #[serde(default)]
-    matcher: String,
+    matcher: Matcher,
     hooks: Vec<Handler>,
 }
 
-#[derive(Debug, Deserialize)]
+/// A group's `matcher`, read as Claude Code reads it: empty or `*` matches everything,
+/// letters, digits, `_` and `|` name exact alternatives, and anything else is a regular
+/// expression found anywhere in the name.
+#[derive(Debug, Default, Deserialize)]
+#[serde(try_from = "String")]
+enum Matcher {
+    #[default]
+    All,
+    Names(Vec<String>),
+    Pattern(pattern::Pattern),
+}
+
+impl TryFrom<String> for Matcher {
+    type Error = anyhow::Error;
+
+    fn try_from(text: String) -> Result<Self> {
+        if text.is_empty() || text == "*" {
+            return Ok(Self::All);
+        }
+        if text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '|')
+        {
+            return Ok(Self::Names(text.split('|').map(str::to_string).collect()));
+        }
+        pattern::Pattern::parse(&text).map(Self::Pattern)
+    }
+}
+
+impl Matcher {
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Names(names) => names.iter().any(|n| n == name),
+            Self::Pattern(pattern) => pattern.found(name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Handler {
     Command {
         command: String,
         #[serde(default)]
         timeout: Option<u64>,
+        /// Run in the background: nothing waits for it or takes its decision, and the
+        /// context it gives reaches the model with the next prompt.
+        #[serde(default, rename = "async")]
+        background: bool,
     },
     Http {
         url: String,
@@ -125,6 +171,16 @@ impl Handler {
         | Self::Prompt { timeout, .. }
         | Self::Agent { timeout, .. }) = self;
         *timeout
+    }
+
+    /// What makes two handlers the same one, as Claude Code deduplicates them: a command
+    /// by its text, an HTTP hook by its URL, the rest by everything they say.
+    fn key(&self) -> String {
+        match self {
+            Self::Command { command, .. } => format!("command {command}"),
+            Self::Http { url, .. } => format!("http {url}"),
+            other => format!("{other:?}"),
+        }
     }
 
     /// SessionEnd holds up the exit, so as in Claude Code it gets 1.5 seconds unless the
@@ -194,6 +250,55 @@ pub struct Scope {
     pub agent_transcript_path: Option<PathBuf>,
     /// What prompt, agent and MCP tool handlers run on; without it they run nowhere.
     pub runtime: Option<Backends>,
+    /// What async handlers left for the next prompt, shared with the session's children.
+    pub pending: Pending,
+    /// Handlers in force only here: the ones a subagent's own definition brings.
+    pub scoped: Scoped,
+}
+
+/// Context for the model and notices for the user from async handlers that have ended.
+#[derive(Clone, Default)]
+pub struct Pending(Arc<Mutex<(Vec<String>, Vec<String>)>>);
+
+impl Pending {
+    fn push(&self, outcome: Outcome) {
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pending.0.extend(outcome.context);
+        pending.1.extend(outcome.notices);
+    }
+
+    fn is_empty(&self) -> bool {
+        let pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pending.0.is_empty() && pending.1.is_empty()
+    }
+
+    fn take(&self, outcome: &mut Outcome) {
+        let (context, notices) =
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        outcome.context.extend(context);
+        outcome.notices.extend(notices);
+    }
+}
+
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pending")
+    }
+}
+
+impl PartialEq for Pending {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Scoped(Vec<Arc<Settings>>);
+
+impl PartialEq for Scoped {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
 }
 
 /// The session's model, permissions and MCP servers, as the handlers that need them see
@@ -264,6 +369,59 @@ impl Scope {
             agent_type: Some(identity.to_string()),
             agent_transcript_path: transcript.map(Path::to_path_buf),
             ..self.clone()
+        }
+    }
+
+    /// This scope with the hooks in the frontmatter of the agent file at `path`, which run
+    /// only inside that agent, its `Stop` as `SubagentStop` as in Claude Code. They are
+    /// read only from `~/.config/bhai/agents`, which the agent cannot change without
+    /// asking; a block anywhere else is executable configuration nothing vouches for.
+    pub async fn with_agent_hooks(
+        mut self,
+        path: Option<&Path>,
+        home: Option<&Path>,
+    ) -> (Self, Option<String>) {
+        let Some(path) = path else {
+            return (self, None);
+        };
+        let Ok(text) = tokio::fs::read_to_string(path).await else {
+            return (self, None);
+        };
+        let Some(tree) = crate::frontmatter::split(&text)
+            .and_then(|(front, _)| crate::frontmatter::tree(&front, "hooks"))
+        else {
+            return (self, None);
+        };
+        let shown = path.display();
+        if !home.is_some_and(|home| inside(path, &home.join(".config/bhai/agents"))) {
+            let notice = format!(
+                "hooks in {shown} are ignored: agent hooks are read only from ~/.config/bhai/agents"
+            );
+            return (self, Some(notice));
+        }
+        let Value::Object(mut hooks) = tree else {
+            return (
+                self,
+                Some(format!("hooks in {shown} must map events to groups")),
+            );
+        };
+        if let Some(stop) = hooks.remove("Stop") {
+            match (hooks.get_mut("SubagentStop"), stop) {
+                (Some(Value::Array(groups)), Value::Array(more)) => groups.extend(more),
+                (_, stop) => {
+                    hooks.insert("SubagentStop".into(), stop);
+                }
+            }
+        }
+        match serde_json::from_value(json!({ "hooks": hooks }))
+            .map_err(anyhow::Error::from)
+            .and_then(checked)
+        {
+            Ok(settings) => {
+                self.scoped.0.push(Arc::new(settings));
+                (self, None)
+            }
+            Err(error) => (self, Some(format!("hooks in {shown}: {error:#}"))),
         }
     }
 
@@ -389,8 +547,18 @@ impl Hooks {
     }
 
     /// Whether any handler is configured for `event`, so a caller can skip building input.
+    /// A UserPromptSubmit also carries what async handlers left.
     pub fn any(&self, event: Event) -> bool {
-        !handling() && self.settings.iter().any(|s| s.hooks.contains_key(&event))
+        if handling() {
+            return false;
+        }
+        let scoped = SCOPE
+            .try_with(|scope| {
+                (event == Event::UserPromptSubmit && !scope.pending.is_empty())
+                    || scope.scoped.0.iter().any(|s| s.hooks.contains_key(&event))
+            })
+            .unwrap_or(false);
+        scoped || self.settings.iter().any(|s| s.hooks.contains_key(&event))
     }
 
     async fn read(path: &Path) -> Result<Option<Settings>> {
@@ -400,19 +568,11 @@ impl Hooks {
             Err(error) => return Err(error.into()),
         };
         let bytes = bounded(file).await?;
-        let settings: Settings = serde_json::from_slice(&bytes)?;
-        for (event, groups) in &settings.hooks {
-            for group in groups {
-                validate_matcher(&group.matcher)?;
-                for handler in &group.hooks {
-                    handler.validate(*event)?;
-                }
-            }
-        }
-        Ok(Some(settings))
+        checked(serde_json::from_slice(&bytes)?).map(Some)
     }
 
-    /// Run matching handlers in configuration order with a deadline on each handler.
+    /// Run the matching handlers at once, each with its own deadline, and take what they
+    /// answer in configuration order. A handler configured twice runs once.
     pub fn fire<'a>(
         &'a self,
         event: Event,
@@ -435,77 +595,101 @@ impl Hooks {
             }
             let scope = Scope::current();
             scope.fill(object);
-            let runtime = scope.runtime.map(|backends| backends.0);
-            let mut groups: Vec<&Group> = Vec::new();
-            for settings in &self.settings {
-                if let Some(found) = settings.hooks.get(&event) {
-                    groups.extend(found);
-                }
+            if event == Event::UserPromptSubmit {
+                scope.pending.take(&mut outcome);
             }
-            for group in groups {
-                if takes_matcher(event) && !matches(&group.matcher, matcher) {
-                    continue;
-                }
-                for handler in &group.hooks {
-                    let deadline = handler.timeout(event);
-                    if matches!(handler, Handler::Prompt { .. } | Handler::Agent { .. }) {
-                        let judged =
-                            HANDLING.scope((), judge(runtime.as_deref(), handler, event, &input));
-                        match tokio::time::timeout(deadline, judged).await {
-                            Ok(Ok(Some(verdict))) => verdict.apply(event, &mut outcome),
-                            Ok(Ok(None)) => {}
-                            Ok(Err(error)) => {
-                                outcome.notices.push(format!("hook failed: {error:#}"))
-                            }
-                            Err(_) => outcome.notices.push("hook timed out".into()),
+            let runtime = scope.runtime.as_ref().map(|backends| &*backends.0);
+            let mut seen = HashSet::new();
+            let (background, handlers): (Vec<&Handler>, Vec<&Handler>) = self
+                .settings
+                .iter()
+                .chain(scope.scoped.0.iter().map(|settings| &**settings))
+                .filter_map(|settings| settings.hooks.get(&event))
+                .flatten()
+                .filter(|group| !takes_matcher(event) || group.matcher.matches(matcher))
+                .flat_map(|group| &group.hooks)
+                .filter(|handler| seen.insert(handler.key()))
+                .partition(|handler| {
+                    matches!(
+                        handler,
+                        Handler::Command {
+                            background: true,
+                            ..
                         }
-                        continue;
-                    }
-                    let run = HANDLING.scope((), self.run(runtime.as_deref(), handler, &input));
-                    let result = tokio::time::timeout(deadline, run).await;
-                    match result {
-                        Ok(Ok((code, stdout, stderr))) => {
-                            if code == 2 {
-                                if blocks(event) {
-                                    outcome.blocked = Some(if stderr.trim().is_empty() {
-                                        "Blocked by a lifecycle hook".into()
-                                    } else {
-                                        stderr.trim().to_string()
-                                    });
-                                } else {
-                                    outcome.notices.push(stderr);
-                                }
-                            } else if code != 0 {
-                                outcome
-                                    .notices
-                                    .push(format!("hook exited with {code}: {}", stderr.trim()));
-                            } else if !stdout.trim().is_empty() {
-                                match serde_json::from_str::<Value>(&stdout) {
-                                    Ok(value) if value.is_object() || !plain(event) => {
-                                        apply(event, &value, &mut outcome)
-                                    }
-                                    _ if plain(event) => {
-                                        outcome.context.push(stdout.trim().to_string())
-                                    }
-                                    Ok(_) => {}
-                                    Err(error) => {
-                                        outcome.notices.push(format!("invalid hook JSON: {error}"))
-                                    }
-                                }
-                            }
-                        }
-                        Ok(Err(error)) => outcome.notices.push(format!("hook failed: {error:#}")),
-                        // A switch nobody answered for is not taken, as in Claude Code.
-                        Err(_) if event == Event::PreModelSwitch => {
-                            outcome.blocked = Some("a PreModelSwitch hook timed out".into());
-                            outcome.notices.push("hook timed out".into());
-                        }
-                        Err(_) => outcome.notices.push("hook timed out".into()),
-                    }
-                }
+                    )
+                });
+            for handler in background {
+                self.detach(handler, event, &input, &scope.pending);
+            }
+            let runs = handlers
+                .iter()
+                .map(|handler| self.one(runtime, handler, event, &input));
+            for done in futures_util::future::join_all(runs).await {
+                done.apply(event, &mut outcome);
             }
             outcome
         })
+    }
+
+    /// One handler run to its end or its deadline.
+    async fn one(
+        &self,
+        runtime: Option<&dyn Runtime>,
+        handler: &Handler,
+        event: Event,
+        input: &Value,
+    ) -> Done {
+        let deadline = handler.timeout(event);
+        if matches!(handler, Handler::Prompt { .. } | Handler::Agent { .. }) {
+            let judged = HANDLING.scope((), judge(runtime, handler, event, input));
+            return match tokio::time::timeout(deadline, judged).await {
+                Ok(Ok(verdict)) => Done::Judged(verdict),
+                Ok(Err(error)) => Done::Failed(error),
+                Err(_) => Done::TimedOut,
+            };
+        }
+        let run = HANDLING.scope((), self.run(runtime, handler, input));
+        match tokio::time::timeout(deadline, run).await {
+            Ok(Ok((code, stdout, stderr))) => Done::Ran(code, stdout, stderr),
+            Ok(Err(error)) => Done::Failed(error),
+            Err(_) => Done::TimedOut,
+        }
+    }
+
+    /// Start an async command and leave what it says for the next prompt.
+    fn detach(&self, handler: &Handler, event: Event, input: &Value, pending: &Pending) {
+        let Handler::Command { command, .. } = handler else {
+            return;
+        };
+        let deadline = handler.timeout(event);
+        let (cwd, command, input) = (self.cwd.clone(), command.clone(), input.clone());
+        let pending = pending.clone();
+        tokio::spawn(HANDLING.scope((), async move {
+            let run = tokio::time::timeout(deadline, shell(&cwd, &command, &input)).await;
+            let mut found = Outcome::default();
+            match run {
+                Ok(Ok((0, stdout, _))) => {
+                    if let Ok(value) = serde_json::from_str::<Value>(&stdout)
+                        && value.is_object()
+                    {
+                        // Only what it says to the model counts; its decisions came too late.
+                        let mut said = Outcome::default();
+                        apply(event, &value, &mut said);
+                        found.context = said.context;
+                        found.notices = said.notices;
+                        if let Some(message) = value.get("systemMessage").and_then(Value::as_str) {
+                            found.context.push(message.to_string());
+                        }
+                    }
+                }
+                Ok(Ok((code, _, stderr))) => found
+                    .notices
+                    .push(format!("async hook exited with {code}: {}", stderr.trim())),
+                Ok(Err(error)) => found.notices.push(format!("async hook failed: {error:#}")),
+                Err(_) => found.notices.push("async hook timed out".into()),
+            }
+            pending.push(found);
+        }));
     }
 
     async fn run(
@@ -537,51 +721,7 @@ impl Hooks {
             Handler::Prompt { .. } | Handler::Agent { .. } => {
                 bail!("prompt and agent hooks answer with a verdict")
             }
-            Handler::Command { command, .. } => {
-                let mut process = tokio::process::Command::new("/bin/bash");
-                crate::childenv::scrub(&mut process);
-                let configured = crate::childenv::configured();
-                configured.apply(&mut process);
-                configured.apply_path(&mut process);
-                crate::childenv::non_interactive(&mut process);
-                process
-                    .args(["-c", command])
-                    .current_dir(&self.cwd)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .env("BHAI_PROJECT_DIR", &self.cwd)
-                    .env("CLAUDE_PROJECT_DIR", &self.cwd);
-                #[cfg(unix)]
-                process.process_group(0);
-                let mut child = process.spawn().context("starting hook command")?;
-                #[cfg(unix)]
-                let _group = ProcessGroup(child.id().context("hook process id unavailable")?);
-                let mut stdin = child.stdin.take().context("hook stdin unavailable")?;
-                let stdout = child.stdout.take().context("hook stdout unavailable")?;
-                let stderr = child.stderr.take().context("hook stderr unavailable")?;
-                let bytes = serde_json::to_vec(input)?;
-                let write = async move {
-                    let result = async {
-                        stdin.write_all(&bytes).await?;
-                        stdin.shutdown().await
-                    }
-                    .await;
-                    match result {
-                        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                        other => other,
-                    }
-                };
-                let ((), stdout, stderr) =
-                    tokio::try_join!(write, bounded(stdout), bounded(stderr))?;
-                let status = child.wait().await?;
-                Ok((
-                    status.code().unwrap_or(1),
-                    String::from_utf8(stdout)?,
-                    String::from_utf8(stderr)?,
-                ))
-            }
+            Handler::Command { command, .. } => shell(&self.cwd, command, input).await,
             Handler::Http { url, headers, .. } => {
                 let client = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
@@ -604,6 +744,234 @@ impl Hooks {
                 Ok((0, String::from_utf8(bytes)?, String::new()))
             }
         }
+    }
+}
+
+/// How one handler ended, kept until every handler has, so they apply in order.
+enum Done {
+    Ran(i32, String, String),
+    Judged(Option<Verdict>),
+    Failed(anyhow::Error),
+    TimedOut,
+}
+
+impl Done {
+    fn apply(self, event: Event, outcome: &mut Outcome) {
+        match self {
+            Self::Judged(Some(verdict)) => verdict.apply(event, outcome),
+            Self::Judged(None) => {}
+            Self::Ran(2, _, stderr) if blocks(event) => {
+                outcome.blocked = Some(if stderr.trim().is_empty() {
+                    "Blocked by a lifecycle hook".into()
+                } else {
+                    stderr.trim().to_string()
+                });
+            }
+            Self::Ran(2, _, stderr) => outcome.notices.push(stderr),
+            Self::Ran(code, _, stderr) if code != 0 => outcome
+                .notices
+                .push(format!("hook exited with {code}: {}", stderr.trim())),
+            Self::Ran(_, stdout, _) if stdout.trim().is_empty() => {}
+            Self::Ran(_, stdout, _) => match serde_json::from_str::<Value>(&stdout) {
+                Ok(value) if value.is_object() || !plain(event) => apply(event, &value, outcome),
+                _ if plain(event) => outcome.context.push(stdout.trim().to_string()),
+                Ok(_) => {}
+                Err(error) => outcome.notices.push(format!("invalid hook JSON: {error}")),
+            },
+            Self::Failed(error) => outcome.notices.push(format!("hook failed: {error:#}")),
+            // A switch nobody answered for is not taken, as in Claude Code.
+            Self::TimedOut if event == Event::PreModelSwitch => {
+                outcome.blocked = Some("a PreModelSwitch hook timed out".into());
+                outcome.notices.push("hook timed out".into());
+            }
+            Self::TimedOut => outcome.notices.push("hook timed out".into()),
+        }
+    }
+}
+
+/// `command` under bash in `cwd`, given `input` on stdin: its exit code, stdout and stderr.
+async fn shell(cwd: &Path, command: &str, input: &Value) -> Result<(i32, String, String)> {
+    let mut process = tokio::process::Command::new("/bin/bash");
+    crate::childenv::scrub(&mut process);
+    let configured = crate::childenv::configured();
+    configured.apply(&mut process);
+    configured.apply_path(&mut process);
+    crate::childenv::non_interactive(&mut process);
+    process
+        .args(["-c", command])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("BHAI_PROJECT_DIR", cwd)
+        .env("CLAUDE_PROJECT_DIR", cwd);
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = process.spawn().context("starting hook command")?;
+    #[cfg(unix)]
+    let _group = ProcessGroup(child.id().context("hook process id unavailable")?);
+    let mut stdin = child.stdin.take().context("hook stdin unavailable")?;
+    let stdout = child.stdout.take().context("hook stdout unavailable")?;
+    let stderr = child.stderr.take().context("hook stderr unavailable")?;
+    let bytes = serde_json::to_vec(input)?;
+    let write = async move {
+        let result = async {
+            stdin.write_all(&bytes).await?;
+            stdin.shutdown().await
+        }
+        .await;
+        match result {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            other => other,
+        }
+    };
+    let ((), stdout, stderr) = tokio::try_join!(write, bounded(stdout), bounded(stderr))?;
+    let status = child.wait().await?;
+    Ok((
+        status.code().unwrap_or(1),
+        String::from_utf8(stdout)?,
+        String::from_utf8(stderr)?,
+    ))
+}
+
+/// `settings` once every handler is one its event takes.
+fn checked(settings: Settings) -> Result<Settings> {
+    for (event, groups) in &settings.hooks {
+        for group in groups {
+            for handler in &group.hooks {
+                handler.validate(*event)?;
+            }
+        }
+    }
+    Ok(settings)
+}
+
+/// Copy the hooks in Claude Code's settings into bhai's own file, for `/hooks import`:
+/// `~/.claude/settings.json` into `~/.config/bhai/hooks.json`, or with `project` the
+/// project's `.claude/settings.json` and `settings.local.json` into [`PROJECT`]. Only ever
+/// on the user's word, since what it copies runs as commands.
+pub fn import(home: &Path, cwd: &Path, project: bool) -> Result<String> {
+    let (sources, target) = match project {
+        true => (
+            vec![
+                cwd.join(".claude/settings.json"),
+                cwd.join(".claude/settings.local.json"),
+            ],
+            cwd.join(PROJECT),
+        ),
+        false => (
+            vec![home.join(".claude/settings.json")],
+            home.join(".config/bhai/hooks.json"),
+        ),
+    };
+    let mut file = match std::fs::read(&target) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .with_context(|| format!("reading {}", target.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", target.display())),
+    };
+    let Some(object) = file.as_object_mut() else {
+        bail!("{} is not a JSON object", target.display());
+    };
+    let Value::Object(into) = object.entry("hooks").or_insert_with(|| json!({})) else {
+        bail!("hooks in {} is not an object", target.display());
+    };
+    let (mut added, mut read, mut skipped) = (0, Vec::new(), Vec::new());
+    for source in &sources {
+        let bytes = match std::fs::read(source) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", source.display()));
+            }
+        };
+        let settings: Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("reading {}", source.display()))?;
+        read.push(source.display().to_string());
+        if settings.get("disableAllHooks") == Some(&json!(true)) {
+            skipped.push(format!("{}: disableAllHooks is set", source.display()));
+            continue;
+        }
+        let Some(hooks) = settings.get("hooks").and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, groups) in hooks {
+            let event = match serde_json::from_value::<Event>(json!(name)) {
+                Ok(event) if wired(event) => event,
+                Ok(_) => {
+                    skipped.push(format!("{name}: bhai does not fire it yet"));
+                    continue;
+                }
+                Err(_) => {
+                    skipped.push(format!("{name}: not an event bhai knows"));
+                    continue;
+                }
+            };
+            for group in groups.as_array().into_iter().flatten() {
+                let mut group = group.clone();
+                // Claude Code's spinner text has nowhere to show here.
+                for handler in group
+                    .get_mut("hooks")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(handler) = handler.as_object_mut() {
+                        handler.remove("statusMessage");
+                    }
+                }
+                let parsed = serde_json::from_value::<Group>(group.clone())
+                    .map_err(anyhow::Error::from)
+                    .and_then(|parsed| parsed.hooks.iter().try_for_each(|h| h.validate(event)));
+                if let Err(error) = parsed {
+                    skipped.push(format!("{name}: {error:#}"));
+                    continue;
+                }
+                let Value::Array(list) = into.entry(name.clone()).or_insert_with(|| json!([]))
+                else {
+                    bail!("hooks.{name} in {} is not a list", target.display());
+                };
+                if !list.contains(&group) {
+                    list.push(group);
+                    added += 1;
+                }
+            }
+        }
+    }
+    if read.is_empty() {
+        bail!("no Claude Code settings at {}", sources[0].display());
+    }
+    let mut report = if added == 0 {
+        format!("no new hooks in {}", read.join(" or "))
+    } else {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut text = serde_json::to_string_pretty(&file)?;
+        text.push('\n');
+        std::fs::write(&target, text)?;
+        let groups = if added == 1 { "group" } else { "groups" };
+        format!(
+            "imported {added} hook {groups} from {} into {}",
+            read.join(" and "),
+            target.display()
+        )
+    };
+    for line in skipped {
+        report.push_str(&format!("\nskipped {line}"));
+    }
+    if project && added > 0 {
+        report.push_str("\nproject hooks run only as trusted, so /trust to turn these on");
+    }
+    Ok(report)
+}
+
+/// Whether `path` resolves to somewhere under `dir`.
+fn inside(path: &Path, dir: &Path) -> bool {
+    match (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
+        (Ok(path), Ok(dir)) => path.starts_with(dir),
+        _ => false,
     }
 }
 
@@ -815,25 +1183,6 @@ fn substitute(template: &Value, input: &Value) -> Value {
         ),
         other => other.clone(),
     }
-}
-
-fn validate_matcher(pattern: &str) -> Result<()> {
-    if pattern
-        .chars()
-        .any(|c| matches!(c, '[' | ']' | '(' | ')' | '\\' | '+' | '?' | '^' | '$'))
-    {
-        bail!(
-            "hook matchers currently support exact names, * and | alternatives, not regular expressions"
-        );
-    }
-    if pattern.split('|').any(|p| p.contains('*') && p != "*") {
-        bail!("hook matcher * must stand alone");
-    }
-    Ok(())
-}
-
-fn matches(pattern: &str, name: &str) -> bool {
-    pattern.is_empty() || pattern.split('|').any(|p| p == "*" || p == name)
 }
 
 /// The events the runtime fires. The rest load, with a notice, and never run.
@@ -1051,14 +1400,22 @@ mod tests {
         Hooks { settings: vec![serde_json::from_value(json!({"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":command,"timeout":1}]}]}})).unwrap()], cwd: std::env::temp_dir(), mode: None }
     }
 
+    fn matcher(text: &str) -> Matcher {
+        Matcher::try_from(text.to_string()).unwrap()
+    }
+
     #[test]
-    fn matchers_are_explicit() {
-        assert!(matches("bash|edit", "edit"));
-        assert!(matches("*", "read"));
-        assert!(!matches("bash", "bash_extra"));
-        assert!(validate_matcher("Bash|Edit").is_ok());
-        assert!(validate_matcher(".*").is_err());
-        assert!(validate_matcher("[a-z]+").is_err());
+    fn names_match_exactly_and_the_rest_is_a_regex() {
+        assert!(matcher("bash|edit").matches("edit"));
+        assert!(matcher("*").matches("read") && matcher("").matches("read"));
+        assert!(!matcher("bash").matches("bash_extra"));
+        assert!(matcher("mcp__memory__.*").matches("mcp__memory__save"));
+        assert!(!matcher("mcp__memory__.*").matches("mcp__git__save"));
+        // Found anywhere, as Claude Code's `test` finds it, unless anchored.
+        assert!(matcher("edit|wri.e").matches("multi_edit"));
+        assert!(!matcher("^(edit|write)$").matches("multi_edit"));
+        assert!(Matcher::try_from("bash|*".to_string()).is_err());
+        assert!(serde_json::from_value::<Group>(json!({"matcher": "(", "hooks": []})).is_err());
     }
 
     #[test]
@@ -1755,6 +2112,178 @@ mod tests {
             .await;
         assert_eq!(result.notices.len(), 1);
         assert!(result.context.is_empty());
+    }
+
+    fn handlers(event: &str, groups: Value) -> Hooks {
+        Hooks {
+            settings: vec![serde_json::from_value(json!({"hooks":{event: groups}})).unwrap()],
+            cwd: std::env::temp_dir(),
+            mode: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn handlers_run_at_once_apply_in_order_and_run_once() {
+        let dir = crate::tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let twice = format!("cat >/dev/null; echo x >> {log:?}");
+        let slow = "cat >/dev/null; sleep 0.6; echo first >&2; exit 2";
+        let fast = "cat >/dev/null; sleep 0.6; echo second >&2; exit 2";
+        let command = |command: &str| json!({"type":"command","command":command,"timeout":5});
+        let engine = handlers(
+            "PreToolUse",
+            json!([
+                {"matcher": "bash", "hooks": [command(slow), command(&twice)]},
+                {"matcher": "ba.*", "hooks": [command(fast), command(&twice)]},
+            ]),
+        );
+        let started = std::time::Instant::now();
+        let result = engine.fire(Event::PreToolUse, "bash", json!({})).await;
+        assert!(started.elapsed() < Duration::from_millis(1100));
+        // The later group's block stands, as when they ran one after the other.
+        assert_eq!(result.blocked.as_deref(), Some("second"));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "x\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_async_handler_reaches_the_next_prompt_and_decides_nothing() {
+        let said = r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"lint ok"},"systemMessage":"done"}"#;
+        let engine = handlers(
+            "PostToolUse",
+            json!([{"hooks": [
+                {"type":"command","command":format!("cat >/dev/null; sleep 0.2; echo '{said}'"),"async":true},
+                {"type":"command","command":"cat >/dev/null; echo no >&2; exit 2","async":true},
+            ]}]),
+        );
+        let scope = Scope::default();
+        let pending = scope.pending.clone();
+        let result = scope
+            .clone()
+            .run(engine.fire(Event::PostToolUse, "bash", json!({})))
+            .await;
+        assert_eq!(result, Outcome::default());
+        let quiet = Hooks::default();
+        assert!(
+            !scope
+                .clone()
+                .run(async { quiet.any(Event::UserPromptSubmit) })
+                .await
+        );
+        for _ in 0..100 {
+            if matches!(&*pending.0.lock().unwrap(), (context, notices) if context.len() == 2 && notices.len() == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            scope
+                .clone()
+                .run(async { quiet.any(Event::UserPromptSubmit) })
+                .await
+        );
+        assert!(!scope.clone().run(async { quiet.any(Event::Stop) }).await);
+        let next = scope
+            .clone()
+            .run(quiet.fire(Event::UserPromptSubmit, "", json!({})))
+            .await;
+        assert_eq!(next.context, ["lint ok", "done"]);
+        assert_eq!(next.notices.len(), 1, "{:?}", next.notices);
+        assert!(next.blocked.is_none());
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_frontmatter_hooks_run_only_inside_it_and_only_from_bhai_config() {
+        let dir = crate::tools::temp_dir();
+        let home = dir.join("home");
+        let agents = home.join(".config/bhai/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let text = "---\nname: checker\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          \
+command: \"cat >/dev/null; echo unfinished >&2; exit 2\"\n---\nCheck things.\n";
+        let file = agents.join("checker.md");
+        std::fs::write(&file, text).unwrap();
+        let (scope, notice) = Scope::default()
+            .child("c1", "checker", None)
+            .with_agent_hooks(Some(&file), Some(&home))
+            .await;
+        assert_eq!(notice, None);
+        let engine = Hooks::default().with_workdir(&std::env::temp_dir());
+        let result = scope
+            .clone()
+            .run(engine.fire(Event::SubagentStop, "checker", json!({})))
+            .await;
+        assert_eq!(result.blocked.as_deref(), Some("unfinished"));
+        // The parent's scope never had them.
+        assert_eq!(
+            engine.fire(Event::SubagentStop, "checker", json!({})).await,
+            Outcome::default()
+        );
+        let elsewhere = dir.join("repo/.claude/agents");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let file = elsewhere.join("checker.md");
+        std::fs::write(&file, text).unwrap();
+        let (scope, notice) = Scope::default()
+            .with_agent_hooks(Some(&file), Some(&home))
+            .await;
+        assert!(notice.unwrap().contains("ignored"));
+        assert!(scope.scoped.0.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claude_hooks_import_only_what_bhai_runs_and_only_once() {
+        let dir = crate::tools::temp_dir();
+        let (home, repo) = (dir.join("home"), dir.join("repo"));
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(import(&home, &repo, false).is_err());
+        let settings = json!({"model": "x", "hooks": {
+            "PreToolUse": [
+                {"matcher": "Edit|Write", "hooks": [{"type": "command",
+                    "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/fmt.sh", "statusMessage": "formatting"}]},
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "x", "shell": "powershell"}]},
+            ],
+            "Notification": [{"hooks": [{"type": "command", "command": "say hi"}]}],
+            "Made": [],
+        }});
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let report = import(&home, &repo, false).unwrap();
+        assert!(report.starts_with("imported 1 hook group"), "{report}");
+        assert_eq!(report.matches("\nskipped").count(), 3, "{report}");
+        assert!(
+            import(&home, &repo, false)
+                .unwrap()
+                .starts_with("no new hooks")
+        );
+        let (engine, notices) = Hooks::load(Some(&home), &repo, false).await;
+        assert!(notices.is_empty(), "{notices:?}");
+        let groups = &engine.settings[0].hooks[&Event::PreToolUse];
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].matcher.matches("Write") && !groups[0].matcher.matches("Bash"));
+
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::write(
+            repo.join(".claude/settings.local.json"),
+            serde_json::to_vec(
+                &json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let report = import(&home, &repo, true).unwrap();
+        assert!(report.contains("/trust"), "{report}");
+        assert!(repo.join(PROJECT).exists());
+        // Untrusted, the imported project file is still not read.
+        let (engine, _) = Hooks::load(None, &repo, false).await;
+        assert!(engine.settings.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

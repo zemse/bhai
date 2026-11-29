@@ -4354,7 +4354,16 @@ pub async fn run_child(child: Child<'_>) -> Finished {
 
     let (tx_child, mut rx_child) = mpsc::unbounded_channel();
     let (done, mut completed) = oneshot::channel();
-    let scope = crate::hooks::Scope::current().child(child.id, &identity, child.transcript);
+    let (scope, notice) = crate::hooks::Scope::current()
+        .child(child.id, &identity, child.transcript)
+        .with_agent_hooks(
+            child.prompt.identity.path.as_deref(),
+            child.policy.hook_roots().0,
+        )
+        .await;
+    if let Some(notice) = notice {
+        let _ = child.tx.send(AgentEvent::Info(notice));
+    }
     let kind = identity.clone();
     // Boxed, which keeps the type of the task that spawns a child within the recursion limit.
     let work: BoxFuture<(Turn, Vec<Value>)> = Box::pin(scope.run(async move {

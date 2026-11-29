@@ -89,6 +89,11 @@ pub const COMMANDS: &[Command] = &[
         help: "let a kind of call run without asking",
     },
     Command {
+        name: "hooks",
+        args: " import [project]",
+        help: "copy Claude Code's hooks into bhai's hook file",
+    },
+    Command {
         name: "trust",
         args: "",
         help: "trust this project's settings, config and hooks",

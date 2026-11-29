@@ -2389,6 +2389,17 @@ A background session can be polled with write_stdin.",
         Ok(notice)
     }
 
+    /// Copy Claude Code's hooks into bhai's hook file, for `/hooks import [project]`.
+    /// Never done unasked: those settings are another tool's executable configuration.
+    pub fn import_hooks(&self, project: bool) -> anyhow::Result<String> {
+        if self.link().is_some() {
+            anyhow::bail!("/hooks import runs where the session does, not from attach");
+        }
+        let (home, cwd, _) = self.policy.hook_roots();
+        let home = home.ok_or_else(|| anyhow::anyhow!("no home directory to import from"))?;
+        crate::hooks::import(home, cwd, project)
+    }
+
     /// Summarise the history as a turn of its own, now or once the running turn and
     /// everything queued before it are done. `asked` is what the user wants the summary
     /// to keep, from `/compact <prompt>`.

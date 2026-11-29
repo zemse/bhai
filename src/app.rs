@@ -47,6 +47,12 @@ const WHEEL_LINES: usize = 3;
 /// A row past the edge is a line, so a small overshoot creeps and a big one travels.
 const EDGE_LINES: isize = 5;
 
+/// What bare `/hooks` prints.
+const HOOKS_USAGE: &str = "/hooks import copies the hooks in ~/.claude/settings.json into \
+~/.config/bhai/hooks.json.
+  /hooks import project   .claude/settings.json and settings.local.json into .bhai/hooks.json
+bhai never reads Claude Code's hooks on its own. Project hooks run once /trust covers them.";
+
 /// Presses on one cell this close together count as a double or triple click.
 const MULTI_CLICK: Duration = Duration::from_millis(400);
 
@@ -2382,6 +2388,19 @@ impl App {
                     Ok(text) => Entry::Info(text),
                     Err(e) => Entry::Error(format!("{e:#}")),
                 },
+            });
+            return;
+        }
+        if message == "/hooks" || message.starts_with("/hooks ") {
+            self.follow = true;
+            let result = match message.split_whitespace().collect::<Vec<_>>()[1..] {
+                ["import"] => self.session.import_hooks(false),
+                ["import", "project"] => self.session.import_hooks(true),
+                _ => Ok(HOOKS_USAGE.to_string()),
+            };
+            self.note(match result {
+                Ok(text) => Entry::Info(text),
+                Err(e) => Entry::Error(format!("{e:#}")),
             });
             return;
         }

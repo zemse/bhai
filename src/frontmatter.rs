@@ -85,6 +85,122 @@ pub fn items<'a>(lines: &[&'a str], key: &str) -> Option<Vec<Vec<&'a str>>> {
     Some(blocks)
 }
 
+/// A top-level key's nested block of mappings, lists and scalars, as JSON: what a
+/// `hooks:` block holds. A flow value such as `{...}` is read as JSON. `None` without
+/// the key.
+pub fn tree(lines: &[&str], key: &str) -> Option<serde_json::Value> {
+    let (first, _) = entry(lines, key)?;
+    if !first.is_empty() {
+        return Some(scalar(first));
+    }
+    let index = position(lines, key)?;
+    let mut block: Vec<(usize, &str)> = lines[index + 1..]
+        .iter()
+        .take_while(|line| line.trim().is_empty() || line.starts_with([' ', '\t', '-']))
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map(|line| (line.len() - line.trim_start().len(), line.trim()))
+        .collect();
+    let mut at = 0;
+    Some(node(&mut block, &mut at))
+}
+
+fn is_item(text: &str) -> bool {
+    text == "-" || text.starts_with("- ")
+}
+
+/// The node starting at `at`: a list where it starts with `- `, a mapping otherwise.
+fn node(block: &mut [(usize, &str)], at: &mut usize) -> serde_json::Value {
+    let Some(&(indent, text)) = block.get(*at) else {
+        return serde_json::Value::Null;
+    };
+    if is_item(text) {
+        let mut items = Vec::new();
+        while let Some(&(i, text)) = block.get(*at)
+            && i == indent
+            && is_item(text)
+        {
+            let rest = text[1..].trim_start();
+            if rest.is_empty() {
+                *at += 1;
+                items.push(nested(block, at, indent));
+            } else if rest.contains(": ") || rest.ends_with(':') {
+                // `- key: value` opens a mapping whose other keys line up with this one.
+                block[*at] = (indent + text.len() - rest.len(), rest);
+                items.push(node(block, at));
+            } else {
+                *at += 1;
+                items.push(scalar(rest));
+            }
+        }
+        return serde_json::Value::Array(items);
+    }
+    let mut map = serde_json::Map::new();
+    while let Some(&(i, text)) = block.get(*at)
+        && i == indent
+        && !is_item(text)
+    {
+        *at += 1;
+        let (key, value) = match text.split_once(": ") {
+            Some((key, value)) => (key, value.trim()),
+            None => (text.strip_suffix(':').unwrap_or(text), ""),
+        };
+        let key = unquote(key.trim()).unwrap_or_else(|| key.trim().to_string());
+        let value = match value {
+            "" => nested(block, at, indent),
+            "|" | "|-" | ">" | ">-" => {
+                let mut lines = Vec::new();
+                while let Some(&(i, line)) = block.get(*at)
+                    && i > indent
+                {
+                    lines.push(line);
+                    *at += 1;
+                }
+                let separator = if value.starts_with('|') { "\n" } else { " " };
+                serde_json::Value::String(lines.join(separator))
+            }
+            value => scalar(value),
+        };
+        map.insert(key, value);
+    }
+    serde_json::Value::Object(map)
+}
+
+/// What sits under a key or a bare `-` at `indent`: a deeper block, or a list flush with
+/// the key, as YAML allows.
+fn nested(block: &mut [(usize, &str)], at: &mut usize, indent: usize) -> serde_json::Value {
+    match block.get(*at) {
+        Some(&(i, text)) if i > indent || (i == indent && is_item(text)) => node(block, at),
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn scalar(text: &str) -> serde_json::Value {
+    if let Some(text) = unquote(text) {
+        return text.into();
+    }
+    if text.starts_with(['[', '{'])
+        && let Ok(value) = serde_json::from_str(text)
+    {
+        return value;
+    }
+    if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        return inner
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(scalar)
+            .collect();
+    }
+    match text {
+        "true" => true.into(),
+        "false" => false.into(),
+        "null" | "~" => serde_json::Value::Null,
+        _ => text
+            .parse::<i64>()
+            .map_or_else(|_| text.into(), serde_json::Value::from),
+    }
+}
+
 /// One list item, unquoted.
 fn item(text: &str) -> String {
     let text = text.trim();
@@ -159,5 +275,33 @@ mod tests {
         assert_eq!(value(&front, "budget_tokens").unwrap(), "10");
         assert_eq!(body, "body");
         assert!(items(&front, "missing").is_none());
+    }
+
+    #[test]
+    fn tree_reads_nested_blocks_as_json() {
+        let text = "---\nname: a\nhooks:\n  PreToolUse:\n    - matcher: \"Bash\"\n      hooks:\n      \
+- type: command\n        command: ./check.sh\n        timeout: 5\n  # a comment\n  Stop:\n    -\n      \
+hooks: [{\"type\": \"command\", \"command\": \"x\"}]\ntools: [Read, Bash]\nflow: {\"a\": 1}\n---\n";
+        let (front, _) = split(text).unwrap();
+        assert_eq!(
+            tree(&front, "hooks").unwrap(),
+            serde_json::json!({
+                "PreToolUse": [{"matcher": "Bash", "hooks": [
+                    {"type": "command", "command": "./check.sh", "timeout": 5}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "x"}]}],
+            })
+        );
+        assert_eq!(
+            tree(&front, "tools").unwrap(),
+            serde_json::json!(["Read", "Bash"])
+        );
+        assert_eq!(tree(&front, "flow").unwrap(), serde_json::json!({"a": 1}));
+        assert!(tree(&front, "missing").is_none());
+        let block = "---\nx:\n  run: |\n    one\n    two\n  ok: true\n---\n";
+        let (front, _) = split(block).unwrap();
+        assert_eq!(
+            tree(&front, "x").unwrap(),
+            serde_json::json!({"run": "one\ntwo", "ok": true})
+        );
     }
 }
