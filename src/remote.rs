@@ -99,9 +99,13 @@ pub struct Remote {
     name: String,
     /// The ssh tunnel attach runs to reach it, if it runs one.
     tunnel: Option<watch::Receiver<tunnel::State>>,
+    /// The tunnel's local port, which `base` names as it was when attach began.
+    local: Option<watch::Receiver<u16>>,
     /// Its `/snapshot` has been seen to carry the children, so `/children` need not be
     /// read around it.
     full: Arc<AtomicBool>,
+    /// Its `/snapshot` says `/steer` and `/retry` answer a repeated id once.
+    ids: Arc<AtomicBool>,
 }
 
 /// Why a request got no answer worth reading.
@@ -137,15 +141,24 @@ impl Remote {
             token,
             idle: IDLE,
             tunnel: None,
+            local: None,
             full: Arc::default(),
+            ids: Arc::default(),
         }
     }
 
-    /// Reached through the tunnel whose state is `tunnel`, and named `name` for the user.
-    pub fn through(self, name: String, tunnel: watch::Receiver<tunnel::State>) -> Self {
+    /// Reached through the tunnel whose state is `tunnel` and whose local port is `local`,
+    /// and named `name` for the user.
+    pub fn through(
+        self,
+        name: String,
+        tunnel: watch::Receiver<tunnel::State>,
+        local: watch::Receiver<u16>,
+    ) -> Self {
         Self {
             name,
             tunnel: Some(tunnel),
+            local: Some(local),
             ..self
         }
     }
@@ -168,8 +181,20 @@ impl Remote {
     /// `Origin`, which is what the server asks of a client.
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.http
-            .request(method, format!("{}{path}", self.base))
+            .request(method, format!("{}{path}", self.current()))
             .header(TOKEN_HEADER, &self.token)
+    }
+
+    /// `base` on the tunnel's local port as it is now.
+    fn current(&self) -> String {
+        let rest = self.base.strip_prefix("http://127.0.0.1:").map(|rest| {
+            let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            &rest[digits..]
+        });
+        match (&self.local, rest) {
+            (Some(local), Some(rest)) => format!("http://127.0.0.1:{}{rest}", *local.borrow()),
+            _ => self.base.clone(),
+        }
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, Failed> {
@@ -213,6 +238,11 @@ impl Remote {
             false => Some(self.children().await?),
         };
         let mut body = self.get("/snapshot").await?;
+        let idempotent = body["idempotent"].as_array().cloned().unwrap_or_default();
+        let ids = ["steer", "retry"]
+            .iter()
+            .all(|route| idempotent.contains(&json!(route)));
+        self.ids.store(ids, Ordering::Relaxed);
         let transcript = serde_json::from_value(body["transcript"].take()).unwrap_or_default();
         let title = body["title"].as_str().map(str::to_string);
         let state = body["state"].take();
@@ -873,7 +903,9 @@ async fn act<T>(
             }
             // A prompt carries its id and an answer names its approval, so sending
             // either again cannot do it twice; the rest are not sent blind.
-            Err(Failed::Unreachable(_)) if retried(&next.action) => {
+            Err(Failed::Unreachable(_))
+                if retried(&next.action, remote.ids.load(Ordering::Relaxed)) =>
+            {
                 if let Some(next) = held.front_mut().filter(|next| !next.late) {
                     next.late = true;
                     session.publish(session::Event::Info(format!(
@@ -934,19 +966,25 @@ fn take(session: &Session, held: &mut std::collections::VecDeque<Held>, action: 
     });
 }
 
-/// Whether `action` is sent again after a request that got no answer.
-fn retried(action: &Action) -> bool {
-    matches!(
-        action,
+/// Whether `action` is sent again after a request that got no answer. A steer or retry
+/// is only when the server answers a repeated id once, as `ids` says it does.
+fn retried(action: &Action, ids: bool) -> bool {
+    match action {
         Action::Prompt(_)
-            | Action::Answer { .. }
-            | Action::Mode(_)
-            | Action::Model { .. }
-            | Action::Fast(_)
-            | Action::Goal(_)
-            | Action::Allow(_)
-            | Action::Trust(_)
-    )
+        | Action::Answer { .. }
+        | Action::Mode(_)
+        | Action::Model { .. }
+        | Action::Fast(_)
+        | Action::Goal(_)
+        | Action::Allow(_)
+        | Action::Trust(_) => true,
+        Action::Steer { .. } | Action::Retry => ids,
+        Action::Interrupt
+        | Action::InterruptTurn
+        | Action::InterruptChild(_)
+        | Action::Resume
+        | Action::StopBackground { .. } => false,
+    }
 }
 
 /// What `action` is, in a few words for a notice.
@@ -990,13 +1028,19 @@ fn route(action: &Action) -> (String, Value) {
         Action::Interrupt => ("/interrupt".into(), Value::Null),
         Action::InterruptTurn => ("/interrupt/turn".into(), Value::Null),
         Action::InterruptChild(id) => (format!("/children/{id}/interrupt"), Value::Null),
-        Action::Steer { id, text } => ("/steer".into(), json!({ "id": id, "text": text })),
+        Action::Steer { id, text } => (
+            "/steer".into(),
+            json!({ "id": id, "text": text, "request": uuid::Uuid::new_v4().to_string() }),
+        ),
         Action::Mode(mode) => ("/mode".into(), json!({ "mode": mode })),
         Action::Model { model, effort } => {
             ("/model".into(), json!({ "model": model, "effort": effort }))
         }
         Action::Fast(on) => ("/fast".into(), json!({ "on": on })),
-        Action::Retry => ("/retry".into(), Value::Null),
+        Action::Retry => (
+            "/retry".into(),
+            json!({ "id": uuid::Uuid::new_v4().to_string() }),
+        ),
         Action::Resume => ("/resume".into(), Value::Null),
         Action::Goal(text) => ("/goal".into(), json!({ "text": text })),
         Action::Allow(rule) => ("/allow".into(), json!({ "rule": rule })),
@@ -1641,6 +1685,97 @@ mod tests {
         assert_eq!(here.link().unwrap().held(), 0);
     }
 
+    /// In front of `port`, a proxy that passes the first `/steer` on and never answers
+    /// it, waking `passed` once it has, so the steer is done there with no answer here.
+    /// With `older`, its snapshot leaves out the routes that take an id.
+    async fn stalling(port: u16, older: bool) -> (u16, Arc<Notify>) {
+        use axum::body::Body;
+        let http = reqwest::Client::new();
+        let passed = Arc::new(Notify::new());
+        let stalled = Arc::new(AtomicBool::new(false));
+        let woken = Arc::clone(&passed);
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let (http, passed, stalled) = (http.clone(), Arc::clone(&woken), Arc::clone(&stalled));
+            async move {
+                let (parts, body) = request.into_parts();
+                let path = parts
+                    .uri
+                    .path_and_query()
+                    .map_or("/", |p| p.as_str())
+                    .to_string();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                let mut sent = http
+                    .request(parts.method, format!("http://127.0.0.1:{port}{path}"))
+                    .body(body);
+                for (name, value) in &parts.headers {
+                    if name != "host" {
+                        sent = sent.header(name, value);
+                    }
+                }
+                let response = sent.send().await.unwrap();
+                if path == "/steer" && !stalled.swap(true, Ordering::Relaxed) {
+                    passed.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                let reply = axum::response::Response::builder()
+                    .status(response.status())
+                    .header("content-type", response.headers()["content-type"].clone());
+                if path == "/snapshot" && older {
+                    let mut body: Value = response.json().await.unwrap();
+                    body.as_object_mut().unwrap().remove("idempotent");
+                    return reply.body(Body::from(body.to_string())).unwrap();
+                }
+                reply
+                    .body(Body::from_stream(response.bytes_stream()))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (local, passed)
+    }
+
+    /// A steer that reached the server but whose answer was lost is sent again under
+    /// its id and reaches the child once; a server that does not take the id is not
+    /// sent it blind, and the steer is said to be maybe lost.
+    #[tokio::test]
+    async fn a_steer_with_no_answer_is_resent_only_when_the_server_takes_its_id() {
+        for older in [false, true] {
+            let served = served().await;
+            let (_mailbox, mut rx) = crate::agent::Mailbox::open(&served.session.mailboxes(), "a1");
+            let (proxy, passed) = stalling(served.port, older).await;
+            let tunnel = Tunnel::to(proxy).await;
+            let attached = connect(attach_to(tunnel.port)).await.unwrap();
+            let here = attached.session;
+            here.steer("a1", "also the tests".into()).unwrap();
+            timeout(WAIT, passed.notified()).await.unwrap();
+            // The answer is lost with the link, after the server took the steer.
+            tunnel.cut();
+            let lost = |here: &Session| {
+                errors(here)
+                    .iter()
+                    .any(|e| e.starts_with("message to a1 may not have reached"))
+            };
+            match older {
+                false => {
+                    until("the steer is resent", || here.link().unwrap().held() == 0).await;
+                    assert!(
+                        shown(&here).iter().any(|e| matches!(e,
+                            Event::Info(t) if t.contains("message to a1 is held and sent again"))),
+                        "{:?}",
+                        shown(&here)
+                    );
+                    assert!(!lost(&here), "{:?}", errors(&here));
+                }
+                true => until("the steer is said to be maybe lost", || lost(&here)).await,
+            }
+            assert_eq!(rx.recv().await.unwrap(), "also the tests");
+            tokio::time::sleep(RETRY).await;
+            assert!(rx.try_recv().is_err(), "the child was told twice");
+        }
+    }
+
     /// Through a tunnel attach runs, the link is named for the host, and while it is
     /// down it says whether the tunnel or the server is what failed.
     #[tokio::test]
@@ -1648,7 +1783,10 @@ mod tests {
         let served = served().await;
         let tunnel = Tunnel::to(served.port).await;
         let (state, rx) = watch::channel(tunnel::State::Up);
-        let remote = attach_to(tunnel.port).through("ubuntu@host:7878".into(), rx);
+        // The tunnel's local end moves, as it does when its port was taken.
+        let (local, port) = watch::channel(served.port);
+        let remote = attach_to(served.port).through("ubuntu@host:7878".into(), rx, port);
+        local.send_replace(tunnel.port);
         let attached = connect(remote).await.unwrap();
         let link = Arc::clone(attached.session.link().unwrap());
         assert_eq!(link.url, "ubuntu@host:7878");

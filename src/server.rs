@@ -343,6 +343,13 @@ struct Steer {
     /// The child agent to tell, as `/children` lists it.
     id: String,
     text: String,
+    /// Chosen by the client, as a prompt's `id` is.
+    request: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RetryBody {
+    id: Option<String>,
 }
 
 /// The session as `/state` reports it, with the title it was given, if it was.
@@ -368,6 +375,8 @@ async fn snapshot(State(session): State<Arc<Session>>) -> Response {
         "transcript": snapshot.transcript,
         "children": children,
         "title": snapshot.title,
+        // The routes that answer a repeated request id once, so a client may resend them.
+        "idempotent": ["prompt", "steer", "retry"],
     }))
     .into_response()
 }
@@ -504,25 +513,72 @@ async fn interrupt_child(State(session): State<Arc<Session>>, Path(id): Path<Str
     }
 }
 
-/// Post a message to a running child agent, as typing into its pane does.
-async fn steer(State(session): State<Arc<Session>>, Json(body): Json<Steer>) -> Response {
+/// Post a message to a running child agent, as typing into its pane does. A `request`
+/// id makes a resend harmless, as a prompt's `id` does.
+async fn steer(
+    State(session): State<Arc<Session>>,
+    Extension(seen): Extension<Arc<Seen>>,
+    Json(body): Json<Steer>,
+) -> Response {
     let text = body.text.trim().to_string();
     if text.is_empty() {
         return error(StatusCode::BAD_REQUEST, "text is empty");
     }
-    match session.steer(&body.id, text) {
-        Ok(()) => ok(),
-        Err(e @ SubmitError::TooLong(_)) => error(StatusCode::PAYLOAD_TOO_LARGE, &e.to_string()),
-        Err(_) => error(
-            StatusCode::NOT_FOUND,
-            "no child agent of that id is running",
-        ),
-    }
+    let asked = format!("{}\n{text}", body.id);
+    once(&seen, "message", body.request, asked, || {
+        match session.steer(&body.id, text) {
+            Ok(()) => Ok(json!({ "ok": true })),
+            Err(e @ SubmitError::TooLong(_)) => Err((StatusCode::PAYLOAD_TOO_LARGE, e.to_string())),
+            Err(_) => Err((
+                StatusCode::NOT_FOUND,
+                "no child agent of that id is running".to_string(),
+            )),
+        }
+    })
 }
 
-/// Prompts accepted under a client-chosen `id`, with the text and the answer given.
+/// Requests accepted under a client-chosen id, by route, with what each asked and the
+/// answer given.
 #[derive(Default)]
-struct Seen(Mutex<HashMap<String, (String, Value)>>);
+struct Seen(Mutex<HashMap<RequestId, (String, Value)>>);
+
+/// A route and the id a client gave a request on it.
+type RequestId = (&'static str, String);
+
+/// Answer a request by `run`, unless one with the same `id` was accepted on this route
+/// before: then that answer is given again, or a conflict if it asked something else.
+/// A refusal is not kept, so a resend after one is tried afresh.
+fn once(
+    seen: &Seen,
+    route: &'static str,
+    id: Option<String>,
+    asked: String,
+    run: impl FnOnce() -> Result<Value, (StatusCode, String)>,
+) -> Response {
+    let Some(id) = id else {
+        return match run() {
+            Ok(answer) => Json(answer).into_response(),
+            Err((status, message)) => error(status, &message),
+        };
+    };
+    // Held across `run` so two requests with one id cannot both get through.
+    let mut seen = seen.0.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (route, id);
+    if let Some((first, answer)) = seen.get(&key) {
+        if *first != asked {
+            let message = format!("that id was used for a different {route}");
+            return error(StatusCode::CONFLICT, &message);
+        }
+        return Json(answer.clone()).into_response();
+    }
+    match run() {
+        Ok(answer) => {
+            seen.insert(key, (asked, answer.clone()));
+            Json(answer).into_response()
+        }
+        Err((status, message)) => error(status, &message),
+    }
+}
 
 /// `{"text", "id"?}`. A retry carrying the `id` of an accepted prompt gets the original
 /// answer back and submits nothing; the same `id` with other text is a conflict.
@@ -535,30 +591,9 @@ async fn prompt(
     if text.is_empty() {
         return error(StatusCode::BAD_REQUEST, "text is empty");
     }
-    let Some(id) = body.id else {
-        return match admit(&session, &text) {
-            Ok(answer) => Json(answer).into_response(),
-            Err((status, message)) => error(status, &message),
-        };
-    };
-    // Held across the submit so two requests with one id cannot both get through.
-    let mut seen = seen.0.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((first, answer)) = seen.get(&id) {
-        if *first != text {
-            return error(
-                StatusCode::CONFLICT,
-                "that id was used for a different prompt",
-            );
-        }
-        return Json(answer.clone()).into_response();
-    }
-    match admit(&session, &text) {
-        Ok(answer) => {
-            seen.insert(id, (text, answer.clone()));
-            Json(answer).into_response()
-        }
-        Err((status, message)) => error(status, &message),
-    }
+    once(&seen, "prompt", body.id, text.clone(), || {
+        admit(&session, &text)
+    })
 }
 
 /// Submit `text`, answering `{"ok": true}` or, when it joined the queue, the position too.
@@ -706,12 +741,23 @@ async fn interrupt_turn(State(session): State<Arc<Session>>) -> Response {
 }
 
 /// Run the last turn again, after it failed. Nothing is added to the history, so this is
-/// the same call going out again rather than a new message.
-async fn retry(State(session): State<Arc<Session>>) -> Response {
-    match session.retry() {
-        Ok(()) => ok(),
-        Err(e) => error(StatusCode::CONFLICT, &e.to_string()),
-    }
+/// the same call going out again rather than a new message. The body is optional:
+/// `{"id"?}`, which makes a resend harmless as a prompt's `id` does.
+async fn retry(
+    State(session): State<Arc<Session>>,
+    Extension(seen): Extension<Arc<Seen>>,
+    body: Bytes,
+) -> Response {
+    let body: RetryBody = match parse_body(&body) {
+        Ok(body) => body,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
+    once(&seen, "retry", body.id, String::new(), || {
+        session
+            .retry()
+            .map(|()| json!({ "ok": true }))
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))
+    })
 }
 
 async fn resume(State(session): State<Arc<Session>>) -> Response {
@@ -1788,6 +1834,43 @@ mod tests {
             post(&http, format!("{base}/retry"), json!({})).await,
             StatusCode::CONFLICT
         );
+    }
+
+    /// A steer or retry sent again under the id it went with is answered once, as a
+    /// prompt is.
+    #[tokio::test]
+    async fn a_resent_steer_or_retry_is_done_once() {
+        let (base, _decision, session) = start_session().await;
+        let http = reqwest::Client::new();
+        let retry = json!({"id": "t1"});
+        for _ in 0..2 {
+            assert_eq!(
+                post(&http, format!("{base}/retry"), retry.clone()).await,
+                StatusCode::OK
+            );
+        }
+        // A new id is a new retry, refused while that one runs.
+        assert_eq!(
+            post(&http, format!("{base}/retry"), json!({"id": "t2"})).await,
+            StatusCode::CONFLICT
+        );
+        let (_mailbox, mut rx) = crate::agent::Mailbox::open(&session.mailboxes(), "a1");
+        let steer = json!({"id": "a1", "text": "also the tests", "request": "s1"});
+        for _ in 0..2 {
+            assert_eq!(
+                post(&http, format!("{base}/steer"), steer.clone()).await,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(rx.try_recv().unwrap(), "also the tests");
+        assert!(rx.try_recv().is_err(), "a resend reached the child");
+        let other = json!({"id": "a1", "text": "something else", "request": "s1"});
+        assert_eq!(
+            post(&http, format!("{base}/steer"), other).await,
+            StatusCode::CONFLICT
+        );
+        let snapshot = get_json(&http, format!("{base}/snapshot")).await;
+        assert_eq!(snapshot["idempotent"], json!(["prompt", "steer", "retry"]));
     }
 
     #[tokio::test]

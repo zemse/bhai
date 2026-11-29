@@ -942,7 +942,7 @@ async fn attach(
             let name = format!("{}:{port}", ssh.dest);
             let tunnel = tunnel::Tunnel::open(ssh, tunnel::free_port()?, port);
             tunnel.first().await?;
-            let base = format!("http://127.0.0.1:{}", tunnel.local);
+            let base = format!("http://127.0.0.1:{}", *tunnel.local().borrow());
             (base, token, Some((tunnel, name)))
         }
     };
@@ -952,7 +952,7 @@ async fn attach(
         // The tunnel's local end means nothing to the user; the host and port do.
         Some((tunnel, name)) => {
             let shown = format!("{name}{}", chosen.strip_prefix(&base).unwrap_or_default());
-            remote = remote.through(shown.clone(), tunnel.state());
+            remote = remote.through(shown.clone(), tunnel.state(), tunnel.local());
             shown
         }
         None => chosen,

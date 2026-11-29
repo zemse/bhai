@@ -136,8 +136,8 @@ pub enum State {
 
 /// A running tunnel, kept up until dropped, which kills ssh.
 pub struct Tunnel {
-    pub local: u16,
     state: watch::Receiver<State>,
+    local: watch::Receiver<u16>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -145,12 +145,18 @@ impl Tunnel {
     /// Start ssh forwarding `local` to `remote` on the server, and keep it running.
     pub fn open(ssh: Ssh, local: u16, remote: u16) -> Self {
         let (tx, state) = watch::channel(State::Starting);
-        let task = tokio::spawn(keep(ssh, local, remote, tx));
-        Self { local, state, task }
+        let (port, local) = watch::channel(local);
+        let task = tokio::spawn(keep(ssh, port, remote, tx));
+        Self { state, local, task }
     }
 
     pub fn state(&self) -> watch::Receiver<State> {
         self.state.clone()
+    }
+
+    /// The local port, which moves when another process takes it between ssh runs.
+    pub fn local(&self) -> watch::Receiver<u16> {
+        self.local.clone()
     }
 
     /// Wait for the first ssh to come up, or say why it did not.
@@ -179,11 +185,36 @@ impl Drop for Tunnel {
     }
 }
 
+/// Whether ssh's error says its local end could not listen.
+fn port_taken(line: &str) -> bool {
+    line.contains("Address already in use") || line.contains("cannot listen to port")
+}
+
+/// Whether something else listens on `port`, which would answer the probe in ssh's place.
+fn bound(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_err()
+}
+
 /// Run ssh, mark the tunnel up once its local port answers, and when it exits say why
-/// and run it again after [`RESTART`].
-async fn keep(ssh: Ssh, local: u16, remote: u16, state: watch::Sender<State>) {
+/// and run it again after [`RESTART`], on a new local port if the old one was taken.
+async fn keep(ssh: Ssh, port: watch::Sender<u16>, remote: u16, state: watch::Sender<State>) {
+    // The first port is the caller's, freshly found free.
+    let (mut taken, mut again) = (false, false);
     loop {
         state.send_replace(State::Starting);
+        if taken || (again && bound(*port.borrow())) {
+            match free_port() {
+                Ok(free) => {
+                    port.send_replace(free);
+                }
+                Err(e) => {
+                    state.send_replace(State::Down(e.to_string()));
+                    tokio::time::sleep(RESTART).await;
+                    continue;
+                }
+            }
+        }
+        let local = *port.borrow();
         let spawned = tokio::process::Command::new(&ssh.program)
             .args(ssh.forward(local, remote))
             .stdin(Stdio::null())
@@ -204,14 +235,15 @@ async fn keep(ssh: Ssh, local: u16, remote: u16, state: watch::Sender<State>) {
         // Read as it comes, so a chatty ssh never blocks on a full pipe.
         let stderr = child.stderr.take();
         let said = tokio::spawn(async move {
-            let mut said = None;
+            let (mut said, mut taken) = (None, false);
             if let Some(stderr) = stderr {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    taken |= port_taken(&line);
                     said = last_line(&line).or(said);
                 }
             }
-            said
+            (said, taken)
         });
         let probe = async {
             while tokio::net::TcpStream::connect(("127.0.0.1", local))
@@ -228,15 +260,16 @@ async fn keep(ssh: Ssh, local: u16, remote: u16, state: watch::Sender<State>) {
             () = probe => unreachable!(),
         };
         // Bounded, since a process ssh started could hold the pipe open past it.
-        let said = tokio::time::timeout(RESTART, said).await;
-        let why = said
+        let (said, lost) = tokio::time::timeout(RESTART, said)
+            .await
             .ok()
             .and_then(Result::ok)
-            .flatten()
-            .unwrap_or_else(|| match status {
-                Ok(status) => format!("ssh exited ({status})"),
-                Err(e) => format!("ssh: {e}"),
-            });
+            .unwrap_or_default();
+        (taken, again) = (lost, true);
+        let why = said.unwrap_or_else(|| match status {
+            Ok(status) => format!("ssh exited ({status})"),
+            Err(e) => format!("ssh: {e}"),
+        });
         state.send_replace(State::Down(why));
         tokio::time::sleep(RESTART).await;
     }
@@ -311,6 +344,79 @@ mod tests {
         tokio::time::sleep(RESTART * 2 + Duration::from_millis(500)).await;
         let count = std::fs::read_to_string(&runs).unwrap().lines().count();
         assert!((3..=4).contains(&count), "{count} runs");
+        drop(tunnel);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The local ports ssh was run with, one per run, from the `-L` it was given.
+    async fn ports(runs: &std::path::Path, count: usize) -> Vec<u16> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let text = std::fs::read_to_string(runs).unwrap_or_default();
+                let ports: Vec<u16> = text
+                    .lines()
+                    .filter_map(|line| line.split_once("-L ")?.1.split(':').next()?.parse().ok())
+                    .collect();
+                if ports.len() >= count {
+                    return ports;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ssh was not run again")
+    }
+
+    /// A port another process took while ssh was down is left for a free one.
+    #[tokio::test]
+    async fn a_port_taken_between_runs_is_traded_for_a_free_one() {
+        let dir = crate::tools::temp_dir();
+        let runs = dir.join("runs");
+        let ssh = fake(
+            &dir,
+            &format!(
+                "echo \"$*\" >> '{}'\necho 'ssh: connect to host h port 22: Connection refused' >&2\nexit 255",
+                runs.display()
+            ),
+        );
+        let first = free_port().unwrap();
+        let tunnel = Tunnel::open(ssh, first, 7878);
+        tunnel.first().await.unwrap_err();
+        let _squatter = std::net::TcpListener::bind(("127.0.0.1", first)).unwrap();
+        let ports = ports(&runs, 2).await;
+        assert_eq!(ports[0], first);
+        assert_ne!(ports[1], first);
+        assert_eq!(*tunnel.local().borrow(), ports[1]);
+        drop(tunnel);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An ssh that says its local end could not listen is run again on another port.
+    #[tokio::test]
+    async fn an_ssh_that_cannot_listen_moves_to_another_port() {
+        let dir = crate::tools::temp_dir();
+        let runs = dir.join("runs");
+        let once = dir.join("once");
+        let ssh = fake(
+            &dir,
+            &format!(
+                "echo \"$*\" >> '{runs}'\n\
+if [ ! -e '{once}' ]; then\n\
+touch '{once}'\n\
+echo 'bind [127.0.0.1]:1: Address already in use' >&2\n\
+echo 'Could not request local forwarding.' >&2\n\
+exit 255\n\
+fi\n\
+exec sleep 30",
+                runs = runs.display(),
+                once = once.display()
+            ),
+        );
+        let first = free_port().unwrap();
+        let tunnel = Tunnel::open(ssh, first, 7878);
+        let ports = ports(&runs, 2).await;
+        assert_ne!(ports[1], first);
+        assert_eq!(*tunnel.local().borrow(), ports[1]);
         drop(tunnel);
         std::fs::remove_dir_all(dir).unwrap();
     }
