@@ -368,6 +368,8 @@ impl Scope {
             agent_id: Some(id.to_string()),
             agent_type: Some(identity.to_string()),
             agent_transcript_path: transcript.map(Path::to_path_buf),
+            // An agent's own hooks stay with it, not with the agents it starts.
+            scoped: Scoped::default(),
             ..self.clone()
         }
     }
@@ -2216,6 +2218,8 @@ command: \"cat >/dev/null; echo unfinished >&2; exit 2\"\n---\nCheck things.\n";
             .run(engine.fire(Event::SubagentStop, "checker", json!({})))
             .await;
         assert_eq!(result.blocked.as_deref(), Some("unfinished"));
+        let grandchild = scope.child("c2", "other", None);
+        assert!(grandchild.scoped.0.is_empty());
         // The parent's scope never had them.
         assert_eq!(
             engine.fire(Event::SubagentStop, "checker", json!({})).await,

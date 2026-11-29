@@ -1,13 +1,18 @@
 //! The regular expressions hook matchers are written in: the subset of JavaScript's that
 //! names a tool, an agent or a source. Literals, `.`, classes, groups, `|`, anchors and
 //! the counted and plain repeats. Matching backtracks under a step budget, so a pattern
-//! that would take exponential time fails to match rather than hold up the call.
+//! that would take exponential time, or recurse deeper than the stack allows, fails to
+//! match rather than hold up the call or overflow.
 
 use anyhow::{Result, bail};
 use std::cell::Cell;
 
 /// Steps one match may take before it counts as no match.
 const BUDGET: usize = 100_000;
+
+/// Repeats one match may nest, each a few stack frames: `.*` on a name 2000 long
+/// otherwise overflows a 2 MiB stack.
+const DEPTH: usize = 512;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pattern(Vec<Vec<Piece>>);
@@ -65,6 +70,7 @@ impl Pattern {
         let run = Run {
             text: &chars,
             steps: Cell::new(0),
+            depth: Cell::new(0),
         };
         (0..=chars.len()).any(|start| run.alternatives(&self.0, start, &mut |_| true))
     }
@@ -228,6 +234,7 @@ fn repeat(chars: &[char], at: &mut usize) -> Result<(usize, Option<usize>)> {
 struct Run<'a> {
     text: &'a [char],
     steps: Cell<usize>,
+    depth: Cell<usize>,
 }
 
 impl Run<'_> {
@@ -268,9 +275,22 @@ impl Run<'_> {
         at: usize,
         then: &mut dyn FnMut(usize) -> bool,
     ) -> bool {
-        if !self.spend() {
+        if !self.spend() || self.depth.get() >= DEPTH {
             return false;
         }
+        self.depth.set(self.depth.get() + 1);
+        let found = self.repeat(piece, count, at, then);
+        self.depth.set(self.depth.get() - 1);
+        found
+    }
+
+    fn repeat(
+        &self,
+        piece: &Piece,
+        count: usize,
+        at: usize,
+        then: &mut dyn FnMut(usize) -> bool,
+    ) -> bool {
         if piece.max.is_none_or(|max| count < max)
             && self.atom(&piece.atom, at, &mut |next| {
                 (next != at || count < piece.min) && self.piece(piece, count + 1, next, then)
@@ -332,7 +352,10 @@ mod tests {
     #[test]
     fn a_runaway_pattern_stops_at_the_budget() {
         let pattern = Pattern::parse("^(a|a)*(a|a)*(a|a)*b$").unwrap();
-        assert!(!pattern.found(&"a".repeat(60)));
+        assert!(!pattern.found(&"a".repeat(1200)));
         assert!(found("^(a*)*$", "aaaa"));
+        assert!(!found("^.*b$", &"a".repeat(200_000)));
+        assert!(!found("^(?:(?:(?:.)))*b$", &"a".repeat(200_000)));
+        assert!(found("^mcp__.*$", &format!("mcp__{}", "a".repeat(200))));
     }
 }
