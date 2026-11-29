@@ -12,7 +12,7 @@
 - subagents with agent to agent support (only between parent child).
 - prompt caching and optional compaction just before cache expiry.
 - token accounting to clearly see what op consumed what.
-- command and HTTP hooks before tool calls and after tool success or failure, including the skill tool.
+- command, HTTP, MCP tool, prompt and agent hooks before tool calls and after tool success or failure, including the skill tool.
 - live monitors with multiple progress tracks, custom metrics and rate-limited wake hooks.
 - daemon for centralised session management.
 - graph based memory.
@@ -334,7 +334,11 @@ command handlers receive JSON on stdin: `hook_event_name`, `cwd`, `permission_mo
 
 HTTP handlers use `type: "http"`, `url`, optional `headers` and `timeout`. they POST the same JSON and return decision JSON in a successful response body; redirects are not followed. timeouts default to 60 seconds (1 to 600 allowed), and `SessionEnd`'s to 1.5 seconds, at most 60, and stdout, stderr, settings files and HTTP responses are limited to 64 KiB each. command environments withhold credential-looking variables like bash does. commands are user-configured automation, not sandboxed tool calls; they run without individual approval. hook commands and HTTP requests end when their deadline expires or the turn is interrupted.
 
-this is not yet full Claude Code parity. the event schema also names setup, notification, message display, config change, workspace (`CwdChanged`, `DirectoryAdded`, `FileChanged`), worktree, teammate and MCP elicitation events, but the built-in runtime does not fire them yet and reports a notice if configured. prompt, agent and MCP-tool handlers, async hooks, regex matchers and skill/subagent-frontmatter configuration remain pending.
+MCP tool handlers use `type: "mcp_tool"`, `server`, `tool` and an optional `input` object whose string values take `${path}` fields of the hook input, such as `"${tool_input.file_path}"`. they run as an `mcp_call` under the session's permission policy, so a call the rules leave open is put to the judge or the user as the model's would be, and the tool's text is read like a command's stdout. a failed or refused call is a notice, never a decision; `Setup` takes none.
+
+prompt handlers (`type: "prompt"`, `prompt`, optional `model`, `timeout` and `continueOnBlock`) ask the session's model, in a conversation of its own with no tools, to answer `{"ok": true}` or `{"ok": false, "reason": "..."}`; `$ARGUMENTS` in the prompt stands for the hook input (`\$` for a literal `$`), which is appended when the prompt never asks for it. agent handlers (`type: "agent"`) do the same with `read` and `bash`, every call decided by the permission policy, in at most 50 model calls. `ok: false` keeps a `Stop` or `SubagentStop` turn going with the reason (unless a prompt also says `impossible: true`), blocks a prompt, batch or task event, denies a `PreToolUse` call, and adds the reason to a `PostToolUse` or `PostToolUseFailure` result. they load on the events Claude Code runs them on, prompts also on `PermissionRequest`, where neither asks the model since no verdict decides it; elsewhere the file is refused. timeouts default to 30 seconds for prompts and 60 for agents. nothing a handler does fires hooks itself.
+
+this is not yet full Claude Code parity. the event schema also names setup, notification, message display, config change, workspace (`CwdChanged`, `DirectoryAdded`, `FileChanged`), worktree, teammate and MCP elicitation events, but the built-in runtime does not fire them yet and reports a notice if configured. async hooks, regex matchers, `onFailure` and skill/subagent-frontmatter configuration remain pending.
 
 ## goals
 

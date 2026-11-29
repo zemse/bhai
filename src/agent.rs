@@ -1063,6 +1063,13 @@ pub(crate) async fn run_configured(
     let signal: Arc<tools::wait::Signal> = Arc::default();
     let exits = tools::bash::Exits::new(Arc::clone(&signal));
     let owner = Some(Arc::clone(&exits));
+    let hook_backends = Arc::new(HookBackends::new(
+        &model,
+        prompt.mcp.clone(),
+        Arc::clone(&policy),
+        judge.clone(),
+        tx.clone(),
+    ));
     // Named as the saved file is, which a resume names after the session it continues.
     let hook_scope = {
         let saved = saved.as_ref().map(|s| s.writer.header.session.clone());
@@ -1072,6 +1079,7 @@ pub(crate) async fn run_configured(
                 .zip(delegation.as_ref())
                 .map(|(own, d)| sessions::path(&d.sessions, own)),
             session_id: saved.unwrap_or_else(|| session_id.clone()),
+            runtime: Some(crate::hooks::Backends(hook_backends.clone())),
             ..Default::default()
         }
     };
@@ -1116,6 +1124,7 @@ pub(crate) async fn run_configured(
     // Built again when `/model` switches, so a child starts on the model its parent is
     // on. What tools there are does not depend on the model, so the schemas hold.
     let build = |prompt: &SystemPrompt, model: &Arc<dyn Model>| {
+        hook_backends.set(model, prompt.mcp.clone());
         if let Some(factory) = &registry_factory {
             return factory(prompt, model);
         }
@@ -5054,6 +5063,159 @@ async fn hooks_for(
         let _ = tx.send(AgentEvent::Info(notice));
     }
     hooks.with_workdir(registry.workdir(policy.hook_roots().1))
+}
+
+/// What prompt, agent and MCP tool handlers run on: the model `/model` last switched to,
+/// the session's permissions and judge, and its MCP servers.
+pub(crate) struct HookBackends {
+    model: Mutex<Arc<dyn Model>>,
+    hub: Mutex<Option<Arc<crate::mcp::Hub>>>,
+    policy: Arc<Policy>,
+    judge: Option<Arc<Judge>>,
+    tx: mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl HookBackends {
+    pub(crate) fn new(
+        model: &Arc<dyn Model>,
+        hub: Option<Arc<crate::mcp::Hub>>,
+        policy: Arc<Policy>,
+        judge: Option<Arc<Judge>>,
+        tx: mpsc::UnboundedSender<AgentEvent>,
+    ) -> Self {
+        Self {
+            model: Mutex::new(Arc::clone(model)),
+            hub: Mutex::new(hub),
+            policy,
+            judge,
+            tx,
+        }
+    }
+
+    fn set(&self, model: &Arc<dyn Model>, hub: Option<Arc<crate::mcp::Hub>>) {
+        *self.model.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(model);
+        *self.hub.lock().unwrap_or_else(|e| e.into_inner()) = hub;
+    }
+
+    /// A conversation of its own, so a handler never touches the session's cached prefix.
+    fn model(&self, name: Option<&str>, tools: &[&str]) -> Arc<dyn Model> {
+        let identity = Identity {
+            name: "hook".to_string(),
+            model: name.map(str::to_string),
+            tools: Some(tools.iter().map(|t| t.to_string()).collect()),
+            ..Identity::default()
+        };
+        let model = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        model.child(&identity)
+    }
+
+    /// `call` decided and run as the model's own would be. A prompt it needs reaches the
+    /// user; the tool's own progress and output stay out of the transcript.
+    async fn execute(&self, registry: &Registry, call: &Value) -> (String, bool) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let never = Arc::new(AtomicBool::new(false));
+        let mut images = Vec::new();
+        let forward = |event: AgentEvent| {
+            if !matches!(
+                event,
+                AgentEvent::ToolStart { .. }
+                    | AgentEvent::ToolProgress(_)
+                    | AgentEvent::ToolOutput(_)
+            ) {
+                let _ = self.tx.send(event);
+            }
+        };
+        let judge = self.judge.as_deref();
+        let run = execute(
+            registry,
+            &self.policy,
+            judge,
+            call,
+            None,
+            &tx,
+            &never,
+            &mut images,
+        );
+        tokio::pin!(run);
+        let out = loop {
+            tokio::select! {
+                out = &mut run => break out,
+                Some(event) = rx.recv() => forward(event),
+            }
+        };
+        while let Ok(event) = rx.try_recv() {
+            forward(event);
+        }
+        out
+    }
+}
+
+impl crate::hooks::Runtime for HookBackends {
+    fn ask<'a>(
+        &'a self,
+        model: Option<&'a str>,
+        instructions: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<String>> {
+        Box::pin(async move {
+            let model = self.model(model, &[]);
+            let never = Arc::new(AtomicBool::new(false));
+            let input = [compact::user_message(text)];
+            let items = model
+                .respond(instructions, &[], &input, &mut |_| {}, &never)
+                .await?;
+            final_text(&items).context("the hook model wrote no answer")
+        })
+    }
+
+    fn verify<'a>(
+        &'a self,
+        model: Option<&'a str>,
+        instructions: &'a str,
+        text: &'a str,
+        turns: usize,
+    ) -> BoxFuture<'a, anyhow::Result<String>> {
+        Box::pin(async move {
+            let names = [tools::read::NAME, tools::bash::NAME];
+            let model = self.model(model, &names);
+            let registry = Registry::new(Vec::new()).only(&names.map(str::to_string));
+            let schemas = registry.schemas();
+            let never = Arc::new(AtomicBool::new(false));
+            let mut history = vec![compact::user_message(text)];
+            for _ in 0..turns {
+                let items = model
+                    .respond(instructions, &schemas, &history, &mut |_| {}, &never)
+                    .await?;
+                history.extend(items.iter().cloned());
+                let calls: Vec<&Value> = items
+                    .iter()
+                    .filter(|item| item["type"] == "function_call")
+                    .collect();
+                if calls.is_empty() {
+                    return final_text(&items).context("the hook agent wrote no answer");
+                }
+                for call in calls {
+                    let (output, _) = self.execute(&registry, call).await;
+                    history.push(json!({"type": "function_call_output",
+                        "call_id": call["call_id"], "output": output}));
+                }
+            }
+            anyhow::bail!("the hook agent did not answer within {turns} calls")
+        })
+    }
+
+    fn mcp<'a>(&'a self, name: &'a str, input: Value) -> BoxFuture<'a, (String, bool)> {
+        Box::pin(async move {
+            let hub = self.hub.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if hub.is_none() {
+                return ("no MCP servers are configured".to_string(), false);
+            }
+            let registry = Registry::empty().with_mcp(hub);
+            let call = json!({"type": "function_call", "name": tools::mcp::CALL,
+                "call_id": "hook", "arguments": json!({"name": name, "arguments": input}).to_string()});
+            self.execute(&registry, &call).await
+        })
+    }
 }
 
 /// Fire `event` with its notices shown; `None` when the turn was interrupted first.
@@ -10683,6 +10845,152 @@ mod tests {
         assert_eq!(input["stop_hook_active"], true);
         assert_eq!(input["last_assistant_message"], "second");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn hook_backends(
+        model: fake::Fake,
+        policy: Policy,
+    ) -> (Arc<HookBackends>, mpsc::UnboundedReceiver<AgentEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let model: Arc<dyn Model> = Arc::new(model);
+        let hub = Arc::new(crate::mcp::Hub::offline(vec![(
+            "scan",
+            vec![crate::mcp::ToolInfo::test("scan", "check", "")],
+        )]));
+        let backends = HookBackends::new(&model, Some(hub), Arc::new(policy), None, tx);
+        (Arc::new(backends), rx)
+    }
+
+    #[tokio::test]
+    async fn a_prompt_hook_keeps_a_child_working_on_its_own_conversation() {
+        use fake::{Fake, say};
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = hooked(
+            &dir,
+            json!({"SubagentStop":[{"hooks":[{"type":"prompt","prompt":"is $ARGUMENTS done?"}]}]}),
+        );
+        let judge = Fake::new(Vec::new()).with_children(vec![
+            vec![say(r#"{"ok": false, "reason": "run the tests"}"#)],
+            vec![say(r#"{"ok": true}"#)],
+        ]);
+        let bodies = Arc::clone(&judge.bodies);
+        let (backends, _events) = hook_backends(judge, Policy::default());
+        let worker = Fake::new(vec![vec![say("first")], vec![say("second")]]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let scope = crate::hooks::Scope {
+            session_id: "parent".into(),
+            runtime: Some(crate::hooks::Backends(backends)),
+            ..Default::default()
+        };
+        let finished = scope
+            .run(run_child(Child {
+                id: "c1",
+                description: "look around",
+                task: "go",
+                prompt: crate::prompt::system_prompt(&[], Vec::new()),
+                model: &worker,
+                policy: &policy,
+                tx: &tx,
+                cancel: &Arc::new(AtomicBool::new(false)),
+                transcript: None,
+                children: &Children::default(),
+                steer: None,
+                judge: None,
+                contract: None,
+                history: Vec::new(),
+                workdir: None,
+                fork: None,
+            }))
+            .await;
+        assert_eq!(finished.steps, 2);
+        assert_eq!(finished.result.unwrap(), "first\nsecond");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        // Each verdict is a call of its own, with no tools and outside the worker's history.
+        for (conversation, body) in bodies.iter() {
+            assert_ne!(conversation, "parent");
+            assert_eq!(body["tools"], json!([]));
+            let text = body["input"][0]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with("is {") && text.contains("\"agent_id\":\"c1\""),
+                "{text}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hook_agent_reads_under_the_sessions_permissions() {
+        use fake::{Fake, call, say};
+        let dir = tools::temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "all green\n").unwrap();
+        let model = Fake::new(Vec::new()).with_children(vec![
+            vec![call("read", json!({"path": file}))],
+            vec![call("bash", json!({"command": "touch made"}))],
+            vec![say(r#"{"ok": true}"#)],
+        ]);
+        let offered = Arc::clone(&model.offered);
+        let bodies = Arc::clone(&model.bodies);
+        let policy = Policy::new(
+            Mode::Auto,
+            crate::permissions::Rules::default(),
+            None,
+            dir.clone(),
+        );
+        let (backends, mut events) = hook_backends(model, policy);
+        let verdict = crate::hooks::Runtime::verify(backends.as_ref(), None, "check", "go", 5)
+            .await
+            .unwrap();
+        assert_eq!(verdict, r#"{"ok": true}"#);
+        assert_eq!(offered.lock().unwrap()[0], ["bash", "read"]);
+        let bodies = bodies.lock().unwrap();
+        let outputs: Vec<&str> = bodies[2].1["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .filter_map(|item| item["output"].as_str())
+            .collect();
+        assert!(outputs[0].contains("all green"), "{outputs:?}");
+        // Auto mode with no judge refuses what the rules leave open, as for the model.
+        assert!(outputs[1].contains("denied by auto policy"), "{outputs:?}");
+        assert!(!dir.join("made").exists());
+        let mut rejected = false;
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(
+                event,
+                AgentEvent::ToolStart { .. } | AgentEvent::ToolOutput(_)
+            ));
+            rejected |= matches!(event, AgentEvent::ToolRejected { .. });
+        }
+        assert!(rejected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_mcp_hook_asks_the_user_as_mcp_call_would() {
+        let (backends, mut events) = hook_backends(fake::Fake::default(), Policy::default());
+        let answer = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if let AgentEvent::Approval { command, reply, .. } = event {
+                    let _ = reply.send(Answer::Reject);
+                    return command;
+                }
+            }
+            String::new()
+        });
+        let (output, ok) = crate::hooks::Runtime::mcp(
+            backends.as_ref(),
+            "mcp__scan__check",
+            json!({"file": "a.rs"}),
+        )
+        .await;
+        assert!(!ok, "{output}");
+        assert!(output.contains("did not run"), "{output}");
+        assert_eq!(answer.await.unwrap(), r#"mcp__scan__check {"file":"a.rs"}"#);
     }
 
     #[tokio::test]

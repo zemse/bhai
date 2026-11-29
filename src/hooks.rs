@@ -1,8 +1,10 @@
-//! Lifecycle hook configuration and bounded command and HTTP handlers.
+//! Lifecycle hook configuration and bounded command, HTTP, MCP tool, prompt and agent
+//! handlers.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -12,6 +14,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::task::futures::TaskLocalFuture;
 
 const OUTPUT_LIMIT: u64 = 64 * 1024;
+/// Model calls an agent handler may make before it must have answered, as in Claude Code.
+pub const AGENT_TURNS: usize = 50;
 
 /// The project's hook file, under the working directory.
 pub const PROJECT: &str = ".bhai/hooks.json";
@@ -84,29 +88,85 @@ enum Handler {
         #[serde(default)]
         timeout: Option<u64>,
     },
+    /// Run as an `mcp_call`, so the call is decided as the model's own would be.
+    McpTool {
+        server: String,
+        tool: String,
+        /// String values take `${path}` from the hook input.
+        #[serde(default)]
+        input: serde_json::Map<String, Value>,
+        #[serde(default)]
+        timeout: Option<u64>,
+    },
+    Prompt {
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+        /// Where `ok: false` would end the turn, hand the reason back instead.
+        #[serde(default, rename = "continueOnBlock")]
+        continue_on_block: bool,
+        #[serde(default)]
+        timeout: Option<u64>,
+    },
+    Agent {
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        timeout: Option<u64>,
+    },
 }
 
 impl Handler {
+    fn configured(&self) -> Option<u64> {
+        let (Self::Command { timeout, .. }
+        | Self::Http { timeout, .. }
+        | Self::McpTool { timeout, .. }
+        | Self::Prompt { timeout, .. }
+        | Self::Agent { timeout, .. }) = self;
+        *timeout
+    }
+
     /// SessionEnd holds up the exit, so as in Claude Code it gets 1.5 seconds unless the
     /// handler asks for more, and never more than 60. PreModelSwitch holds up `/model`.
     fn timeout(&self, event: Event) -> Duration {
-        let (Self::Command { timeout, .. } | Self::Http { timeout, .. }) = self;
-        match (event, timeout) {
+        match (event, self.configured()) {
             (Event::SessionEnd, None) => Duration::from_millis(1500),
-            (Event::SessionEnd, Some(secs)) => Duration::from_secs((*secs).min(60)),
+            (Event::SessionEnd, Some(secs)) => Duration::from_secs(secs.min(60)),
             (Event::PreModelSwitch, None) => Duration::from_secs(30),
+            (_, None) if matches!(self, Self::Prompt { .. }) => Duration::from_secs(30),
             (_, timeout) => Duration::from_secs(timeout.unwrap_or(60)),
         }
     }
 
-    fn validate(&self) -> Result<()> {
-        let (Self::Command { timeout, .. } | Self::Http { timeout, .. }) = self;
-        if timeout.is_some_and(|secs| secs == 0 || secs > 600) {
+    fn validate(&self, event: Event) -> Result<()> {
+        if self
+            .configured()
+            .is_some_and(|secs| secs == 0 || secs > 600)
+        {
             bail!("hook timeout must be between 1 and 600 seconds");
         }
         match self {
             Self::Command { command, .. } if command.trim().is_empty() => {
                 bail!("hook command is empty");
+            }
+            Self::McpTool { server, tool, .. } if server.is_empty() || tool.is_empty() => {
+                bail!("MCP tool hooks need a server and a tool");
+            }
+            Self::McpTool { .. } if event == Event::Setup => {
+                bail!("Setup runs only command hooks");
+            }
+            Self::Prompt { prompt, .. } | Self::Agent { prompt, .. }
+                if prompt.trim().is_empty() =>
+            {
+                bail!("hook prompt is empty");
+            }
+            // Claude Code takes prompt handlers on PermissionRequest, but not agents.
+            Self::Prompt { .. } if !judges(event) && event != Event::PermissionRequest => {
+                bail!("{event:?} does not take prompt hooks");
+            }
+            Self::Agent { .. } if !judges(event) => {
+                bail!("{event:?} does not take agent hooks");
             }
             Self::Http { url, .. } => {
                 let url = reqwest::Url::parse(url)?;
@@ -132,10 +192,63 @@ pub struct Scope {
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
     pub agent_transcript_path: Option<PathBuf>,
+    /// What prompt, agent and MCP tool handlers run on; without it they run nowhere.
+    pub runtime: Option<Backends>,
+}
+
+/// The session's model, permissions and MCP servers, as the handlers that need them see
+/// them. Tests stand in a fake.
+pub trait Runtime: Send + Sync {
+    /// One model call with no tools, on `model` or the session's: the answer's text.
+    fn ask<'a>(
+        &'a self,
+        model: Option<&'a str>,
+        instructions: &'a str,
+        text: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<String>>;
+
+    /// A verifier that may read and search under the session's permissions before it
+    /// answers, in at most `turns` model calls: its final text.
+    fn verify<'a>(
+        &'a self,
+        model: Option<&'a str>,
+        instructions: &'a str,
+        text: &'a str,
+        turns: usize,
+    ) -> futures_util::future::BoxFuture<'a, Result<String>>;
+
+    /// `mcp__server__tool` called with `input` under the session's permissions: what it
+    /// answered and whether it succeeded.
+    fn mcp<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+    ) -> futures_util::future::BoxFuture<'a, (String, bool)>;
+}
+
+#[derive(Clone)]
+pub struct Backends(pub Arc<dyn Runtime>);
+
+impl std::fmt::Debug for Backends {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Backends")
+    }
+}
+
+impl PartialEq for Backends {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 tokio::task_local! {
     static SCOPE: Scope;
+    /// Set while a handler runs, so nothing it does fires another hook.
+    static HANDLING: ();
+}
+
+fn handling() -> bool {
+    HANDLING.try_with(|_| ()).is_ok()
 }
 
 impl Scope {
@@ -268,13 +381,16 @@ impl Hooks {
     /// The hooks `policy` puts in force, with its mode, run in its working directory.
     pub async fn of(policy: &crate::permissions::Policy) -> (Self, Vec<String>) {
         let (home, cwd, trusted) = policy.hook_roots();
+        if handling() {
+            return (Self::default(), Vec::new());
+        }
         let (hooks, notices) = Self::load(home, cwd, trusted).await;
         (hooks.with_mode(policy.mode()), notices)
     }
 
     /// Whether any handler is configured for `event`, so a caller can skip building input.
     pub fn any(&self, event: Event) -> bool {
-        self.settings.iter().any(|s| s.hooks.contains_key(&event))
+        !handling() && self.settings.iter().any(|s| s.hooks.contains_key(&event))
     }
 
     async fn read(path: &Path) -> Result<Option<Settings>> {
@@ -285,11 +401,11 @@ impl Hooks {
         };
         let bytes = bounded(file).await?;
         let settings: Settings = serde_json::from_slice(&bytes)?;
-        for groups in settings.hooks.values() {
+        for (event, groups) in &settings.hooks {
             for group in groups {
                 validate_matcher(&group.matcher)?;
                 for handler in &group.hooks {
-                    handler.validate()?;
+                    handler.validate(*event)?;
                 }
             }
         }
@@ -305,7 +421,7 @@ impl Hooks {
     ) -> futures_util::future::BoxFuture<'a, Outcome> {
         Box::pin(async move {
             let mut outcome = Outcome::default();
-            if crate::privacy::active() {
+            if crate::privacy::active() || handling() {
                 return outcome;
             }
             let Some(object) = input.as_object_mut() else {
@@ -317,7 +433,9 @@ impl Hooks {
             if let Some(mode) = self.mode {
                 object.insert("permission_mode".into(), json!(mode));
             }
-            Scope::current().fill(object);
+            let scope = Scope::current();
+            scope.fill(object);
+            let runtime = scope.runtime.map(|backends| backends.0);
             let mut groups: Vec<&Group> = Vec::new();
             for settings in &self.settings {
                 if let Some(found) = settings.hooks.get(&event) {
@@ -329,9 +447,22 @@ impl Hooks {
                     continue;
                 }
                 for handler in &group.hooks {
-                    let result =
-                        tokio::time::timeout(handler.timeout(event), self.run(handler, &input))
-                            .await;
+                    let deadline = handler.timeout(event);
+                    if matches!(handler, Handler::Prompt { .. } | Handler::Agent { .. }) {
+                        let judged =
+                            HANDLING.scope((), judge(runtime.as_deref(), handler, event, &input));
+                        match tokio::time::timeout(deadline, judged).await {
+                            Ok(Ok(Some(verdict))) => verdict.apply(event, &mut outcome),
+                            Ok(Ok(None)) => {}
+                            Ok(Err(error)) => {
+                                outcome.notices.push(format!("hook failed: {error:#}"))
+                            }
+                            Err(_) => outcome.notices.push("hook timed out".into()),
+                        }
+                        continue;
+                    }
+                    let run = HANDLING.scope((), self.run(runtime.as_deref(), handler, &input));
+                    let result = tokio::time::timeout(deadline, run).await;
                     match result {
                         Ok(Ok((code, stdout, stderr))) => {
                             if code == 2 {
@@ -377,8 +508,35 @@ impl Hooks {
         })
     }
 
-    async fn run(&self, handler: &Handler, input: &Value) -> Result<(i32, String, String)> {
+    async fn run(
+        &self,
+        runtime: Option<&dyn Runtime>,
+        handler: &Handler,
+        input: &Value,
+    ) -> Result<(i32, String, String)> {
         match handler {
+            // The tool's text stands as a command's stdout would.
+            Handler::McpTool {
+                server,
+                tool,
+                input: arguments,
+                ..
+            } => {
+                let runtime = runtime.context("MCP tool hooks need a session to run in")?;
+                let name = format!("mcp__{server}__{tool}");
+                let arguments = substitute(&Value::Object(arguments.clone()), input);
+                let (text, ok) = runtime.mcp(&name, arguments).await;
+                if !ok {
+                    bail!("{name}: {}", text.trim());
+                }
+                if text.len() > OUTPUT_LIMIT as usize {
+                    bail!("hook output exceeds 64 KiB");
+                }
+                Ok((0, text, String::new()))
+            }
+            Handler::Prompt { .. } | Handler::Agent { .. } => {
+                bail!("prompt and agent hooks answer with a verdict")
+            }
             Handler::Command { command, .. } => {
                 let mut process = tokio::process::Command::new("/bin/bash");
                 crate::childenv::scrub(&mut process);
@@ -475,6 +633,190 @@ async fn bounded(reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+const PROMPT_INSTRUCTIONS: &str = "You check a condition for a coding agent's lifecycle hook. \
+The hook's instructions and its JSON input follow. Answer with one JSON object and nothing \
+else: {\"ok\": true} when the condition holds, or {\"ok\": false, \"reason\": \"...\"} when it \
+does not, the reason saying what is missing. Add \"impossible\": true only when the condition \
+can never hold, so asking again would not help.";
+
+const AGENT_INSTRUCTIONS: &str = "You verify a condition for a coding agent's lifecycle hook. \
+The hook's instructions and its JSON input follow. Read files and run read-only commands as \
+you need to check it, and change nothing. Then answer with one JSON object and nothing else: \
+{\"ok\": true} when the condition holds, or {\"ok\": false, \"reason\": \"...\"} when it does \
+not, the reason saying what is missing.";
+
+/// What a prompt or agent handler decided.
+#[derive(Debug, Deserialize, PartialEq)]
+struct Verdict {
+    ok: bool,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    impossible: bool,
+    /// Hand the reason back rather than end the turn; agents always do.
+    #[serde(skip)]
+    carry_on: bool,
+}
+
+impl Verdict {
+    /// Read the model's answer. Anything that does not hold the agreed object is an
+    /// error, so it never counts as a decision.
+    fn parse(text: &str) -> Result<Self> {
+        let text = text.trim();
+        let object = text
+            .find('{')
+            .zip(text.rfind('}'))
+            .filter(|(start, end)| start < end)
+            .map_or(text, |(start, end)| &text[start..=end]);
+        serde_json::from_str(object).context("the hook model did not answer {\"ok\": ...}")
+    }
+
+    /// `ok: false` as Claude Code takes it on `event`. bhai ends a turn only where a
+    /// handler can already halt it, so elsewhere a refusal is the event's own block.
+    fn apply(self, event: Event, outcome: &mut Outcome) {
+        if self.ok {
+            return;
+        }
+        let reason = self
+            .reason
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or_else(|| "Blocked by a lifecycle hook".into());
+        match event {
+            Event::Stop | Event::SubagentStop if self.impossible => {}
+            Event::PreToolUse => {
+                if !self.carry_on {
+                    outcome.halt = Some(reason.clone());
+                }
+                outcome.blocked = Some(reason);
+            }
+            Event::PostToolUse if !self.carry_on => {
+                outcome.halt = Some(reason.clone());
+                outcome.context.push(reason);
+            }
+            Event::PostToolUse | Event::PostToolUseFailure => outcome.context.push(reason),
+            _ => outcome.blocked = Some(reason),
+        }
+    }
+}
+
+/// A prompt or agent handler's verdict, `None` for one that has nothing to decide here.
+async fn judge(
+    runtime: Option<&dyn Runtime>,
+    handler: &Handler,
+    event: Event,
+    input: &Value,
+) -> Result<Option<Verdict>> {
+    // No verdict decides these: the denial already happened, and a request is denied
+    // only through a command handler's decision. So no model is asked.
+    if matches!(event, Event::PermissionDenied | Event::PermissionRequest) {
+        return Ok(None);
+    }
+    let runtime = runtime.context("prompt and agent hooks need a session model")?;
+    let text = match handler {
+        Handler::Prompt { prompt, model, .. } => {
+            runtime
+                .ask(
+                    model.as_deref(),
+                    PROMPT_INSTRUCTIONS,
+                    &render(prompt, input),
+                )
+                .await?
+        }
+        Handler::Agent { prompt, model, .. } => {
+            runtime
+                .verify(
+                    model.as_deref(),
+                    AGENT_INSTRUCTIONS,
+                    &render(prompt, input),
+                    AGENT_TURNS,
+                )
+                .await?
+        }
+        _ => return Ok(None),
+    };
+    if text.len() > OUTPUT_LIMIT as usize {
+        bail!("hook output exceeds 64 KiB");
+    }
+    let mut verdict = Verdict::parse(&text)?;
+    match handler {
+        Handler::Prompt {
+            continue_on_block, ..
+        } => verdict.carry_on = *continue_on_block,
+        _ => {
+            verdict.carry_on = true;
+            verdict.impossible = false;
+        }
+    }
+    Ok(Some(verdict))
+}
+
+/// `prompt` with `$ARGUMENTS` replaced by the input and `\$` by `$`; the input goes after
+/// a prompt that never asks for it, since the model cannot judge without it.
+fn render(prompt: &str, input: &Value) -> String {
+    let arguments = input.to_string();
+    let mut out = String::with_capacity(prompt.len());
+    let mut placed = false;
+    let mut rest = prompt;
+    while let Some(at) = rest.find(['$', '\\']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("\\$") {
+            out.push('$');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("$ARGUMENTS") {
+            out.push_str(&arguments);
+            placed = true;
+            rest = after;
+        } else {
+            out.push_str(&rest[..1]);
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    if !placed {
+        out.push_str("\n\nHook input:\n");
+        out.push_str(&arguments);
+    }
+    out
+}
+
+/// `template` with each `${path}` in its strings replaced by that field of `input`, a
+/// dotted path such as `tool_input.file_path`; a missing field is empty.
+fn substitute(template: &Value, input: &Value) -> Value {
+    match template {
+        Value::String(text) => {
+            let mut out = String::new();
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("${") {
+                let Some(len) = rest[start..].find('}') else {
+                    break;
+                };
+                out.push_str(&rest[..start]);
+                let path = &rest[start + 2..start + len];
+                let found = path.split('.').try_fold(input, |value, key| match value {
+                    Value::Array(items) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
+                    _ => value.get(key),
+                });
+                match found {
+                    Some(Value::String(value)) => out.push_str(value),
+                    Some(Value::Null) | None => {}
+                    Some(value) => out.push_str(&value.to_string()),
+                }
+                rest = &rest[start + len + 1..];
+            }
+            out.push_str(rest);
+            Value::String(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|v| substitute(v, input)).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), substitute(value, input)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn validate_matcher(pattern: &str) -> Result<()> {
     if pattern
         .chars()
@@ -538,6 +880,25 @@ fn takes_matcher(event: Event) -> bool {
 /// context for the next request.
 fn plain(event: Event) -> bool {
     matches!(event, Event::PreCompact | Event::PostModelSwitch)
+}
+
+/// Where Claude Code runs prompt and agent handlers.
+fn judges(event: Event) -> bool {
+    matches!(
+        event,
+        Event::PermissionDenied
+            | Event::PostToolBatch
+            | Event::PostToolUse
+            | Event::PostToolUseFailure
+            | Event::PreToolUse
+            | Event::Stop
+            | Event::SubagentStop
+            | Event::TaskCompleted
+            | Event::TaskCreated
+            | Event::TeammateIdle
+            | Event::UserPromptExpansion
+            | Event::UserPromptSubmit
+    )
 }
 
 /// Exit code 2 and `decision: "block"` decide these; PermissionRequest decides only
@@ -703,7 +1064,315 @@ mod tests {
     #[test]
     fn unknown_handlers_and_events_are_errors() {
         assert!(serde_json::from_value::<Settings>(json!({"hooks":{"Typo":[]}})).is_err());
-        assert!(serde_json::from_value::<Handler>(json!({"type":"prompt","prompt":"ok"})).is_err());
+        assert!(serde_json::from_value::<Handler>(json!({"type":"script","prompt":"ok"})).is_err());
+        assert!(
+            serde_json::from_value::<Handler>(json!({"type":"prompt","prompt":"ok","command":"x"}))
+                .is_err()
+        );
+    }
+
+    /// Answers every prompt and agent with `answer` and every MCP tool with `mcp`, and
+    /// records what it was asked. With `inner`, each question fires that engine's Stop.
+    #[derive(Default)]
+    struct Fake {
+        answer: String,
+        mcp: (String, bool),
+        asked: std::sync::Mutex<Vec<(String, Option<String>, String)>>,
+        inner: Option<Hooks>,
+    }
+
+    impl Fake {
+        fn answering(answer: &str) -> Arc<Self> {
+            Arc::new(Self {
+                answer: answer.into(),
+                ..Self::default()
+            })
+        }
+
+        fn record(&self, kind: &str, model: Option<&str>, text: String) {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((kind.into(), model.map(str::to_string), text));
+        }
+
+        fn asked(&self) -> Vec<(String, Option<String>, String)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl Runtime for Fake {
+        fn ask<'a>(
+            &'a self,
+            model: Option<&'a str>,
+            instructions: &'a str,
+            text: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Result<String>> {
+            Box::pin(async move {
+                assert_eq!(instructions, PROMPT_INSTRUCTIONS);
+                self.record("prompt", model, text.into());
+                if let Some(inner) = &self.inner {
+                    assert_eq!(
+                        inner.fire(Event::Stop, "", json!({})).await,
+                        Outcome::default()
+                    );
+                }
+                Ok(self.answer.clone())
+            })
+        }
+
+        fn verify<'a>(
+            &'a self,
+            model: Option<&'a str>,
+            instructions: &'a str,
+            text: &'a str,
+            turns: usize,
+        ) -> futures_util::future::BoxFuture<'a, Result<String>> {
+            Box::pin(async move {
+                assert_eq!(instructions, AGENT_INSTRUCTIONS);
+                assert_eq!(turns, AGENT_TURNS);
+                self.record("agent", model, text.into());
+                Ok(self.answer.clone())
+            })
+        }
+
+        fn mcp<'a>(
+            &'a self,
+            name: &'a str,
+            input: Value,
+        ) -> futures_util::future::BoxFuture<'a, (String, bool)> {
+            Box::pin(async move {
+                self.record("mcp", None, format!("{name} {input}"));
+                self.mcp.clone()
+            })
+        }
+    }
+
+    fn configured(event: &str, handler: Value) -> Hooks {
+        Hooks {
+            settings: vec![
+                serde_json::from_value(json!({"hooks":{event:[{"hooks":[handler]}]}})).unwrap(),
+            ],
+            cwd: std::env::temp_dir(),
+            mode: None,
+        }
+    }
+
+    async fn fired(engine: &Hooks, runtime: Arc<Fake>, event: Event, input: Value) -> Outcome {
+        let scope = Scope {
+            runtime: Some(Backends(runtime)),
+            ..Scope::default()
+        };
+        scope.run(engine.fire(event, "bash", input)).await
+    }
+
+    #[tokio::test]
+    async fn prompt_and_agent_handlers_load_only_where_claude_code_runs_them() {
+        let dir = crate::tools::temp_dir();
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".config/bhai")).unwrap();
+        let load = |hooks: Value| {
+            let home = home.clone();
+            let dir = dir.clone();
+            async move {
+                std::fs::write(
+                    home.join(".config/bhai/hooks.json"),
+                    serde_json::to_vec(&json!({ "hooks": hooks })).unwrap(),
+                )
+                .unwrap();
+                Hooks::load(Some(&home), &dir, false).await
+            }
+        };
+        let prompt = json!({"type":"prompt","prompt":"check"});
+        let agent = json!({"type":"agent","prompt":"check"});
+        let mcp = json!({"type":"mcp_tool","server":"s","tool":"t"});
+        for hooks in [
+            json!({"Stop":[{"hooks":[prompt, agent]}]}),
+            json!({"PermissionRequest":[{"hooks":[prompt]}]}),
+            json!({"SessionStart":[{"hooks":[mcp]}]}),
+        ] {
+            let (engine, notices) = load(hooks.clone()).await;
+            assert!(notices.is_empty(), "{hooks}: {notices:?}");
+            assert_eq!(engine.settings.len(), 1);
+        }
+        for hooks in [
+            json!({"SessionStart":[{"hooks":[prompt]}]}),
+            json!({"PreCompact":[{"hooks":[agent]}]}),
+            json!({"PermissionRequest":[{"hooks":[agent]}]}),
+            json!({"Setup":[{"hooks":[mcp]}]}),
+            json!({"Stop":[{"hooks":[{"type":"prompt","prompt":" "}]}]}),
+            json!({"Stop":[{"hooks":[{"type":"mcp_tool","server":"","tool":"t"}]}]}),
+        ] {
+            let (engine, notices) = load(hooks.clone()).await;
+            assert!(engine.settings.is_empty(), "{hooks}");
+            assert_eq!(notices.len(), 1, "{hooks}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prompts_get_their_arguments_and_tools_their_fields() {
+        let input = json!({"tool_input": {"file_path": "a.rs", "n": 2}, "list": ["x"]});
+        assert_eq!(
+            render("check $ARGUMENTS for \\$1.00", &json!({"a": 1})),
+            "check {\"a\":1} for $1.00"
+        );
+        assert_eq!(render("$5 left", &json!({})), "$5 left\n\nHook input:\n{}");
+        assert_eq!(
+            substitute(
+                &json!({"path": "${tool_input.file_path}", "nested": ["n=${tool_input.n}"],
+                    "first": "${list.0}", "missing": "<${nope.x}>", "count": 3}),
+                &input
+            ),
+            json!({"path": "a.rs", "nested": ["n=2"], "first": "x", "missing": "<>", "count": 3})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_refusal_is_the_events_own_block() {
+        let refuse = r#"Sure. {"ok": false, "reason": "tests fail"}"#;
+        let stop = configured(
+            "Stop",
+            json!({"type":"prompt","prompt":"done? $ARGUMENTS","model":"small"}),
+        );
+        let fake = Fake::answering(refuse);
+        let result = fired(&stop, fake.clone(), Event::Stop, json!({"x": 1})).await;
+        assert_eq!(result.blocked.as_deref(), Some("tests fail"));
+        assert!(result.halt.is_none());
+        let asked = fake.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].1.as_deref(), Some("small"));
+        assert!(
+            asked[0].2.starts_with("done? {")
+                && asked[0].2.contains("\"hook_event_name\":\"Stop\"")
+        );
+        // A condition that can never hold lets the stop through.
+        let never = Fake::answering(r#"{"ok": false, "reason": "no", "impossible": true}"#);
+        assert_eq!(
+            fired(&stop, never, Event::Stop, json!({})).await,
+            Outcome::default()
+        );
+        assert_eq!(
+            fired(
+                &stop,
+                Fake::answering(r#"{"ok": true}"#),
+                Event::Stop,
+                json!({})
+            )
+            .await,
+            Outcome::default()
+        );
+
+        let tool = configured("PreToolUse", json!({"type":"prompt","prompt":"safe?"}));
+        let result = fired(&tool, Fake::answering(refuse), Event::PreToolUse, json!({})).await;
+        assert_eq!(result.blocked.as_deref(), Some("tests fail"));
+        assert_eq!(result.halt.as_deref(), Some("tests fail"));
+        let tool = configured(
+            "PreToolUse",
+            json!({"type":"prompt","prompt":"safe?","continueOnBlock":true}),
+        );
+        let result = fired(&tool, Fake::answering(refuse), Event::PreToolUse, json!({})).await;
+        assert!(result.blocked.is_some() && result.halt.is_none());
+        let after = configured(
+            "PostToolUseFailure",
+            json!({"type":"prompt","prompt":"why?"}),
+        );
+        let result = fired(
+            &after,
+            Fake::answering(refuse),
+            Event::PostToolUseFailure,
+            json!({}),
+        )
+        .await;
+        assert_eq!(result.context, ["tests fail"]);
+        assert!(result.blocked.is_none() && result.halt.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_agent_refusal_carries_on_and_ignores_impossible() {
+        let agent = configured("PreToolUse", json!({"type":"agent","prompt":"verify"}));
+        let fake = Fake::answering(r#"{"ok": false, "reason": "unsafe"}"#);
+        let result = fired(&agent, fake.clone(), Event::PreToolUse, json!({})).await;
+        assert_eq!(result.blocked.as_deref(), Some("unsafe"));
+        assert!(result.halt.is_none());
+        assert_eq!(fake.asked()[0].0, "agent");
+        let stop = configured("Stop", json!({"type":"agent","prompt":"verify"}));
+        let never = Fake::answering(r#"{"ok": false, "reason": "no", "impossible": true}"#);
+        assert_eq!(
+            fired(&stop, never, Event::Stop, json!({}))
+                .await
+                .blocked
+                .as_deref(),
+            Some("no")
+        );
+        let handler: Handler =
+            serde_json::from_value(json!({"type":"agent","prompt":"verify"})).unwrap();
+        assert_eq!(handler.timeout(Event::Stop), Duration::from_secs(60));
+        let handler: Handler =
+            serde_json::from_value(json!({"type":"prompt","prompt":"verify"})).unwrap();
+        assert_eq!(handler.timeout(Event::Stop), Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn unanswered_or_unrunnable_verdicts_are_not_decisions() {
+        let stop = configured("Stop", json!({"type":"prompt","prompt":"done?"}));
+        let result = fired(&stop, Fake::answering("I think so"), Event::Stop, json!({})).await;
+        assert!(result.blocked.is_none());
+        assert_eq!(result.notices.len(), 1);
+        let result = stop.fire(Event::Stop, "", json!({})).await;
+        assert!(result.blocked.is_none());
+        assert!(
+            result.notices[0].contains("session model"),
+            "{:?}",
+            result.notices
+        );
+        // The permission flow is not a model's to decide, so none is asked.
+        let request = configured("PermissionRequest", json!({"type":"prompt","prompt":"ok?"}));
+        let fake = Fake::answering(r#"{"ok": false}"#);
+        let result = fired(&request, fake.clone(), Event::PermissionRequest, json!({})).await;
+        assert_eq!(result, Outcome::default());
+        assert!(fake.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_mcp_tool_answers_as_a_command_would() {
+        let engine = configured(
+            "PreToolUse",
+            json!({"type":"mcp_tool","server":"scan","tool":"check",
+                "input":{"file":"${tool_input.file_path}"}}),
+        );
+        let fake = Arc::new(Fake {
+            mcp: (r#"{"decision":"block","reason":"secret"}"#.into(), true),
+            ..Fake::default()
+        });
+        let input = json!({"tool_input": {"file_path": "key.pem"}});
+        let result = fired(&engine, fake.clone(), Event::PreToolUse, input.clone()).await;
+        assert_eq!(result.blocked.as_deref(), Some("secret"));
+        assert_eq!(fake.asked()[0].2, r#"mcp__scan__check {"file":"key.pem"}"#);
+        let failed = Arc::new(Fake {
+            mcp: ("Blocked by the user's permission settings".into(), false),
+            ..Fake::default()
+        });
+        let result = fired(&engine, failed, Event::PreToolUse, input).await;
+        assert!(result.blocked.is_none());
+        assert_eq!(result.notices.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_handler_never_fires_hooks_itself() {
+        let stop = json!({"type":"prompt","prompt":"done?"});
+        let fake = Arc::new(Fake {
+            answer: r#"{"ok": true}"#.into(),
+            inner: Some(configured("Stop", stop.clone())),
+            ..Fake::default()
+        });
+        let engine = configured("Stop", stop);
+        assert_eq!(
+            fired(&engine, fake.clone(), Event::Stop, json!({})).await,
+            Outcome::default()
+        );
+        // The inner Stop asked nothing, so only the outer handler reached the model.
+        assert_eq!(fake.asked().len(), 1);
     }
 
     #[test]
@@ -991,7 +1660,7 @@ mod tests {
         let long = handler(json!(600));
         assert_eq!(long.timeout(Event::SessionEnd), Duration::from_secs(60));
         assert_eq!(long.timeout(Event::Stop), Duration::from_secs(600));
-        assert!(handler(json!(0)).validate().is_err());
+        assert!(handler(json!(0)).validate(Event::Stop).is_err());
     }
 
     #[tokio::test]
