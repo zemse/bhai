@@ -18,7 +18,8 @@ const MAX_FILE: usize = 64 * 1024;
 const WARN_TOTAL: usize = 32 * 1024;
 
 /// Project instruction files looked for in each directory, in this order.
-const PROJECT_FILES: [&str; 5] = [
+const PROJECT_FILES: [&str; 6] = [
+    "AGENT.md",
     "AGENTS.md",
     "AGENTS.local.md",
     "CLAUDE.md",
@@ -559,27 +560,31 @@ mod tests {
     }
 
     #[test]
-    fn agents_local_loads_from_root_to_cwd_and_singular_agent_is_ignored() {
+    fn agent_and_agents_local_load_from_root_to_cwd() {
         let f = Fixture::new();
         f.write("home/repo/AGENTS.md", "root agents");
         f.write("home/repo/AGENTS.local.md", "root local");
-        f.write("home/repo/AGENT.md", "ignored root alias");
+        f.write("home/repo/AGENT.md", "root agent");
         f.write("home/repo/sub/AGENTS.md", "sub agents");
         f.write("home/repo/sub/AGENTS.local.md", "sub local");
-        f.write("home/repo/sub/AGENT.md", "ignored sub alias");
+        f.write("home/repo/sub/AGENT.md", "sub agent");
         let loaded = load(&project_only(), &f.roots);
         let labels: Vec<_> = loaded.files.iter().map(|f| f.label.as_str()).collect();
         assert_eq!(
             labels,
             [
+                "~/repo/AGENT.md",
                 "~/repo/AGENTS.md",
                 "~/repo/AGENTS.local.md",
+                "./AGENT.md",
                 "./AGENTS.md",
                 "./AGENTS.local.md",
             ]
         );
-        assert_eq!(loaded.files[1].content, "root local");
-        assert_eq!(loaded.files[3].content, "sub local");
+        assert_eq!(loaded.files[0].content, "root agent");
+        assert_eq!(loaded.files[2].content, "root local");
+        assert_eq!(loaded.files[3].content, "sub agent");
+        assert_eq!(loaded.files[5].content, "sub local");
         assert!(loaded.skipped.is_empty());
     }
 

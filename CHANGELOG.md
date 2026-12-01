@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-01
+
+- Project instruction discovery loads `AGENT.md` alongside `AGENTS.md`, from the project root down to the working directory.
+
 ## 2026-11-28
 
 - `/hooks` with no arguments now lists the hooks in force, one file at a time: each line gives the event, the matcher, the handler kind and what it runs (a command, URL, MCP tool or prompt, cut to one line), with async, model and timeout. Events bhai does not fire yet are marked, a project file is shown as held back until `/trust` covers the project, and a file that fails to load is named with its error; the usage text for `/hooks import` follows. The same text, with secrets redacted, is served at `GET /hooks` on the debug server behind the token. It is refused from `bhai attach`, as import is, and it does not show hooks carried in an agent file's frontmatter. `hooks::WIRED` now lists the 21 events bhai fires, and an end-to-end test runs one session on the fake backend through all of them, checking each input for the common fields and the ones Claude Code's hooks reference documents for that event. That turned up one mismatch, now fixed and visible to existing hooks: `PostToolUse` and `PostToolUseFailure` carry `duration_ms`, success no longer sends `error: null`, and failure sends `error` and `is_interrupt` in place of `tool_response`. Reference fields bhai has no source for yet (`prompt_id`, `effort`, `session_title`, `command_source`, `mcp_server`, `background_tasks`, the pricing fields) are still left out.
