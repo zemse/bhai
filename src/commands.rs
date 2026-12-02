@@ -108,6 +108,11 @@ pub const COMMANDS: &[Command] = &[
         args: "",
         help: "put .bhai/MEMORY.md back as it was before the last memory review",
     },
+    Command {
+        name: "prompt-history",
+        args: "",
+        help: "search past prompts and put one back in the input",
+    },
     // No args hint, though it takes words to filter by: the list is the usual way in.
     Command {
         name: "sessions",

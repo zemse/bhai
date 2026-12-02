@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-02
+
+- `/prompt-history` opens the searchable prompt history, with a pick returned to the input for editing. The command itself is not saved in the history.
+
 ## 2026-12-01
 
 - Project instruction discovery loads `AGENT.md` alongside `AGENTS.md`, from the project root down to the working directory.

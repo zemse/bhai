@@ -401,6 +401,7 @@ const STOP_WINDOW: Duration = Duration::from_secs(3);
 const ATTACHED: &[&str] = &[
     "help",
     "context",
+    "prompt-history",
     "quit",
     "exit",
     "minimise",
@@ -2115,6 +2116,7 @@ impl App {
             || self.session.privacy.active()
             || self.attached().is_some()
             || message.starts_with("/private")
+            || (self.inside.is_none() && message == "/prompt-history")
         {
             self.history.end_walk();
         } else if let Err(e) = {
@@ -2510,6 +2512,10 @@ impl App {
             self.mouse = !self.mouse;
             self.selection = None;
             self.note(Entry::Info(mouse_notice(self.mouse)));
+            return;
+        }
+        if message == "/prompt-history" {
+            self.search = Some(Search::new(self.history.entries()));
             return;
         }
         if let Some(rest) = message.strip_prefix("/sessions")
@@ -5895,6 +5901,30 @@ mod tests {
         app.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.search.is_none());
         assert_eq!(app.input.value(), "fix the lexer", "ctrl+c only closes it");
+    }
+
+    #[test]
+    fn prompt_history_command_opens_search_without_recording_itself() {
+        let mut app = App::detached();
+        type_text(&mut app, "/prompt-history");
+        app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.search.as_ref().unwrap().is_empty());
+        app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.search.is_some());
+        app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.search.is_none());
+        assert!(app.history.entries().is_empty());
+
+        for text in ["older prompt\nwith two lines", "newer prompt"] {
+            app.history.push(text).unwrap();
+        }
+        type_text(&mut app, "/prompt-history");
+        app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        type_text(&mut app, "older");
+        app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.search.is_none());
+        assert_eq!(app.input.value(), "older prompt\nwith two lines");
+        assert_eq!(app.history.entries().len(), 2);
     }
 
     fn with_skill(name: &str) -> App {
