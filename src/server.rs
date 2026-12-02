@@ -650,12 +650,159 @@ fn admit(session: &Session, text: &str) -> Result<Value, (StatusCode, String)> {
             Err(e) => Err((StatusCode::CONFLICT, e.to_string())),
         };
     }
-    match session.submit(text.to_string()) {
+    let prompt = match crate::commands::command(text) {
+        Some((name, input)) => {
+            if let Some(result) = slash(session, name, input) {
+                return result;
+            }
+            if crate::commands::COMMANDS
+                .iter()
+                .any(|command| command.name == name)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("/{name} is not available from the web view"),
+                ));
+            }
+            if crate::commands::skill(name, &session.skills()).is_none() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("no command or skill called /{name}"),
+                ));
+            }
+            crate::session::Prompt::shown_as(
+                crate::commands::skill_prompt(name, input),
+                text.to_string(),
+            )
+        }
+        None => crate::session::Prompt::from(text.to_string()),
+    };
+    submitted(session.submit(prompt))
+}
+
+fn submitted(
+    result: Result<Submitted, crate::session::SubmitError>,
+) -> Result<Value, (StatusCode, String)> {
+    match result {
         Ok(Submitted::Started) => Ok(json!({ "ok": true })),
         Ok(Submitted::Queued { position }) => Ok(json!({ "ok": true, "queued": position })),
-        // A busy session queues instead of refusing, so the agent is gone.
         Err(e) => Err((StatusCode::SERVICE_UNAVAILABLE, e.to_string())),
     }
+}
+
+/// Commands that operate on a session without a terminal view.
+fn slash(
+    session: &Session,
+    name: &str,
+    input: &str,
+) -> Option<Result<Value, (StatusCode, String)>> {
+    let bad = |message: String| (StatusCode::BAD_REQUEST, message);
+    let conflict = |error: crate::session::SubmitError| (StatusCode::CONFLICT, error.to_string());
+    let message = |text: String| Ok(json!({"ok": true, "message": text}));
+    let result = match (name, input) {
+        ("help", "") => message(
+            "Commands here: /name, /rename, /private, /clear, /compact, /compact-then, \
+/btw, /fork, /goal, /plan, /queue, /skills, /hooks, /permissions, /allow, /trust, \
+/untrust, /model, /effort, /fast, and loaded skills. Terminal-only commands are unavailable."
+                .into(),
+        ),
+        ("compact", rest) => {
+            submitted(session.compact(Some(rest.to_string()).filter(|s| !s.is_empty())))
+        }
+        ("goal", rest) => session
+            .set_goal(rest)
+            .map(|()| json!({"ok": true}))
+            .map_err(bad),
+        ("plan", "") => message(session.plan().map_or("There is no plan.".into(), |plan| {
+            format!("{}\n{}", plan.line(), plan.text())
+        })),
+        ("queue", "") => message(match session.queued() {
+            queue if queue.is_empty() => "queue: nothing waiting".into(),
+            queue => queue
+                .iter()
+                .enumerate()
+                .map(|(i, text)| format!("{}. {}", i + 1, text))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }),
+        ("queue", "clear") => message(format!(
+            "dropped {} queued prompt(s)",
+            session.clear_queue()
+        )),
+        ("skills", "") => {
+            let skills = session.skills();
+            message(if skills.is_empty() {
+                "skills: none loaded".into()
+            } else {
+                skills
+                    .iter()
+                    .map(|skill| format!("{}: {}", skill.name, skill.description))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        ("hooks", "") => session
+            .hooks()
+            .map(|text| json!({"ok": true, "message": text}))
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string())),
+        ("permissions", "") => message(session.permissions()),
+        ("allow", rest) if !rest.is_empty() => session
+            .allow(rest)
+            .map(|text| json!({"ok": true, "message": text}))
+            .map_err(|e| bad(format!("{e:#}"))),
+        ("trust", "") => session
+            .trust()
+            .map(|text| json!({"ok": true, "message": text}))
+            .map_err(|e| bad(format!("{e:#}"))),
+        ("untrust", "") => session
+            .untrust()
+            .map(|text| json!({"ok": true, "message": text}))
+            .map_err(|e| bad(format!("{e:#}"))),
+        ("model", "") => {
+            let (model, effort) = session.model();
+            message(format!(
+                "model: {model} ({effort}); use /model <name> [effort] or the model controls"
+            ))
+        }
+        ("model", rest) => {
+            let (model, effort) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let effort = if effort.trim().is_empty() {
+                session.model().1
+            } else {
+                effort.trim().to_string()
+            };
+            session
+                .set_model(model.to_string(), effort, None)
+                .map(|()| json!({"ok": true}))
+                .map_err(conflict)
+        }
+        ("effort", "") => message(format!("effort: {}", session.model().1)),
+        ("effort", rest) => session
+            .set_model(session.model().0, rest.to_string(), None)
+            .map(|()| json!({"ok": true}))
+            .map_err(conflict),
+        ("fast", rest) => match rest {
+            "" | "on" | "off" => {
+                let on = match rest {
+                    "on" => true,
+                    "off" => false,
+                    _ => !session.state().fast,
+                };
+                session
+                    .set_fast(on)
+                    .map(|()| json!({"ok": true}))
+                    .map_err(conflict)
+            }
+            _ => Err(bad("usage: /fast [on|off]".into())),
+        },
+        (
+            "help" | "plan" | "queue" | "skills" | "hooks" | "permissions" | "allow" | "trust"
+            | "untrust",
+            _,
+        ) => Err(bad(format!("invalid arguments for /{name}"))),
+        _ => return None,
+    };
+    Some(result)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1454,6 +1601,93 @@ mod tests {
             .unwrap()
             .status();
         StatusCode::from_u16(status.as_u16()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn prompt_commands_run_without_starting_or_queueing_a_turn() {
+        let (base, _, session) = start_session().await;
+        let http = reqwest::Client::new();
+        let send = |text: &str, id: &str| {
+            http.post(format!("{base}/prompt"))
+                .header(TOKEN_HEADER, TOKEN)
+                .json(&json!({"text": text, "id": id}))
+                .send()
+        };
+        let response = send("/plan", "plan").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["message"],
+            "There is no plan."
+        );
+        assert_eq!(
+            send("/plan", "plan").await.unwrap().status(),
+            StatusCode::OK
+        );
+        for (text, id) in [
+            ("/prompt-history", "picker"),
+            ("/not-a-command", "unknown"),
+            ("/queue oops", "bad"),
+        ] {
+            let response = send(text, id).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(response.json::<Value>().await.unwrap()["error"].is_string());
+        }
+        assert!(!session.working());
+        assert!(session.queued().is_empty());
+
+        assert_eq!(
+            send("ordinary prompt", "work").await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send("/queue", "queue").await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send("/not-a-command", "unknown-busy")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(session.queued().is_empty());
+        assert_eq!(
+            send("/usr/bin/env is missing", "path")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(session.queued(), ["/usr/bin/env is missing"]);
+    }
+
+    #[tokio::test]
+    async fn prompt_skills_use_the_served_list_and_keep_the_original_wording() {
+        let (tx_user, mut rx_user) = mpsc::channel(1);
+        let (tx_control, _rx_control) = mpsc::channel(1);
+        let session = Session::new(
+            "test-model".into(),
+            "medium".into(),
+            "test".into(),
+            tx_user,
+            tx_control,
+            Arc::new(crate::agent::Cancel::default()),
+            Arc::new(Policy::default()),
+            None,
+        );
+        session.set_skills(vec![crate::skills::Skill {
+            name: "example".into(),
+            description: "example skill".into(),
+            dir: "/test".into(),
+            source: "test".into(),
+        }]);
+        admit(&session, "/example do this").unwrap();
+        let input = rx_user.recv().await.unwrap();
+        assert_eq!(
+            input.text,
+            crate::commands::skill_prompt("example", "do this")
+        );
+        assert_eq!(input.user_text.as_deref(), Some("/example do this"));
     }
 
     /// Poll `/state` until `check` passes.

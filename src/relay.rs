@@ -1456,6 +1456,31 @@ mod tests {
         })
         .await
         .unwrap();
+        for (text, expected) in [
+            ("/plan", StatusCode::OK),
+            ("/prompt-history", StatusCode::BAD_REQUEST),
+        ] {
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let response = client
+                .post(format!("{route}/prompt"))
+                .bearer_auth(&token)
+                .header("x-bhai-request-id", &request_id)
+                .json(&json!({"text": text, "id": request_id}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            let body: Value = response.json().await.unwrap();
+            assert!(
+                body[if expected == StatusCode::OK {
+                    "message"
+                } else {
+                    "error"
+                }]
+                .is_string()
+            );
+        }
+        assert!(user.try_recv().is_err());
         let prompt_id = uuid::Uuid::new_v4().to_string();
         let response = client
             .post(format!("{route}/prompt"))

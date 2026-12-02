@@ -20,7 +20,7 @@ use crate::bgview::{Act, BgView};
 use crate::branch::Branch;
 use crate::client::Usage;
 use crate::clipboard;
-use crate::commands::{self, Item};
+use crate::commands::{self, Item, command};
 use crate::compact::Limits;
 use crate::debug;
 use crate::diff::DiffView;
@@ -3593,19 +3593,6 @@ ctx, the token totals, the cache rate, cache alerts, the rate limits and the hin
         self.follow = self.scroll >= self.max_scroll;
     }
 }
-/// A message the prompt box should read as `/<name> [input]` rather than send. A first
-/// word holding anything but a name's characters is left alone, so a prompt that opens
-/// with a path like `/usr/bin/env is missing` still reaches the model.
-fn command(message: &str) -> Option<(&str, &str)> {
-    let rest = message.strip_prefix('/')?;
-    let (name, input) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-    let plain = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || "-_".contains(c));
-    plain.then(|| (name, input.trim()))
-}
-
 /// What `/as` prints. The identity is fixed for the session, so switching needs a new one.
 fn switch_notice(current: &str, name: &str) -> String {
     if name.is_empty() {

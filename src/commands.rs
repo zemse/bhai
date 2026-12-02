@@ -4,6 +4,17 @@
 
 use crate::skills::Skill;
 
+/// A slash command or skill, leaving paths such as `/usr/bin/env` as ordinary text.
+pub fn command(message: &str) -> Option<(&str, &str)> {
+    let rest = message.strip_prefix('/')?;
+    let (name, input) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_".contains(c));
+    plain.then(|| (name, input.trim()))
+}
+
 /// Rows the menu draws before it scrolls to keep the highlighted one in view.
 pub const MAX_ROWS: usize = 8;
 

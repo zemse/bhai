@@ -6,6 +6,7 @@ carries the shape of what is there.
 
 ## 2026-12-02
 
+- The relay composer runs session commands and loaded skills rather than sending slash commands to the model. `/help` lists the supported commands; terminal-only and unknown commands are refused. Command results and argument errors appear in the web notice.
 - `/prompt-history` opens the searchable prompt history, with a pick returned to the input for editing. The command itself is not saved in the history.
 
 ## 2026-12-01

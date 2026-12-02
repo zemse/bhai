@@ -127,6 +127,11 @@ test('remote conversation is rich, safe and visible on phone screens', { skip: !
     assert.equal(await evaluate('sent[1].body.id'), 7);
     await evaluate('$("stop-turn").onclick()');
     assert.equal(await evaluate('sent[2].path'), '/sessions/test-session/interrupt');
+    await evaluate(`request = async () => ({ message: 'first line\\nsecond line' });
+      $('prompt').value = '/plan';
+      $('prompt-form').onsubmit(new Event('submit', { cancelable: true }));
+      new Promise(resolve => setTimeout(resolve, 0));`);
+    assert.equal(await evaluate('$("notice").textContent'), 'first line\nsecond line');
     await evaluate('request = window.originalRequest; token = ""');
     await evaluate('$("view-tools").click()');
     assert.equal(await evaluate('getComputedStyle($("tools")).display === "none"'), false);

@@ -37,7 +37,7 @@
     .grid > * { min-width: 0; }
     .muted { color: #b1bdcc; font-size: .9rem; }
     pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; font: .9rem/1.5 ui-monospace, monospace; }
-    #notice { position: sticky; top: 0; z-index: 2; background: #302b1d; border-radius: 6px; padding: 10px; }
+    #notice { position: sticky; top: 0; z-index: 2; background: #302b1d; border-radius: 6px; padding: 10px; white-space: pre-wrap; max-height: 40vh; overflow: auto; }
     #status { color: #aed5ff; }
     #approval { border: 2px solid #e6bc67; }
     #approval-text { max-height: 40vh; overflow: auto; padding: 8px; border: 1px solid #56657a; border-radius: 7px; overscroll-behavior: contain; }
@@ -280,7 +280,13 @@
       });
       if (!response.ok) {
         if (authenticated && (response.status === 401 || response.status === 403)) token = '';
-        // Server errors can contain submitted data; do not echo them during pairing.
+        // Pairing errors can contain submitted data, so only show session prompt errors.
+        if (authenticated && path.endsWith('/prompt') && response.status === 400) {
+          const body = await response.json().catch(() => ({}));
+          if (typeof body.error === 'string') {
+            const error = new Error(body.error); error.rejected = true; throw error;
+          }
+        }
         throw new Error('Request failed (HTTP ' + response.status + '). Refresh before repeating an action.');
       }
       return response.status === 204 ? {} : response.json();
@@ -364,10 +370,11 @@
         const requestId = crypto.randomUUID();
         const payload = { id: requestId, ...body, request_id: requestId };
         const result = await request('/sessions/' + encodeURIComponent(id) + '/' + route, 'POST', payload);
-        notice(result.queued ? 'Queued at position ' + result.queued : 'Action accepted');
+        notice(result.message || (result.queued ? 'Queued at position ' + result.queued : 'Action accepted'));
         lastSessions = 0;
         return true;
       } catch (error) {
+        if (error.rejected) throw error;
         throw new Error(error.message + ' The action was not retried; its outcome may be unknown.');
       } finally { actionBusy = false; }
     }
