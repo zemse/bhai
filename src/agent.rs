@@ -9136,10 +9136,6 @@ mod tests {
             vec![say("waiting for user authorization")],
             vec![say("the task is paused")],
             vec![call(
-                "write",
-                json!({"path": file, "content": "must not execute"}),
-            )],
-            vec![call(
                 "goal",
                 json!({"status": "resume", "reason": "user instructed continuation in worktrees", "spec": spec}),
             )],
@@ -9181,7 +9177,7 @@ mod tests {
         settle(&mut rx).await;
         assert!(!file.exists());
         let calls = parent_calls(&fake);
-        assert_eq!(calls.len(), 9);
+        assert_eq!(calls.len(), 8);
         let input: Vec<Value> = serde_json::from_str(calls.last().unwrap()).unwrap();
         let outputs: Vec<_> = input
             .iter()
@@ -9189,11 +9185,6 @@ mod tests {
             .filter_map(|item| item["output"].as_str())
             .collect();
         assert!(outputs.iter().any(|s| s.contains("Only a new user turn")));
-        assert!(
-            outputs
-                .iter()
-                .any(|s| s.contains("fresh user instruction to continue"))
-        );
         assert!(
             outputs
                 .iter()

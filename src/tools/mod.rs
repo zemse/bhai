@@ -431,6 +431,9 @@ impl Registry {
         let shared = self.goal.as_ref()?;
         let shared = shared.lock().unwrap_or_else(|e| e.into_inner());
         let goal = shared.as_ref()?;
+        if !goal.active() {
+            return None;
+        }
         let reason = goal.review_required().or_else(|| {
             (goal.active() && goal.plan.as_ref().is_none_or(|p| p.steps.is_empty()))
                 .then_some("Create a short outcome-oriented goal plan with update_plan before implementation. Planning and read-only inspection remain available.")
@@ -878,7 +881,18 @@ mod tests {
             .as_mut()
             .unwrap()
             .pause("interrupted");
-        assert!(registry.implementation_block("write", &json!({})).is_some());
+        for state in [crate::goal::State::Paused, crate::goal::State::Blocked] {
+            shared.lock().unwrap().as_mut().unwrap().state = state;
+            registry.user_followup();
+            for (name, args) in [
+                ("bash", json!({"command": "chrome-debug"})),
+                ("write", json!({})),
+                ("agent", json!({})),
+            ] {
+                assert!(registry.implementation_block(name, &args).is_none());
+            }
+            assert_eq!(shared.lock().unwrap().as_ref().unwrap().state, state);
+        }
     }
 
     #[test]

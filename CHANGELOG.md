@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-03
+
+- Paused and blocked goals no longer prevent tools from handling fresh user requests. The goal stays stopped until properly resumed.
+
 ## 2026-12-02
 
 - The relay composer runs session commands and loaded skills rather than sending slash commands to the model. `/help` lists the supported commands; terminal-only and unknown commands are refused. Command results and argument errors appear in the web notice.

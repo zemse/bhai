@@ -131,7 +131,9 @@ pub fn lifecycle(history: &[Value], goal: Option<&Goal>) -> Option<Value> {
     authorize resumption. Before implementation or completion, reconcile the specification with \
     the latest user instructions using goal update (or resume with spec), then adapt affected \
     plan steps with update_plan. Preserve deferrals and constraints; do not promote optional work \
-    into required scope. A blocked goal resumes only when the user's reply resolves its blocker.\n</goal_status>",
+    into required scope. A blocked goal resumes only when the user's reply resolves its blocker. \
+    A paused or blocked goal does not prevent handling a fresh user request, including work \
+    that may help resolve the blocker; do not resume the goal automatically.\n</goal_status>",
             json!(status)
         )}],
     });

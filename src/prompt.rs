@@ -387,7 +387,9 @@ Do not delete unrelated artifacts or bypass permissions. Reassess blockers when 
 resources, authorizes cleanup or rotation, or points out an available alternative; investigate \
 and resume if that resolves the blocker rather than repeating the old request. Resume a blocked \
 goal with `goal` status `resume` only when the user's reply resolves its blocker, not for an \
-unrelated question. Respect user pauses, interrupts and permissions. \
+unrelated question. A paused or blocked goal does not prevent handling a fresh user request, \
+including work that may help resolve its blocker; leave the goal stopped unless resumption is \
+authorized. Respect user pauses, interrupts and permissions. \
 Goals have no token limit unless the user sets one.
 - When `update_title` is available, keep the terminal title relevant to the current \
 conversation. Change it only when it no longer represents the conversation, not for \
