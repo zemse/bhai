@@ -9,7 +9,10 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::{
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            process::ExitStatusExt as _,
+        },
     },
     path::{Path, PathBuf},
     process::Stdio,
@@ -34,6 +37,7 @@ const OUTPUT: u8 = 6;
 const OK: u8 = 7;
 const ERROR: u8 = 8;
 const EXIT: u8 = 9;
+const BUSY: &[u8] = b"terminal is already attached";
 const MAX_FRAME: usize = 65536;
 type Frame = (u8, Vec<u8>);
 
@@ -487,7 +491,6 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
                 match request.frame.0 {
                     STATUS => { let _ = request.reply.try_send((STATUS, serde_json::to_vec(&Status { attached: false })?)); }
                     ATTACH if resize(master.get_ref(), &request.frame.1).is_ok() => {
-                        let _ = request.reply.try_send((OK, vec![]));
                         attached = Some((request.id, request.reply));
                     }
                     _ => { let _ = request.reply.try_send((ERROR, b"attach a terminal to start the session".to_vec())); }
@@ -496,7 +499,26 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
         }
         while connections.try_join_next().is_some() {}
     }
-    let mut worker = command.spawn()?;
+    let mut worker = match command.spawn() {
+        Ok(worker) => worker,
+        Err(error) => {
+            if let Some((_, tx)) = attached.take() {
+                let _ = tx.try_send((
+                    ERROR,
+                    format!("could not start session worker: {error}").into_bytes(),
+                ));
+                drop(tx);
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    while connections.join_next().await.is_some() {}
+                })
+                .await;
+            }
+            return Err(error).context("could not start session worker");
+        }
+    };
+    if let Some((_, tx)) = &attached {
+        let _ = tx.try_send((OK, vec![]));
+    }
     let mut guard = WorkerGuard(worker.id());
     drop(command);
     let mut pending_input = Vec::new();
@@ -522,7 +544,7 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
                             }
                         }
                     }).await;
-                    let mut exit = status.code().unwrap_or(1).to_be_bytes().to_vec();
+                    let mut exit = status.code().unwrap_or_else(|| -status.signal().unwrap_or(1)).to_be_bytes().to_vec();
                     exit.extend(take_failure(&path));
                     let _ = tokio::time::timeout(Duration::from_secs(2), tx.send((EXIT, exit))).await;
                 }
@@ -575,7 +597,7 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
                             unsafe { libc::kill(pid as i32, libc::SIGUSR1); }
                         }
                     }
-                    ATTACH => { let _ = reply.try_send((ERROR, b"terminal is already attached".to_vec())); }
+                    ATTACH => { let _ = reply.try_send((ERROR, BUSY.to_vec())); }
                     STATUS => { let _ = reply.try_send((STATUS, serde_json::to_vec(&Status { attached: attached.is_some() })?)); }
                     MINIMISE => {
                         if let Some((_, tx)) = attached.take() { let _ = tx.try_send((MINIMISE, vec![])); }
@@ -758,11 +780,24 @@ pub enum Ended {
     Exited,
 }
 
+async fn attach_stream(path: &Path, size: Vec<u8>) -> Result<UnixStream> {
+    let mut retries = 5;
+    loop {
+        let mut stream = connect(path).await?;
+        write_frame(&mut stream, &(ATTACH, size.clone())).await?;
+        let (kind, message) = read_frame(&mut stream).await?;
+        if kind == ERROR && message == BUSY && retries > 0 {
+            retries -= 1;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            continue;
+        }
+        ensure!(kind == OK, "{}", String::from_utf8_lossy(&message));
+        return Ok(stream);
+    }
+}
+
 pub async fn attach(path: &Path) -> Result<Ended> {
-    let mut stream = connect(path).await?;
-    write_frame(&mut stream, &(ATTACH, size_bytes()?)).await?;
-    let (kind, message) = read_frame(&mut stream).await?;
-    ensure!(kind == OK, "{}", String::from_utf8_lossy(&message));
+    let stream = attach_stream(path, size_bytes()?).await?;
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -778,8 +813,10 @@ pub async fn attach(path: &Path) -> Result<Ended> {
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel(32);
     let output = tokio::spawn(async move {
-        while let Ok(frame) = read_frame(&mut reader).await {
-            if tx.send(frame).await.is_err() {
+        loop {
+            let frame = read_frame(&mut reader).await;
+            let ended = frame.is_err();
+            if tx.send(frame).await.is_err() || ended {
                 break;
             }
         }
@@ -795,10 +832,11 @@ pub async fn attach(path: &Path) -> Result<Ended> {
     let mut exit = None;
     loop {
         tokio::select! {
-            frame = rx.recv() => match frame {
-                Some((OUTPUT, bytes)) => { io::stdout().write_all(&bytes)?; io::stdout().flush()?; }
-                Some((MINIMISE, _)) | None => break,
-                Some((EXIT, bytes)) => {
+            frame = rx.recv() => match frame.context("lost connection to the terminal host; check `bhai ls`")?
+                .context("lost connection to the terminal host; check `bhai ls`")? {
+                (OUTPUT, bytes) => { io::stdout().write_all(&bytes)?; io::stdout().flush()?; }
+                (MINIMISE, _) => break,
+                (EXIT, bytes) => {
                     let (code, message) = bytes.split_at_checked(4).context("invalid worker exit status")?;
                     let code = i32::from_be_bytes(code.try_into()?);
                     exit = Some((code, String::from_utf8_lossy(message).trim_end().to_string()));
@@ -823,6 +861,9 @@ pub async fn attach(path: &Path) -> Result<Ended> {
     match exit {
         None => Ok(Ended::Detached),
         Some((0, _)) => Ok(Ended::Exited),
+        Some((code, message)) if code < 0 && message.is_empty() => {
+            bail!("session worker terminated by signal {}", -i64::from(code))
+        }
         Some((code, message)) if message.is_empty() => {
             bail!("session worker exited with status {code}")
         }
@@ -1041,6 +1082,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!directory.socket().exists());
+    }
+
+    #[tokio::test]
+    async fn spawn_failure_refuses_the_initial_attach() {
+        let directory = Directory::new();
+        let socket = directory.socket();
+        let command = Command::new(directory.0.join("missing-worker"));
+        let host = tokio::spawn(host_inner(socket.clone(), command, true));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while status(&socket).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let error = attach_stream(&socket, vec![0, 80, 0, 24])
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("could not start session worker"));
+            assert!(host.await.unwrap().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reattach_retries_the_busy_lease_without_displacing_its_owner() {
+        let directory = Directory::new();
+        let socket = directory.socket();
+        let host = start(&directory, "read line").await;
+        let terminal = frontend(&socket, 80, 24).await;
+        let error = attach_stream(&socket, vec![0, 80, 0, 24])
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string().as_bytes(), BUSY);
+
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drop(terminal);
+        });
+        let mut reopened = attach_stream(&socket, vec![0, 80, 0, 24]).await.unwrap();
+        release.await.unwrap();
+        write_frame(&mut reopened, &(INPUT, b"quit\n".to_vec()))
+            .await
+            .unwrap();
+        host.await.unwrap().unwrap();
     }
 
     #[tokio::test]

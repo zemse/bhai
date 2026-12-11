@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -206,18 +206,31 @@ impl Writer {
     pub fn resume(dir: &Path, loaded: &Loaded) -> Result<Self> {
         let path = path(dir, &loaded.header.session);
         let file = std::fs::OpenOptions::new()
+            .read(true)
             .append(true)
             .open(&path)
             .with_context(|| format!("could not open {}", path.display()))?;
         // Before the truncation, so a session another bhai is still appending to is
         // left alone rather than cut back to what this one read.
         hold(&file, &loaded.header.session)?;
+        let mut current = Vec::new();
+        (&file).read_to_end(&mut current)?;
+        ensure!(
+            <[u8; 32]>::from(Sha256::digest(&current)) == loaded.fingerprint,
+            "session {} changed while opening; retry `bhai --resume {}`",
+            loaded.header.session,
+            loaded.header.session
+        );
         // Records written before they carried a time have only the file's, read before a
         // truncation moves it.
         let modified = file.metadata()?.modified().ok();
-        let truncated = file.metadata()?.len() != loaded.len;
+        ensure!(loaded.len <= current.len() as u64, "invalid session offset");
+        let truncated = current.len() as u64 != loaded.len;
         if truncated {
             file.set_len(loaded.len)?;
+        }
+        if !current[..loaded.len as usize].ends_with(b"\n") {
+            (&file).write_all(b"\n")?;
         }
         let mut writer = Self {
             path,
@@ -557,18 +570,19 @@ pub struct Loaded {
     /// Bytes of the file that hold the header and the records kept.
     pub len: u64,
     pub warnings: Vec<String>,
+    fingerprint: [u8; 32],
 }
 
 /// Read a session file, applying compactions as they come. A truncated last line is
 /// skipped, and so is a trailing function call whose output never landed, each with a
 /// warning.
 pub fn load(path: &Path) -> Result<Loaded> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("could not read {}", path.display()))?;
-    let mut lines = text.split_inclusive('\n').peekable();
+    let bytes =
+        std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let mut lines = bytes.split_inclusive(|&byte| byte == b'\n').peekable();
     let first = lines.next().unwrap_or_default();
     let header: Header =
-        serde_json::from_str(first).with_context(|| format!("{}: bad header", path.display()))?;
+        serde_json::from_slice(first).with_context(|| format!("{}: bad header", path.display()))?;
     // Each record's id and where it ends; each item with the record it came from.
     let mut records: Vec<(String, u64)> = Vec::new();
     let mut items: Vec<(Value, usize)> = Vec::new();
@@ -586,9 +600,9 @@ pub fn load(path: &Path) -> Result<Loaded> {
     let mut child_reports = Vec::new();
     let mut last_at = None;
     while let Some(line) = lines.next() {
-        let record = serde_json::from_str::<Value>(line)
+        let record = serde_json::from_slice::<Value>(line)
             .ok()
-            .filter(|_| line.ends_with('\n'));
+            .filter(|_| line.ends_with(b"\n"));
         let Some(record) = record else {
             if lines.peek().is_none() {
                 warnings.push(format!("{}: skipped a truncated last line", path.display()));
@@ -813,6 +827,7 @@ pub fn load(path: &Path) -> Result<Loaded> {
         authorization,
         len,
         warnings,
+        fingerprint: Sha256::digest(bytes).into(),
     })
 }
 
@@ -1539,7 +1554,8 @@ mod tests {
             .append(true)
             .open(&path)
             .unwrap();
-        write!(file, "{{\"type\":\"item\",\"id\":\"x\",\"par").unwrap();
+        file.write_all(b"{\"type\":\"item\",\"item\":\"\xe2\x82")
+            .unwrap();
 
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.items.len(), 1);
@@ -1552,6 +1568,39 @@ mod tests {
         let reloaded = load(&path).unwrap();
         assert_eq!(reloaded.items.len(), 2);
         assert!(reloaded.warnings.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opening_a_stale_snapshot_preserves_records_appended_since_load() {
+        let dir = temp_dir();
+        let path = write(&dir, "s1", &items()[..1]);
+        let stale = load(&path).unwrap();
+        Writer::resume(&dir, &stale)
+            .unwrap()
+            .append(&items()[4])
+            .unwrap();
+        let error = Writer::resume(&dir, &stale).err().unwrap();
+        assert!(
+            error.to_string().contains("changed while opening"),
+            "{error}"
+        );
+        assert_eq!(load(&path).unwrap().items.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_separates_a_complete_header_from_the_first_record() {
+        let dir = temp_dir();
+        private_dir(&dir).unwrap();
+        let path = path(&dir, "s1");
+        std::fs::write(&path, serde_json::to_vec(&header("s1")).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        Writer::resume(&dir, &loaded)
+            .unwrap()
+            .append(&items()[0])
+            .unwrap();
+        assert_eq!(load(&path).unwrap().items.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

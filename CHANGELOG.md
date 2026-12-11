@@ -6,6 +6,9 @@ carries the shape of what is there.
 
 ## 2026-12-11
 
+- The terminal stays open with `codex login` instructions when Codex is signed out. Unexpected terminal disconnects are reported separately from detach, and reattach retries briefly while the old connection closes.
+- Resume recovers a transcript ending in a partial UTF-8 character and refuses to truncate a file that changed after it was read.
+
 - New sessions without a configured model use the newest Sol model available to the signed-in Codex account at medium effort by default. If no Sol model is available, the terminal offers a model picker and headless runs explain how to select one.
 
 ## 2026-12-03

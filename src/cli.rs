@@ -321,6 +321,8 @@ async fn command(
             .unwrap_or_else(|| identity::DEFAULT.to_string()),
     };
     let interactive = !args.headless && args.workflow.is_none() && args.exec.is_none();
+    use std::io::IsTerminal as _;
+    let can_pick = interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     // Only what the tui draws is coloured, so only it asks the terminal.
     if interactive && let Some(light) = crate::backdrop::light(!native_child) {
         syntax::set_light(light);
@@ -361,9 +363,6 @@ async fn command(
         && identity.model.is_none()
         && !client::has_configured_model(&choice)
     {
-        use std::io::IsTerminal as _;
-        let can_pick =
-            interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         let effort = args
             .effort
             .as_deref()
@@ -409,9 +408,21 @@ async fn command(
     startup::mark("client");
     // Fail before taking over the terminal if the backend cannot serve the model.
     if let Err(e) = client.preflight().await {
-        shutdown(hub.clone()).await;
-        eprintln!("bhai: {e:#}");
-        std::process::exit(1);
+        shutdown(hub).await;
+        if can_pick && client.provider() == client::Provider::Codex {
+            models::pick_startup(
+                models::Catalogue {
+                    models: Vec::new(),
+                    notes: vec![
+                        "Run `codex login` in your terminal, then retry bhai.".into(),
+                        format!("{e:#}"),
+                    ],
+                },
+                client.effort(),
+            )?;
+            return Ok(());
+        }
+        return Err(e);
     }
     startup::mark("preflight");
     // Otherwise the backend's list is read for a window only on a `/model` switch.
@@ -743,7 +754,14 @@ allow it.",
         return result;
     }
 
-    let (terminal, modes) = take_terminal();
+    let (terminal, modes) = match take_terminal() {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            session.end(session::END_WITHIN).await;
+            shutdown(hub).await;
+            return Err(error);
+        }
+    };
     // ratatui's own panic hook only leaves raw mode and the alternate screen. A crash is
     // exactly when the id is wanted, so the hint goes out after the panic message.
     let hook = std::panic::take_hook();
@@ -799,14 +817,10 @@ allow it.",
     drop(guard);
     modes.release();
     title::pop();
+    let restored = ratatui::try_restore();
     let signalled = result.as_ref().ok().copied().flatten();
-    match signalled {
-        // A hangup took the terminal, and `restore` panics when it cannot say so.
-        Some(signal) => {
-            let _ = ratatui::try_restore();
-            stopped(&held, signal).await;
-        }
-        None => ratatui::restore(),
+    if let Some(signal) = signalled {
+        stopped(&held, signal).await;
     }
     held.end(session::END_WITHIN).await;
     shutdown(hub).await;
@@ -814,12 +828,20 @@ allow it.",
         say(&hint);
     }
     worktrees::settle();
-    result.map(|_| ())
+    result?;
+    if signalled.is_none() {
+        restored.context("could not restore the terminal")?;
+    }
+    Ok(())
 }
 
 /// Take over the terminal for the tui, with every mode it can be put in.
-fn take_terminal() -> (ratatui::DefaultTerminal, Modes) {
-    let terminal = ratatui::init();
+fn take_terminal() -> Result<(ratatui::DefaultTerminal, Modes)> {
+    let terminal = ratatui::try_init()
+        .inspect_err(|_| {
+            let _ = ratatui::try_restore();
+        })
+        .context("could not initialize the terminal")?;
     // The terminal keeps the title it had, for as far as it is willing to put it back.
     title::push();
     // Mouse capture is what turns the wheel into scroll events. It also takes over
@@ -840,7 +862,7 @@ fn take_terminal() -> (ratatui::DefaultTerminal, Modes) {
         keyboard,
         focus,
     };
-    (terminal, modes)
+    Ok((terminal, modes))
 }
 
 /// `bhai serve`: the daemon, with a first session in the project root when `open`.
@@ -985,7 +1007,7 @@ async fn attach(
         "attached to {base}. What you type runs there; ctrl+c detaches and leaves the session running, esc interrupts its turn and enter on an empty prompt resumes it. \
 !commands, @ files, pasted images and the commands that act on this machine are off."
     )];
-    let (terminal, modes) = take_terminal();
+    let (terminal, modes) = take_terminal()?;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         modes.release();
@@ -1433,11 +1455,11 @@ async fn startup_model(
     effort: &str,
     interactive: bool,
 ) -> Result<Option<(String, Option<String>)>> {
-    let found = match models::startup(ollama_url, interactive).await {
+    let mut found = match models::startup(ollama_url, interactive).await {
         Ok(model) => return Ok(Some((model, None))),
         Err(found) => found,
     };
-    if !interactive || found.models.is_empty() {
+    if !interactive {
         let reason = if found.notes.is_empty() {
             "the account did not list a Sol model".to_string()
         } else {
@@ -1445,6 +1467,12 @@ async fn startup_model(
         };
         bail!(
             "no default model available ({reason}). Run `codex login` or use `bhai models` and pass `--model <id>`"
+        );
+    }
+    if found.models.is_empty() || found.notes.iter().any(|note| note.starts_with("codex:")) {
+        found.notes.insert(
+            0,
+            "To use OpenAI models, run `codex login` in your terminal and restart bhai.".into(),
         );
     }
     match models::pick_startup(found, effort)? {
