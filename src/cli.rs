@@ -355,7 +355,28 @@ async fn command(
     };
     let hub = prompt.mcp.clone();
     let identity = prompt.identity.clone();
-    let client = client::Client::new(&choice)?.with_session(&session_id);
+    let mut client = client::Client::new(&choice)?.with_session(&session_id);
+    if resumed.is_none()
+        && args.model.is_none()
+        && identity.model.is_none()
+        && !client::has_configured_model(&choice)
+    {
+        use std::io::IsTerminal as _;
+        let can_pick =
+            interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let effort = args
+            .effort
+            .as_deref()
+            .or(identity.effort.as_deref())
+            .unwrap_or(client.effort());
+        match startup_model(client.ollama_url(), effort, can_pick).await {
+            Ok(Some((model, effort))) => client = client.with_overrides(Some(model), effort),
+            other => {
+                shutdown(hub).await;
+                return other.map(|_| ());
+            }
+        }
+    }
     let defaults = (client.model().to_string(), client.effort().to_string());
     let mut client = client.with_overrides(identity.model.clone(), identity.effort.clone());
     // A resumed session goes back on the model it was last on: that is what its cached
@@ -1407,6 +1428,31 @@ fn permissions(config: Config, home: Option<PathBuf>, cwd: PathBuf) -> (Policy, 
 }
 
 /// `--pick`: the id of the session chosen from the list, or `None` when it was closed.
+async fn startup_model(
+    ollama_url: &str,
+    effort: &str,
+    interactive: bool,
+) -> Result<Option<(String, Option<String>)>> {
+    let found = match models::startup(ollama_url, interactive).await {
+        Ok(model) => return Ok(Some((model, None))),
+        Err(found) => found,
+    };
+    if !interactive || found.models.is_empty() {
+        let reason = if found.notes.is_empty() {
+            "the account did not list a Sol model".to_string()
+        } else {
+            found.notes.join("; ")
+        };
+        bail!(
+            "no default model available ({reason}). Run `codex login` or use `bhai models` and pass `--model <id>`"
+        );
+    }
+    match models::pick_startup(found, effort)? {
+        models::Choice::Picked { model, effort, .. } => Ok(Some((model, Some(effort)))),
+        _ => Ok(None),
+    }
+}
+
 fn pick(dir: &std::path::Path) -> Result<Option<String>> {
     let list = sessions::list(dir);
     let search = search::Search::sessions(

@@ -103,6 +103,41 @@ pub async fn discover(ollama_url: &str) -> Catalogue {
     found
 }
 
+/// What to start on without a configured model. Only a live Codex list can
+/// establish that the account can use Sol. Ask Ollama only if a picker is needed.
+pub(crate) async fn startup(ollama_url: &str, interactive: bool) -> Result<String, Catalogue> {
+    let http = reqwest::Client::new();
+    let mut found = Catalogue::default();
+    match tokio::time::timeout(TIMEOUT, fetch(&http, &cache())).await {
+        Ok(Ok(body)) => found.models = codex_models(&body),
+        Ok(Err(e)) => found.notes.push(format!("codex: {e:#}")),
+        Err(_) => found.notes.push("codex: the model list timed out".into()),
+    }
+    if let Some(model) = latest_sol(&found.models) {
+        return Ok(model.id.clone());
+    }
+    if interactive {
+        add_ollama(&http, ollama_url, &mut found).await;
+    }
+    Err(found)
+}
+
+fn latest_sol(models: &[Model]) -> Option<&Model> {
+    models
+        .iter()
+        .filter_map(|model| {
+            let version = model.id.strip_prefix("gpt-")?.strip_suffix("-sol")?;
+            let numbers = version
+                .split('.')
+                .map(str::parse::<u64>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            Some((numbers, model))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, model)| model)
+}
+
 async fn catalogue(ollama_url: &str) -> (Catalogue, Option<String>) {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -121,14 +156,18 @@ async fn catalogue(ollama_url: &str) -> (Catalogue, Option<String>) {
             .notes
             .push("codex: the model list timed out".to_string()),
     }
-    match tokio::time::timeout(TIMEOUT, tags(&http, ollama_url)).await {
+    add_ollama(&http, ollama_url, &mut found).await;
+    (found, cached_note)
+}
+
+async fn add_ollama(http: &reqwest::Client, ollama_url: &str, found: &mut Catalogue) {
+    match tokio::time::timeout(TIMEOUT, tags(http, ollama_url)).await {
         Ok(Ok(models)) => found.models.extend(models),
         Ok(Err(e)) => found.notes.push(format!("ollama: {e:#}")),
         Err(_) => found
             .notes
             .push("ollama: the model list timed out".to_string()),
     }
-    (found, cached_note)
 }
 
 /// The last catalogue loaded, for the checks that only ask whether an id is real.
@@ -182,6 +221,33 @@ pub fn unknown(found: &Catalogue, id: &str) -> String {
         "unknown model `{id}`. This session's backends serve: {}",
         ids.join(", ")
     )
+}
+
+/// Pick the first model for a session, before the main TUI starts.
+pub(crate) fn pick_startup(found: Catalogue, effort: &str) -> std::io::Result<Choice> {
+    use ratatui::crossterm::event::{self, Event, KeyEventKind, KeyModifiers};
+
+    let mut picker = Picker::new("", effort);
+    picker.fill(found);
+    let mut terminal = ratatui::try_init()?;
+    let picked = (|| {
+        loop {
+            terminal.draw(|frame| picker.render(frame, frame.area()))?;
+            if let Event::Key(key) = event::read()?
+                && key.kind != KeyEventKind::Release
+            {
+                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    return Ok(Choice::Closed);
+                }
+                match picker.on_key(key.code) {
+                    Choice::Waiting => (),
+                    choice => return Ok(choice),
+                }
+            }
+        }
+    })();
+    let restored = ratatui::try_restore();
+    picked.and_then(|choice| restored.map(|()| choice))
 }
 
 /// The model this session is on, for when its backend did not list it.

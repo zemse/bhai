@@ -49,6 +49,7 @@ struct Fake {
     turn_states: Mutex<VecDeque<&'static str>>,
     /// Replies to `/codex/alpha/search`, as a status and a body, in the order queued.
     searches: Mutex<VecDeque<(u16, String)>>,
+    models: Value,
     seen: Mutex<Vec<Seen>>,
     /// The status a WebSocket upgrade is refused with, if it is.
     refuse_upgrade: Mutex<Option<u16>>,
@@ -221,12 +222,51 @@ async fn serve_fake(fake: Arc<Fake>) -> String {
     let addr = listener.local_addr().unwrap();
     let app = Router::new()
         .route("/codex/responses", post(responses).get(upgrade))
+        .route(
+            "/codex/models",
+            get(|State(fake): State<Arc<Fake>>| async move { axum::Json(fake.models.clone()) }),
+        )
         .route("/wham/usage", get(usage))
         .route("/codex/alpha/search", post(search))
         .route("/v1/traces", post(traces))
         .with_state(fake);
     tokio::spawn(async move { axum::serve(listener, app).await });
     format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn fresh_start_uses_the_newest_available_sol_at_medium_effort() {
+    let fake = Arc::new(Fake {
+        models: json!({"models": [
+            {"slug": "gpt-5.10-sol", "priority": 10},
+            {"slug": "gpt-5.9-sol", "priority": 1},
+            {"slug": "gpt-7-sol", "visibility": "hide"},
+            {"slug": "gpt-8"},
+            {"slug": "gpt-9-sol-preview"}
+        ]}),
+        ..Fake::default()
+    });
+    fake.replies.lock().unwrap().push_back(says("ok"));
+    let backend = serve_fake(Arc::clone(&fake)).await;
+    let bhai = Bhai::launch(
+        &backend,
+        &["--serve", "0", "--headless"],
+        &[],
+        &[],
+        None,
+        |home, _| {
+            std::fs::remove_file(home.with_file_name("codex").join("config.toml")).unwrap();
+        },
+    )
+    .await;
+    let mut events = bhai.events().await;
+    let (status, answer) = bhai.post("/prompt", json!({"text": "say ok"})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    events.until("turn_end").await;
+    let sent = fake.responses();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].body["model"], "gpt-5.10-sol");
+    assert_eq!(sent[0].body["reasoning"]["effort"], "medium");
 }
 
 /// A Responses stream of `events`, each framed the way the backend frames it.
@@ -355,6 +395,8 @@ fn logged_in(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     }
     let auth = json!({ "tokens": { "access_token": ACCESS_TOKEN, "account_id": ACCOUNT } });
     std::fs::write(codex.join("auth.json"), auth.to_string()).unwrap();
+    // Pin the fixture's model so these inference tests do not need a startup catalogue.
+    std::fs::write(codex.join("config.toml"), "model = \"gpt-5.5\"\n").unwrap();
     (home, codex)
 }
 

@@ -202,6 +202,25 @@ async fn no_models_exits_one_with_parseable_json_and_no_synthetic_default() {
 }
 
 #[tokio::test]
+async fn signed_out_headless_start_explains_how_to_select_a_model() {
+    let harness = Harness::new(false, true).await;
+    std::fs::remove_file(harness.dir.join("codex/auth.json")).unwrap();
+    std::fs::remove_file(harness.dir.join("home/.config/bhai/config.toml")).unwrap();
+    std::fs::write(
+        harness.dir.join("codex/models_cache.json"),
+        r#"{"models":[{"slug":"gpt-6-sol"}]}"#,
+    )
+    .unwrap();
+    let output = harness.run(&["--headless", "--serve", "0"]).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("no default model available"), "{error}");
+    assert!(error.contains("codex login"), "{error}");
+    assert!(error.contains("--model <id>"), "{error}");
+    assert!(harness.backend.paths.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn ollama_discovery_does_not_require_codex_login() {
     let harness = Harness::new(false, true).await;
     std::fs::remove_file(harness.dir.join("codex/auth.json")).unwrap();

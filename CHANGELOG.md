@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-11
+
+- New sessions without a configured model use the newest Sol model available to the signed-in Codex account at medium effort by default. If no Sol model is available, the terminal offers a model picker and headless runs explain how to select one.
+
 ## 2026-12-03
 
 - Paused and blocked goals no longer prevent tools from handling fresh user requests. The goal stays stopped until properly resumed.

@@ -105,6 +105,8 @@ subagents have no model-step limit, including workflow steps. they run until the
 
 ### project defaults
 
+if no model is configured, bhai uses the newest Sol model listed for your signed-in Codex account, at `medium` reasoning effort unless you set another effort. if no Sol model is available (including when signed out), the terminal lets you pick from the models it can discover. for headless runs, use `bhai models` to find an ID and pass `--model <id>`.
+
 `/model-default-global` picks the model for new sessions in `~/.config/bhai/config.toml`. `/model-default-project` saves it in the working directory's `.bhai/config.toml` instead. both accept `<model> [effort]` to skip the picker and leave the current session unchanged. `/effort-default <level>` still changes the global effort.
 
 the project file overrides only the keys it sets. it can set `model`, `effort`, `reasoning_context`, `verbosity` and `private`; environment model overrides, identities, resume state and explicit flags still apply as before. backend addresses and permission grants remain global-only.

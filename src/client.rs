@@ -2092,8 +2092,21 @@ fn model_settings(choice: &Choice) -> (String, String) {
     })
 }
 
+/// Whether startup has a model configured, rather than the library's fallback.
+pub(crate) fn has_configured_model(choice: &Choice) -> bool {
+    env("BHAI_MODEL").is_some() || configured_settings(choice).0.is_some()
+}
+
 /// Config defaults, including the Codex fallback but not environment overrides.
 pub(crate) fn configured_model_settings(choice: &Choice) -> (String, String) {
+    let (model, effort) = configured_settings(choice);
+    (
+        model.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+        effort.unwrap_or_else(|| DEFAULT_EFFORT.to_string()),
+    )
+}
+
+fn configured_settings(choice: &Choice) -> (Option<String>, Option<String>) {
     let mut model = choice.model.clone();
     let mut effort = choice.effort.clone();
     if model.is_none() || effort.is_none() {
@@ -2114,10 +2127,7 @@ pub(crate) fn configured_model_settings(choice: &Choice) -> (String, String) {
         }
     }
 
-    (
-        model.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
-        effort.unwrap_or_else(|| DEFAULT_EFFORT.to_string()),
-    )
+    (model, effort)
 }
 
 /// An environment variable, where it is set to something.
