@@ -313,6 +313,8 @@ live cards stay visible while the session works or sits idle. omit `total` for a
 
 optional hooks pair a named condition with a fixed approved prompt. they fire when the condition becomes true, optionally after `sustained_secs`, with `cooldown_secs` (default 60, minimum 30). `repeat` opts into repeated wakes while true; terminal snapshots fire each hook at most once. the session allows one monitor wake per 30 seconds and at most one queued monitor notification. routine samples never enter chat; a bounded snapshot reaches the agent when its next turn starts.
 
+when the agent already knows what it needs next, it can use `wait` with `until` instead of setting a hook. `{"until":{"kind":"monitor","id":"m12345678","condition":"finished"},"timeout_secs":300}` waits for one named condition; omit `condition` to wait for a terminal snapshot. `{"until":{"kind":"command","session_id":42}}` waits for a background command's exit and for its captured output to close. if a descendant keeps stdout open, the wait can time out. the current turn makes no model calls while waiting. routine updates still reach the UI, and you can send a message or interrupt to end the wait. a timeout does not stop the command or monitor.
+
 ## tool hooks
 
 hooks are opt-in through `~/.config/bhai/hooks.json` and `.bhai/hooks.json`. project hooks require `/trust`; hooks from Claude Code's settings are not loaded automatically. `/hooks` (or `GET /hooks` on the debug server) lists the handlers in force, the file each comes from, and why a file's hooks do not run. both files use a top-level `hooks` object with event names mapping to matcher groups:

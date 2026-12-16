@@ -2,7 +2,7 @@
 //! `status`, `monitor list` or `write_stdin` for it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,9 @@ const TICK: Duration = Duration::from_millis(100);
 pub struct Signal {
     notify: Notify,
     changes: Mutex<VecDeque<Change>>,
+    goal_revision: AtomicU64,
+    responding_to: AtomicU64,
+    scoped_step: AtomicBool,
 }
 
 struct Change {
@@ -38,6 +41,26 @@ struct Change {
 }
 
 impl Signal {
+    pub(crate) fn begin_step(&self) {
+        self.scoped_step.store(false, Ordering::Relaxed);
+        self.responding_to.store(
+            self.goal_revision.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn invalidate_wait(&self) {
+        self.goal_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn wait_invalidated(&self) -> bool {
+        self.goal_revision.load(Ordering::Relaxed) != self.responding_to.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn scoped_wait_invalidated(&self) -> bool {
+        self.scoped_step.load(Ordering::Relaxed) && self.wait_invalidated()
+    }
+
     pub fn post(&self, text: impl Into<String>, delivered: bool) {
         {
             let mut changes = self.lock();
@@ -76,6 +99,38 @@ pub struct Wait {
     pub monitors: Option<Arc<Monitors>>,
 }
 
+#[derive(Debug, PartialEq, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Target {
+    Command {
+        session_id: u32,
+    },
+    Monitor {
+        id: String,
+        condition: Option<String>,
+    },
+}
+
+fn target(args: &Value) -> Result<Option<Target>, String> {
+    args.get("until")
+        .map(|value| {
+            serde_json::from_value(value.clone()).map_err(|e| format!("Invalid wait target: {e}"))
+        })
+        .transpose()
+}
+
+pub(crate) fn scoped(call: &Value) -> bool {
+    call["name"] == NAME
+        && call["arguments"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .is_some_and(|args| args.get("until").is_some())
+}
+
+pub(crate) fn monitor_target(args: &Value) -> bool {
+    matches!(target(args), Ok(Some(Target::Monitor { .. })))
+}
+
 fn parse(args: &Value) -> Result<Duration, String> {
     match args.get("timeout_secs") {
         None | Some(Value::Null) => Ok(DEFAULT),
@@ -90,6 +145,72 @@ fn parse(args: &Value) -> Result<Duration, String> {
 }
 
 impl Wait {
+    /// Keep the turn inside the tool until this observation needs a decision.
+    async fn until(&self, target: Target, timeout: Duration, live: Live<'_>) -> (String, bool) {
+        self.signal.scoped_step.store(true, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let observation = match &target {
+            Target::Monitor { id, condition } => {
+                let Some(monitors) = &self.monitors else {
+                    return ("Monitors are unavailable in this session.".into(), false);
+                };
+                match monitors.observe(id, condition.as_deref()) {
+                    Ok(observation) => Some(observation),
+                    Err(error) => return (error, false),
+                }
+            }
+            Target::Command { .. } => None,
+        };
+        loop {
+            if live.cancel.load(Ordering::Relaxed) {
+                return ("Interrupted while waiting.".into(), false);
+            }
+            if self.signal.wait_invalidated() {
+                return ("The goal changed while waiting.".into(), false);
+            }
+            if self.monitors.as_ref().is_some_and(|m| m.user_queued()) {
+                return (
+                    "A message from the user is waiting; it follows.".into(),
+                    true,
+                );
+            }
+            let now = tokio::time::Instant::now();
+            match &target {
+                Target::Command { session_id } => {
+                    if self.exits.collected(*session_id) {
+                        return (
+                            format!(
+                                "Bash session {session_id} already exited; its result was collected."
+                            ),
+                            true,
+                        );
+                    }
+                    if !bash::owns(&self.exits, *session_id) {
+                        return (format!("No owned bash session {session_id}."), false);
+                    }
+                    if self.exits.exit_pending(*session_id, deadline) {
+                        return (format!("Bash session {session_id} exited."), true);
+                    }
+                }
+                Target::Monitor { .. } => {
+                    if let Some(result) = observation
+                        .as_ref()
+                        .and_then(|pending| pending.result_before(deadline))
+                    {
+                        return result;
+                    }
+                }
+            }
+            if now >= deadline {
+                return (
+                    format!("Wait target did not resolve in {}s.", timeout.as_secs()),
+                    false,
+                );
+            }
+            tokio::time::sleep_until((now + TICK).min(deadline)).await;
+        }
+    }
+
     /// What is still running that could change, as one line; empty when nothing is.
     fn running(&self) -> String {
         let mut parts = Vec::new();
@@ -197,8 +318,10 @@ impl Tool for Wait {
         result follows as a message), or a monitor changed state or fired a hook. Also returns when a \
         message from the user arrives, on an interrupt, and when nothing is left running. Use it \
         instead of polling `status`, `monitor list` or `write_stdin` when the next step needs that \
-        work; reports and exits arrive on their own anyway, so do not wait when there is other work \
-        to do.",
+        work. For a goal waiting on a specific result, set `until`: the turn stays parked without \
+        model calls until that command exits or that monitor matches, a user message arrives, \
+        or the deadline passes. Unrelated updates do not unblock it. Do not wait when there is \
+        other work to do. A scoped wait must be the only tool call in the response.",
             "strict": false,
             "parameters": {
                 "type": "object",
@@ -206,6 +329,22 @@ impl Tool for Wait {
                     "timeout_secs": {
                         "type": "integer",
                         "description": "Longest to wait, 1 to 1800 seconds. Defaults to 120."
+                    },
+                    "until": {
+                        "type": "object",
+                        "description": "An owned bash session's exit and captured output closure, or a monitor result. For a monitor, omit condition to await a terminal snapshot, or name a snapshot condition that must be true. A stopped monitor or a terminal snapshot without the condition also ends the wait.",
+                        "oneOf": [
+                            {
+                                "properties": {"kind": {"type": "string", "const": "command"}, "session_id": {"type": "integer", "minimum": 0, "maximum": u32::MAX}},
+                                "required": ["kind", "session_id"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "properties": {"kind": {"type": "string", "const": "monitor"}, "id": {"type": "string"}, "condition": {"type": ["string", "null"]}},
+                                "required": ["kind", "id"],
+                                "additionalProperties": false
+                            }
+                        ]
                     }
                 },
                 "additionalProperties": false
@@ -218,7 +357,21 @@ impl Tool for Wait {
     }
 
     fn describe(&self, args: &Value) -> Result<String, String> {
-        Ok(format!("wait up to {}s", parse(args)?.as_secs()))
+        let duration = parse(args)?.as_secs();
+        Ok(match target(args)? {
+            Some(Target::Command { session_id }) => {
+                format!("wait up to {duration}s for bash session {session_id}")
+            }
+            Some(Target::Monitor {
+                id,
+                condition: Some(condition),
+            }) => format!("wait up to {duration}s for monitor {id} condition {condition}"),
+            Some(Target::Monitor {
+                id,
+                condition: None,
+            }) => format!("wait up to {duration}s for monitor {id} to end"),
+            None => format!("wait up to {duration}s"),
+        })
     }
 
     fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, (String, bool)> {
@@ -237,9 +390,10 @@ impl Tool for Wait {
         live: Live<'a>,
     ) -> BoxFuture<'a, (String, bool)> {
         Box::pin(async move {
-            match parse(args) {
-                Ok(timeout) => (self.wait(timeout, live).await, true),
-                Err(e) => (e, false),
+            match (parse(args), target(args)) {
+                (Ok(timeout), Ok(Some(target))) => self.until(target, timeout, live).await,
+                (Ok(timeout), Ok(None)) => (self.wait(timeout, live).await, true),
+                (Err(e), _) | (_, Err(e)) => (e, false),
             }
         })
     }
@@ -392,6 +546,80 @@ mod tests {
         assert!(bash::session(id).is_none());
         assert!(bash::reap(id).await.is_none());
         assert!(bash::stop(other));
+    }
+
+    #[tokio::test]
+    async fn scoped_command_wait_collects_only_the_owned_target() {
+        let signal = Arc::new(Signal::default());
+        let (wait, exits) = wait(&signal);
+        let (started, _) = bash::OWNER
+            .scope(
+                Some(Arc::clone(&exits)),
+                bash::Bash.execute(&json!({
+                    "command": "sleep 0.6; echo target-exited",
+                    "yield_time_ms": 250
+                })),
+            )
+            .await;
+        let Some(bash::Outcome::Running(id)) = bash::outcome(&started) else {
+            panic!("{started}");
+        };
+        let (unowned, _) = bash::Bash
+            .execute(&json!({"command": "sleep 5", "yield_time_ms": 250}))
+            .await;
+        let Some(bash::Outcome::Running(other)) = bash::outcome(&unowned) else {
+            panic!("{unowned}");
+        };
+        let (out, ok) = wait
+            .execute(&json!({"until":{"kind":"command","session_id":other}}))
+            .await;
+        assert!(!ok, "{out}");
+        assert!(bash::stop(other));
+        signal.post("an unrelated command exited", true);
+        let args = json!({"until":{"kind":"command","session_id":id}});
+        let (out, ok) = wait.execute(&args).await;
+        assert!(ok && out == format!("Bash session {id} exited."), "{out}");
+        assert_eq!(exits.take(), [id]);
+        assert!(
+            bash::reap(id)
+                .await
+                .unwrap()
+                .result
+                .contains("exit code: 0\ntarget-exited")
+        );
+        assert!(bash::reap(id).await.is_none());
+        let (out, ok) = wait.execute(&args).await;
+        assert!(ok && out.contains("already exited"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn scoped_wait_timeout_and_interrupt_do_not_collect_a_running_process() {
+        let signal = Arc::new(Signal::default());
+        let (wait, exits) = wait(&signal);
+        let (started, _) = bash::OWNER
+            .scope(
+                Some(Arc::clone(&exits)),
+                bash::Bash.execute(&json!({"command": "sleep 5", "yield_time_ms": 250})),
+            )
+            .await;
+        let Some(bash::Outcome::Running(id)) = bash::outcome(&started) else {
+            panic!("{started}");
+        };
+        let args = json!({"timeout_secs":1, "until":{"kind":"command","session_id":id}});
+        let (out, ok) = wait.execute(&args).await;
+        assert!(!ok && out.contains("did not resolve in 1s"), "{out}");
+        let cancel = AtomicBool::new(false);
+        let live = Live {
+            progress: &|_| {},
+            cancel: &cancel,
+            conversation: None,
+        };
+        let ((out, ok), ()) = tokio::join!(wait.execute_live(&args, live), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(!ok && out == "Interrupted while waiting.", "{out}");
+        assert!(bash::stop(id));
     }
 
     #[tokio::test]

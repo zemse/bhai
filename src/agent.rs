@@ -1564,6 +1564,7 @@ pub(crate) async fn run_configured(
                                     tx: &tx,
                                     compact: None,
                                     ending: &mut ending,
+                wait_signal: &signal,
                                 })
                                 .await;
                             }
@@ -1854,6 +1855,7 @@ pub(crate) async fn run_configured(
                 tx: &tx,
                 compact: None,
                 ending: &mut ending,
+                wait_signal: &signal,
             })
             .await;
             if let Err(e) = ran {
@@ -2085,6 +2087,7 @@ pub(crate) async fn run_configured(
                 tx: &tx,
                 compact: Some((&mut compact_next, &mut asked)),
                 ending: &mut ending,
+                wait_signal: &signal,
             })
             .await
         };
@@ -2110,7 +2113,7 @@ pub(crate) async fn run_configured(
                     g.pause("the turn failed");
                 } else if cancel.load(Ordering::Relaxed) {
                     g.pause("interrupted");
-                } else if on_goal.is_some() {
+                } else if on_goal.is_some() && !signal.scoped_wait_invalidated() {
                     g.progress(result.acted);
                 }
             }
@@ -2245,6 +2248,7 @@ pub(crate) async fn run_configured(
                 tx: &tx,
                 compact: None,
                 ending: &mut ending,
+                wait_signal: &signal,
             })
             .await;
             match ran {
@@ -2302,6 +2306,7 @@ struct Running<'a> {
     compact: Option<(&'a mut bool, &'a mut Option<String>)>,
     /// Where an exit waits for the work to end.
     ending: &'a mut Option<oneshot::Sender<()>>,
+    wait_signal: &'a tools::wait::Signal,
 }
 
 impl Running<'_> {
@@ -2329,7 +2334,9 @@ impl Running<'_> {
             // The goal is shared with the turn, which reads it between steps.
             Control::Goal(command) => {
                 goal_authorization(self.judge, &command, self.history);
-                steer_goal(self.goal, self.plan, command, tx);
+                if steer_goal(self.goal, self.plan, command, tx) {
+                    self.wait_signal.invalidate_wait();
+                }
                 announce(self.goal, self.shown, tx);
             }
             // The session refuses either while a turn runs, so neither can happen; a
@@ -2420,7 +2427,7 @@ fn steer_goal(
     plan: &crate::plan::Shared,
     command: goal::Command,
     tx: &mpsc::UnboundedSender<AgentEvent>,
-) {
+) -> bool {
     let mut goal = lock_goal(goal);
     if command == goal::Command::Show {
         let _ = tx.send(AgentEvent::Info(match goal.as_mut() {
@@ -2428,17 +2435,20 @@ fn steer_goal(
             None => format!("no goal. {}", goal::USAGE),
         }));
     }
+    let changes = command != goal::Command::Show;
     let resets = matches!(command, goal::Command::Set(_) | goal::Command::Clear);
     match goal::apply(&mut goal, command) {
         Err(e) => {
             let _ = tx.send(AgentEvent::Error(e));
+            false
         }
         Ok(()) if resets => {
             plan.clear_standalone();
             let _ = tx.send(AgentEvent::Goal(goal.clone()));
             let _ = tx.send(AgentEvent::Plan(None));
+            true
         }
-        Ok(()) => {}
+        Ok(()) => changes,
     }
 }
 
@@ -2651,7 +2661,11 @@ async fn turn(
         Span::current().record("steps", step);
         // What `wait` reported, or could, is about to join the history below.
         if let Some(signal) = goal_context.and_then(|context| context.signal) {
+            if step > 1 && signal.scoped_wait_invalidated() {
+                return Turn::ended(step - 1, acted);
+            }
             signal.settle();
+            signal.begin_step();
         }
         // Whatever was typed into this agent's pane, or queued for it, joins the history
         // before the call, so the next answer has it.
@@ -3029,10 +3043,11 @@ async fn turn(
         let _ = tx.send(AgentEvent::Phase(Phase::Tools));
 
         acted |= calls.iter().any(|call| {
-            !matches!(
-                call["name"].as_str(),
-                Some("goal" | "update_plan" | "update_title")
-            )
+            !tools::wait::scoped(call)
+                && !matches!(
+                    call["name"].as_str(),
+                    Some("goal" | "update_plan" | "update_title")
+                )
         });
         let conversation = tools::Conversation {
             id: model.conversation(),
@@ -3047,6 +3062,8 @@ async fn turn(
         let first = sent + items.len();
         let mut results = Vec::with_capacity(calls.len());
         let mut all_failed = true;
+        let scoped_wait = calls.iter().any(|call| tools::wait::scoped(call));
+        let reject_batch = scoped_wait && calls.len() != 1;
         for batch in batches(registry, &calls) {
             let (runs, events): (Vec<_>, Vec<_>) = batch
                 .map(|index| {
@@ -3073,7 +3090,10 @@ async fn turn(
                             .unwrap_or("unknown");
                         let span =
                             info_span!("tool.call", tool, call.id = call_id.as_str(), ok = Empty);
-                        let (output, ok) = execute(
+                        let (output, ok) = if reject_batch {
+                            ("Not executed: issue a scoped wait as the only tool call in the response.".into(), false)
+                        } else {
+                            execute(
                             registry,
                             policy,
                             judge,
@@ -3087,7 +3107,8 @@ async fn turn(
                             &mut images,
                         )
                         .instrument(span.clone())
-                        .await;
+                        .await
+                        };
                         span.record("ok", ok);
                         drop(span);
                         let _ = events.send(AgentEvent::Item(first + index));
@@ -3172,6 +3193,12 @@ async fn turn(
             let from = history.len();
             history.push(hook_note("hook_context", &after.context.join("\n\n")));
             record(sink, &history[from..], tx);
+        }
+        if goal_context
+            .and_then(|context| context.signal)
+            .is_some_and(tools::wait::Signal::scoped_wait_invalidated)
+        {
+            return Turn::ended(step, acted);
         }
 
         let requested = goal_context.and_then(|context| {
@@ -4761,14 +4788,60 @@ async fn execute(
         Err(e) => return (format!("Invalid tool call after hooks: {e}"), false),
     };
 
+    let scoped = name == tools::wait::NAME && args.get("until").is_some();
+    if scoped
+        && conversation.is_some_and(|c| {
+            c.response
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item["type"].as_str(),
+                        Some("function_call" | "custom_tool_call" | "tool_search_call")
+                    )
+                })
+                .count()
+                != 1
+        })
+    {
+        return (
+            "Not executed: issue a scoped wait on its own.".into(),
+            false,
+        );
+    }
+    let monitor_wait = scoped && tools::wait::monitor_target(&args);
+    if monitor_wait && registry.get(tools::monitor::NAME).is_none() {
+        return ("This identity cannot read monitor results.".into(), false);
+    }
+    if name == tools::wait::NAME
+        && !monitor_wait
+        && registry.get(tools::bash::NAME).is_none()
+        && registry.get(tools::agent::NAME).is_none()
+    {
+        return (
+            "This identity can only wait for monitor results.".into(),
+            false,
+        );
+    }
+
+    let mut checked = registry.checked(name, &args);
+    let mut permission_name = name;
+    let mut decision = policy.check(name, &checked, tool.needs_approval());
+    if monitor_wait {
+        let monitor_read = json!({"action":"list"});
+        let read = policy.check(tools::monitor::NAME, &monitor_read, false);
+        if matches!(read, Decision::Deny(_))
+            || (matches!(read, Decision::Ask) && !matches!(decision, Decision::Deny(_)))
+        {
+            permission_name = tools::monitor::NAME;
+            checked = monitor_read;
+            decision = read;
+        }
+    }
+    let tool_name = name;
+    let name = permission_name;
     let audit = |outcome, by, reason: &str| policy.audit(name, &summary, outcome, by, reason);
 
-    // In a worktree the rules decide the same call in the checkout, which is what they are
-    // written against.
-    let checked = registry.checked(name, &args);
-
     // Hooks may tighten the policy, never relax it.
-    let decision = policy.check(name, &checked, tool.needs_approval());
     let decision = match decision {
         Decision::Allow(_)
             if before.ask
@@ -4992,6 +5065,7 @@ not retry it. Try a different approach, or ask the user."
     }
 
     // Read again rather than kept from the approval, so it is the file as it is now.
+    let name = tool_name;
     let _ = tx.send(AgentEvent::ToolStart {
         tool: name.to_string(),
         summary: summary.clone(),
@@ -7220,6 +7294,213 @@ mod tests {
             "{exited}"
         );
         assert!(exited.contains("second-exit"), "{exited}");
+    }
+
+    #[tokio::test]
+    async fn a_goal_waits_for_a_web_monitor_without_model_calls_between_samples() {
+        web_monitor_wait(false).await;
+    }
+
+    #[tokio::test]
+    async fn pausing_a_parked_goal_does_not_call_the_model_again() {
+        web_monitor_wait(true).await;
+    }
+
+    #[tokio::test]
+    async fn scoped_monitor_wait_honors_monitor_read_denial() {
+        use crate::permissions::{Rule, Rules};
+        let dir = tools::temp_dir();
+        let policy = Policy::new(
+            Mode::Ask,
+            Rules {
+                deny: vec![Rule::parse("Monitor").unwrap()],
+                ..Rules::default()
+            },
+            None,
+            dir,
+        );
+        let monitors = crate::monitor::Monitors::new(std::sync::Weak::new());
+        let signal = Arc::default();
+        let registry = Registry::new(vec![])
+            .with_tool(Box::new(tools::monitor::Monitor {
+                monitors: monitors.clone(),
+                context: Arc::default(),
+                seen: Default::default(),
+            }))
+            .with_tool(Box::new(tools::wait::Wait {
+                exits: tools::bash::Exits::new(Arc::clone(&signal)),
+                signal,
+                children: Arc::default(),
+                monitors: Some(monitors),
+            }));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (out, ok) = execute(
+            &registry,
+            &policy,
+            None,
+            &fake::call("wait", json!({"until":{"kind":"monitor","id":"unknown"}})),
+            None,
+            &tx,
+            &Arc::default(),
+            &mut Vec::new(),
+        )
+        .await;
+        assert!(
+            !ok && out.contains("Blocked by the user's permission settings"),
+            "{out}"
+        );
+    }
+
+    async fn web_monitor_wait(pause: bool) {
+        use fake::{Fake, call, say};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tools::temp_dir();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ready = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn({
+            let requests = Arc::clone(&requests);
+            let ready = Arc::clone(&ready);
+            async move {
+                loop {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(client.read_u8().await.unwrap());
+                    }
+                    let body = if ready.load(Ordering::Relaxed) {
+                        r#"{"status":"done","summary":"export ready","conditions":{"ready":true}}"#
+                    } else {
+                        r#"{"status":"running","summary":"still exporting"}"#
+                    };
+                    client
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    requests.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        let (tx_user, rx_user) = mpsc::channel(1);
+        let (tx_control, rx_control) = mpsc::channel(1);
+        let cancel = Arc::new(Cancel::default());
+        let session = crate::session::Session::new(
+            "fake".into(),
+            "low".into(),
+            "general".into(),
+            tx_user,
+            tx_control.clone(),
+            Arc::clone(&cancel),
+            Arc::default(),
+            None,
+        );
+        let monitors = session.monitors();
+        let id = monitors
+            .add(crate::monitor::Spec {
+                name: "external export".into(),
+                command: format!("curl -fsS --noproxy '*' http://{addr}/export"),
+                workdir: dir.clone(),
+                interval_secs: 1,
+                timeout_secs: 5,
+                hooks: vec![],
+            })
+            .unwrap();
+        let fake = Fake::new(vec![
+            vec![call(
+                "wait",
+                json!({"timeout_secs":20, "until":{"kind":"monitor","id":id,"condition":"ready"}}),
+            )],
+            vec![
+                completed_plan_call(),
+                call("goal", json!({"status":"complete","reason":"export ready"})),
+            ],
+            vec![say("The export is ready.")],
+        ]);
+        let delegation = Delegation {
+            identities: vec![],
+            prompt: Arc::new(|_| SystemPrompt::default()),
+            sessions: dir.join("sessions"),
+            cache_root: dir.join("cache"),
+            mailboxes: Default::default(),
+            schedules: None,
+            monitors: Some(monitors.clone()),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_with(
+            Arc::new(fake.clone()),
+            "sess".to_string(),
+            SystemPrompt::default(),
+            Arc::new(Policy::new(
+                Mode::Bypass,
+                crate::permissions::Rules::default(),
+                None,
+                dir.clone(),
+            )),
+            None,
+            None,
+            rx_user,
+            None,
+            rx_control,
+            tx,
+            cancel,
+            None,
+            Some(delegation),
+            None,
+            Limits::default(),
+        ));
+        tx_control
+            .send(set_goal("Wait for the export"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while requests.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(parent_calls(&fake).len(), 1);
+        if pause {
+            tx_control
+                .send(Control::Goal(goal::Command::Pause))
+                .await
+                .unwrap();
+            let events = tokio::time::timeout(Duration::from_secs(3), settle(&mut rx))
+                .await
+                .unwrap();
+            assert!(
+                events.iter().any(
+                    |e| matches!(e, AgentEvent::Goal(Some(g)) if g.state == goal::State::Paused)
+                )
+            );
+            assert_eq!(parent_calls(&fake).len(), 1);
+            monitors.shutdown();
+            task.abort();
+            server.abort();
+            return;
+        }
+        ready.store(true, Ordering::Relaxed);
+        let events = settle(&mut rx).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Goal(Some(g)) if !g.active()))
+        );
+        let calls = parent_calls(&fake);
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1].contains("condition ready matched: export ready"));
+        monitors.shutdown();
+        task.abort();
+        server.abort();
     }
 
     #[tokio::test]

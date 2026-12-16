@@ -126,7 +126,10 @@ than one at a time, then either carry on with work that does not depend on them 
 what you have started and stop. The user has the session back either way, and a report \
 that lands while you are idle starts a turn of its own, so there is nothing to poll. When \
 your next step needs a report, call `wait`, which returns once a child, a command left \
-running or a monitor changes, rather than reading `status` again.\n",
+running or a monitor changes, rather than reading `status` again. For a specific command \
+exit or monitor condition, set `wait.until`. Use a monitor to sample external status \
+without model calls, then wait for its condition or terminal snapshot instead of \
+looping on shell commands or web requests.\n",
         );
         for identity in listed {
             let _ = write!(self.text, "\n- {}: {}", identity.name, identity.description);

@@ -1,7 +1,7 @@
 //! Run a shell command, after permission-policy approval. One still running when the call
 //! yields stays alive as a session, which `write_stdin` polls or types into.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1081,7 +1081,8 @@ fn keep(command: &str, proc: Proc) -> u32 {
 /// Where one agent's background commands go when they exit with nobody polling them, so
 /// it reads each result as a message rather than polling to find out.
 pub struct Exits {
-    exited: Mutex<Vec<u32>>,
+    exited: Mutex<Vec<(u32, tokio::time::Instant)>>,
+    collected: Mutex<VecDeque<u32>>,
     ready: Notify,
     signal: Arc<super::wait::Signal>,
 }
@@ -1095,6 +1096,7 @@ impl Exits {
     pub fn new(signal: Arc<super::wait::Signal>) -> Arc<Self> {
         Arc::new(Self {
             exited: Mutex::default(),
+            collected: Mutex::default(),
             ready: Notify::new(),
             signal,
         })
@@ -1103,6 +1105,32 @@ impl Exits {
     /// The sessions seen to exit since the last take, in the order they did.
     pub fn take(&self) -> Vec<u32> {
         std::mem::take(&mut *self.exited.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    pub(super) fn collected(&self, id: u32) -> bool {
+        self.collected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+    }
+
+    pub(super) fn exit_pending(&self, id: u32, deadline: tokio::time::Instant) -> bool {
+        self.exited
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(pending, at)| pending == id && at <= deadline)
+    }
+
+    fn remember(&self, id: u32) {
+        let mut collected = self.collected.lock().unwrap_or_else(|e| e.into_inner());
+        if collected.len() == 2 * MAX_SESSIONS {
+            collected.pop_front();
+        }
+        collected.push_back(id);
     }
 
     /// Returns once a session has exited and not been taken. Cancel safe: the list is
@@ -1125,17 +1153,16 @@ impl Exits {
     }
 
     fn post(&self, id: u32, command: &str) {
-        self.exited
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(id);
-        self.ready.notify_one();
         let command = crate::redact::apply(command.lines().next().unwrap_or_default())
             .chars()
             .take(80)
             .collect::<String>();
+        let mut exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+        exited.push((id, tokio::time::Instant::now()));
         self.signal
             .post(format!("bash session {id} exited: {command}"), true);
+        drop(exited);
+        self.ready.notify_one();
     }
 }
 
@@ -1178,6 +1205,16 @@ pub fn owned(exits: &Arc<Exits>) -> Vec<u32> {
         })
         .map(|(&id, _)| id)
         .collect()
+}
+
+pub(super) fn owns(exits: &Arc<Exits>, id: u32) -> bool {
+    let sessions = sessions();
+    sessions.live.get(&id).is_some_and(|session| {
+        session
+            .owner
+            .as_ref()
+            .is_some_and(|owner| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(exits)))
+    })
 }
 
 /// A background command that exited while nobody polled it, with what its poll would
@@ -1231,6 +1268,9 @@ pub async fn reap(id: u32) -> Option<Exit> {
     };
     let taken = proc.take();
     sessions().live.remove(&id)?;
+    if let Some(owner) = owner.and_then(|owner| owner.upgrade()) {
+        owner.remember(id);
+    }
     let result = match status {
         Ok(status) => format_output(&taken, status, proc.started.elapsed()),
         Err(e) => format!("Could not wait for session {id}: {e}"),

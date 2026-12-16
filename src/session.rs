@@ -1706,6 +1706,17 @@ impl Session {
         self.lock().queue.iter().map(Waiting::shown).collect()
     }
 
+    pub(crate) fn user_queued(&self) -> bool {
+        self.lock()
+            .queue
+            .iter()
+            .map_while(|item| match item {
+                Waiting::Prompt(prompt) => Some(prompt),
+                Waiting::Compact(_) => None,
+            })
+            .any(|prompt| prompt.user_text.is_some())
+    }
+
     /// Drop every queued prompt, for `/queue clear`. Returns how many there were.
     pub fn clear_queue(&self) -> usize {
         if self.link().is_some() {

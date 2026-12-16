@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-16
+
+- `wait` can keep a goal parked on one command exit, a monitor result or a deadline, without model calls for intermediate observations.
+
 ## 2026-12-11
 
 - The terminal stays open with `codex login` instructions when Codex is signed out. Unexpected terminal disconnects are reported separately from detach, and reattach retries briefly while the old connection closes.
