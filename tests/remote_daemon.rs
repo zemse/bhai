@@ -154,6 +154,8 @@ impl Machine {
             .env("CODEX_HOME", &self.codex)
             .env("BHAI_TEST_BASE_URL", backend)
             .env("BHAI_NO_DAEMON", "1")
+            // The daemon reads its sessions' PATH from this shell, not the user's own.
+            .env("SHELL", "/bin/sh")
             .env_remove("BHAI_MODEL")
             .env_remove("BHAI_MODE")
             .env_remove("BHAI_EFFORT")

@@ -147,6 +147,8 @@ pub struct Machine {
     http: reqwest::Client,
     /// Starts by request id, with a hash of what was asked, oldest first.
     starts: Mutex<VecDeque<Start>>,
+    /// The PATH sessions it starts get, when not its own.
+    path: Option<String>,
 }
 
 /// `POST /sessions/new`. No mode or trust: a session the phone starts runs as the
@@ -189,7 +191,15 @@ impl Machine {
                 .build()
                 .expect("a plain client builds"),
             starts: Mutex::default(),
+            path: None,
         })
+    }
+
+    /// As `new`, starting sessions with `path` as their PATH.
+    pub fn with_path(home: PathBuf, path: Option<String>) -> Arc<Self> {
+        let mut machine = Arc::into_inner(Self::new(home)).expect("just made");
+        machine.path = path;
+        Arc::new(machine)
     }
 
     fn config(&self) -> Config {
@@ -284,7 +294,12 @@ impl Machine {
         {
             return failure(StatusCode::PAYLOAD_TOO_LARGE, "the prompt is too long");
         }
-        let started = match terminal_host::start_detached(args, &folder).await {
+        let env: Vec<(String, String)> = self
+            .path
+            .iter()
+            .map(|path| ("PATH".to_string(), path.clone()))
+            .collect();
+        let started = match terminal_host::start_detached(args, &folder, &env).await {
             Ok(started) => started,
             Err(e) => {
                 return failure(
@@ -633,7 +648,14 @@ pub async fn run(port: Option<u16>, relay: Option<String>) -> Result<()> {
     let staging = state_dir(&home).join(format!(".daemon-{}.tmp", server::mint()));
     sessions::private_write(&staging, &serde_json::to_string(&running)?)?;
     std::fs::rename(&staging, &path)?;
-    let machine = Machine::new(home.clone());
+    let shell_path = login_path(std::env::var("SHELL").ok().or_else(user_shell)).await;
+    match &shell_path {
+        Some(_) => eprintln!("bhai: daemon: sessions get the login shell's PATH"),
+        None => eprintln!(
+            "bhai: daemon: could not read the login shell's PATH; sessions get this process's"
+        ),
+    }
+    let machine = Machine::with_path(home.clone(), shell_path);
     let local = format!("http://{}", listener.local_addr()?);
     let linked = tokio::spawn(link(Arc::clone(&machine), relay, local, token.clone()));
     eprintln!(
@@ -652,6 +674,54 @@ pub async fn run(port: Option<u16>, relay: Option<String>) -> Result<()> {
     linked.abort();
     let _ = std::fs::remove_file(&path);
     result
+}
+
+/// The PATH the user's shell sets up, asked of it once as `-i -l -c` (the way editors
+/// read a shell environment): launchd starts the daemon with only the PATH it was
+/// installed with, and profiles and rc files may add to it since. None when it cannot be
+/// read in time; then sessions get the daemon's own.
+async fn login_path(shell: Option<String>) -> Option<String> {
+    const MARK: &str = "__bhai_path__";
+    let shell = shell.filter(|shell| shell.starts_with('/'))?;
+    let output = tokio::process::Command::new(&shell)
+        .args(["-i", "-l", "-c"])
+        .arg(format!("printf '\\n{MARK}%s\\n' \"$PATH\""))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(5), output)
+        .await
+        .ok()?
+        .ok()?;
+    parse_path(&String::from_utf8_lossy(&output.stdout), MARK)
+}
+
+/// The marked line's PATH, when it looks like one; rc files may print around it.
+fn parse_path(stdout: &str, mark: &str) -> Option<String> {
+    let path = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(mark))?;
+    (path.contains('/') && !path.contains('\0')).then(|| path.to_string())
+}
+
+/// The login shell the user database gives this user.
+fn user_shell() -> Option<String> {
+    #[allow(unsafe_code)]
+    // SAFETY: getpwuid returns null or a record valid until the next call on this thread,
+    // and the shell is copied out before returning.
+    unsafe {
+        let entry = libc::getpwuid(libc::geteuid());
+        if entry.is_null() || (*entry).pw_shell.is_null() {
+            return None;
+        }
+        Some(
+            std::ffi::CStr::from_ptr((*entry).pw_shell)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
 }
 
 /// The relay `[remote] relay` names, else `remote_control_relay`, checked.
@@ -1022,6 +1092,29 @@ mod tests {
         std::os::unix::fs::symlink(home.join("other"), home.join("work/link")).unwrap();
         let roots = roots(&["~/work".into(), "~/missing".into()], &home);
         (Tree(dir), home, roots)
+    }
+
+    #[tokio::test]
+    async fn sessions_get_the_path_the_login_shell_sets() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (tree, _, _) = tree();
+        let shell = tree.0.join("shell");
+        // An rc file that talks, then the profile's PATH; the args are `-i -l -c <cmd>`.
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nprintf 'welcome'\nPATH=/opt/tools/bin:/usr/bin\nexport PATH\nexec /bin/sh -c \"$4\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shell = shell.display().to_string();
+        assert_eq!(
+            login_path(Some(shell)).await.as_deref(),
+            Some("/opt/tools/bin:/usr/bin")
+        );
+        assert_eq!(login_path(Some("relative/sh".into())).await, None);
+        assert_eq!(login_path(Some("/nonexistent/sh".into())).await, None);
+        assert_eq!(parse_path("no mark here\n", "@"), None);
+        assert_eq!(parse_path("@nothing-like-a-path\n", "@"), None);
     }
 
     #[test]

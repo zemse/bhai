@@ -244,7 +244,11 @@ pub struct Detached {
 /// Start a session in `cwd` the way `/minimise` leaves one: running on a terminal host
 /// that nothing is attached to, for `bhai attach` to reach later. Returns once the host
 /// answers; the session registers itself in the peer registry after that.
-pub async fn start_detached(args: Vec<String>, cwd: &Path) -> Result<Detached> {
+pub async fn start_detached(
+    args: Vec<String>,
+    cwd: &Path,
+    env: &[(String, String)],
+) -> Result<Detached> {
     let directory = create_terminal_directory()?;
     let socket = directory.join(format!(
         "{}.sock",
@@ -256,6 +260,7 @@ pub async fn start_detached(args: Vec<String>, cwd: &Path) -> Result<Detached> {
         .arg(DETACHED_FLAG)
         .arg(&socket)
         .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

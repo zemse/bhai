@@ -6,6 +6,7 @@ carries the shape of what is there.
 
 ## 2026-12-17
 
+- `bhai daemon run` reads the PATH the user's shell sets up once at start (`$SHELL`, else the user database's shell, run as `-i -l -c` with a 5s limit) and starts sessions with it, so a session started from the phone finds what a terminal would; if that fails it falls back to its own PATH, the installing shell's under launchd or systemd. `terminal_host::start_detached` takes the environment to add.
 - A terminal socket path refused for one of its ancestors names that ancestor and why: a symlink (with where it leads, and to set HOME to a path with none), not a directory, another user's, or writable by others.
 - When a second daemon with the same machine key links, the relay logs which address and hostname replaced which, and closes the old link with code 4001 and the reason. The replaced `bhai daemon` logs it every time, naming the key file, and waits 30s before linking again, doubling for each replacement in a row up to 15 minutes, so two daemons on one key no longer swap the link every second.
 - A stopped session leaves nothing in `~/.config/bhai/active`: its record goes as soon as a signal starts the wind-down, a second signal that kills it outright removes the record and lock first, a clean end removes the `.lock` beside the `.json`, and `bhai daemon`'s stop clears both after a SIGKILL.
