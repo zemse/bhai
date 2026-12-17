@@ -646,10 +646,17 @@ fn verified(auth: &Auth) -> Option<String> {
     }
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let message = challenge(&auth.role, &auth.nonce);
+    // Only ECDSA P-256 with SHA-256, what `Identity::auth` signs with, not whatever else
+    // the provider can verify.
+    use rustls::pki_types::alg_id;
     let valid = provider
         .signature_verification_algorithms
         .all
         .iter()
+        .filter(|algorithm| {
+            algorithm.public_key_alg_id() == alg_id::ECDSA_P256
+                && algorithm.signature_alg_id() == alg_id::ECDSA_SHA256
+        })
         .any(|algorithm| {
             algorithm
                 .verify_signature(&public, message.as_bytes(), &signature)
