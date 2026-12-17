@@ -557,3 +557,233 @@ async fn phones_start_prompt_and_stop_sessions_on_their_own_machine_only() {
     assert_eq!(status, StatusCode::OK);
     drop(scratch);
 }
+
+/// `bhai pair` on the machine, with its stdin to answer and its stdout read line by line.
+struct Pairing {
+    child: Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Pairing {
+    fn start(machine: &Machine, backend: &str) -> Self {
+        let mut command = machine.command(backend, &["pair"]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+        tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    /// The rest of the next stdout line starting with `prefix`.
+    async fn line(&mut self, prefix: &str) -> String {
+        let found = timeout(WAIT, async {
+            while let Some(line) = self.lines.next_line().await.unwrap() {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    return Some(rest.to_string());
+                }
+            }
+            None
+        })
+        .await;
+        found
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("no `{prefix}` line from bhai pair"))
+    }
+
+    async fn answer(&mut self, text: &str) {
+        use tokio::io::AsyncWriteExt as _;
+        self.stdin
+            .write_all(format!("{text}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+}
+
+/// What a phone learns from the pair link: the relay, the machine's id and key.
+struct Link {
+    relay: String,
+    machine: String,
+    key: Vec<u8>,
+}
+
+fn parse_link(link: &str) -> Link {
+    use base64::Engine as _;
+    let query = link.strip_prefix("bhai://pair?").unwrap();
+    let get = |name: &str| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+            .unwrap()
+    };
+    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(get("key"))
+        .unwrap();
+    assert_eq!(bhai::e2e::machine_id(&key), get("machine"));
+    Link {
+        relay: get("relay"),
+        machine: get("machine"),
+        key,
+    }
+}
+
+/// A phone with its own key asks `link`'s machine to pair: the offer and the code it
+/// shows.
+async fn ask_to_pair(
+    http: &reqwest::Client,
+    link: &Link,
+    device: &bhai::e2e::SigningKey,
+    name: &str,
+) -> (StatusCode, Value, Option<String>) {
+    let nonce = bhai::e2e::random::<32>();
+    let request =
+        bhai::e2e::phone::pair_request(device, &link.relay, &link.machine, name, &nonce).unwrap();
+    let response = http
+        .post(format!("{}/api/pair/{}", link.relay, link.machine))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let offer: Value = response.json().await.unwrap_or(Value::Null);
+    let code = (status == StatusCode::OK).then(|| {
+        bhai::e2e::phone::pair_code_of(&offer, device, &link.relay, &link.key, &nonce).unwrap()
+    });
+    (status, offer, code)
+}
+
+/// Poll the pairing until the machine answers it.
+async fn pairing_answer(http: &reqwest::Client, link: &Link, pairing: &str) -> (StatusCode, Value) {
+    timeout(WAIT, async {
+        loop {
+            let response = http
+                .get(format!(
+                    "{}/api/pair/{}/{pairing}",
+                    link.relay, link.machine
+                ))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            if status != StatusCode::ACCEPTED {
+                return (status, body);
+            }
+        }
+    })
+    .await
+    .expect("the machine never answered the pairing")
+}
+
+#[tokio::test]
+async fn a_phone_pairs_its_own_key_by_a_code_approved_on_the_machine() {
+    let scratch = Scratch::new();
+    let fake = Arc::new(Fake::default());
+    let backend = serve_fake(Arc::clone(&fake)).await;
+    let relay_home = scratch.0.join("relay");
+    std::fs::create_dir_all(&relay_home).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bhai"));
+    command
+        .args(["relay", "127.0.0.1:0"])
+        .env("HOME", &relay_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let (_relay, rest, _) = until_line(command, "bhai: relay on ").await;
+    let relay = format!("http://{}", rest.split_whitespace().next().unwrap());
+    let a = Machine::new(&scratch.0.join("a"), &relay);
+    let key = a.key();
+    let (_daemon, _, _) =
+        until_line(a.command(&backend, &["daemon", "run"]), "bhai: daemon on ").await;
+    let http = reqwest::Client::new();
+    let link = Link {
+        relay: relay.clone(),
+        machine: key.id(),
+        key: key.public(),
+    };
+
+    // With no `bhai pair` running, pairing is closed.
+    let device = bhai::e2e::SigningKey::generate().unwrap();
+    let closed = timeout(WAIT, async {
+        loop {
+            let (status, body, _) = ask_to_pair(&http, &link, &device, "early").await;
+            if status != StatusCode::SERVICE_UNAVAILABLE {
+                return (status, body);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(closed.0, StatusCode::CONFLICT, "{}", closed.1);
+    assert_eq!(closed.1["code"], "pairing_closed");
+
+    let mut pair = Pairing::start(&a, &backend);
+    let scanned = parse_link(&format!("bhai://pair?{}", pair.line("bhai://pair?").await));
+    assert_eq!(scanned.relay, relay);
+    assert_eq!(scanned.machine, key.id());
+    assert_eq!(scanned.key, key.public());
+
+    // The first phone is refused on the machine.
+    let (status, offer, code) = ask_to_pair(&http, &scanned, &device, "not mine").await;
+    assert_eq!(status, StatusCode::OK, "{offer}");
+    assert_eq!(pair.line("code: ").await, code.unwrap());
+    pair.answer("n").await;
+    let pairing = offer["pairing"].as_str().unwrap();
+    let (status, answer) = pairing_answer(&http, &scanned, pairing).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["status"], "refused");
+
+    // The second shows the same code as the machine and is approved.
+    let phone = bhai::e2e::SigningKey::generate().unwrap();
+    let (status, offer, code) = ask_to_pair(&http, &scanned, &phone, "Pixel 9").await;
+    assert_eq!(status, StatusCode::OK, "{offer}");
+    let shown = pair.line("code: ").await;
+    assert_eq!(shown, code.unwrap());
+    pair.answer("y").await;
+    let pairing = offer["pairing"].as_str().unwrap();
+    let (status, answer) = pairing_answer(&http, &scanned, pairing).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let certificate: bhai::e2e::Certificate =
+        serde_json::from_value(answer["certificate"].clone()).unwrap();
+    assert_eq!(certificate.verify(), Some(phone.public()));
+    assert_eq!(certificate.machine, key.id());
+    let paired = pair.line("paired ").await;
+    assert!(paired.contains(&certificate.device), "{paired}");
+    let exit = timeout(WAIT, pair.child.wait()).await.unwrap().unwrap();
+    assert!(exit.success());
+
+    // Listed on the machine, in a file only the user reads; revoked by name.
+    use std::os::unix::fs::PermissionsExt as _;
+    let devices = a.home.join(".bhai/devices.json");
+    assert_eq!(
+        std::fs::metadata(&devices).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let list = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_bhai"))
+            .args(args)
+            .env("HOME", &a.home)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let listed = list(&["devices"]);
+    assert!(
+        listed.contains(&certificate.device) && listed.contains("Pixel 9"),
+        "{listed}"
+    );
+    assert!(!listed.contains("not mine"), "{listed}");
+    list(&["devices", "revoke", "Pixel 9"]);
+    assert!(list(&["devices"]).contains("revoked"));
+    drop(scratch);
+}

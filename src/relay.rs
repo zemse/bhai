@@ -35,6 +35,8 @@ const START_WAIT: Duration = Duration::from_secs(90);
 const CAPACITY: usize = 4096;
 /// Outstanding challenges from one address.
 const NONCES_PER_ADDRESS: usize = 16;
+/// Pairing calls one address may make a minute; they need no grant.
+const PAIRS_PER_ADDRESS: usize = 20;
 /// Live grants from one address, and for one machine; past them the oldest goes.
 const GRANTS_PER_ADDRESS: usize = 64;
 const GRANTS_PER_MACHINE: usize = 64;
@@ -158,28 +160,51 @@ impl Identity {
         Self::load(path)
     }
 
+    /// The key for signing end-to-end messages, as 64-byte `r || s` signatures.
+    pub fn signing_key(&self) -> Result<crate::e2e::SigningKey> {
+        crate::e2e::SigningKey::from_pkcs8(&self.key.serialize_der())
+    }
+
+    /// The public key, uncompressed: 65 bytes.
+    pub fn public(&self) -> Vec<u8> {
+        self.key.public_key_raw().to_vec()
+    }
+
+    /// The machine id the relay knows this key by.
+    pub fn id(&self) -> String {
+        crate::e2e::machine_id(&self.public())
+    }
+
     pub fn pairing(&self, relay: &str) -> String {
         json!({"v":1,"relay":relay,"key":B64.encode(self.key.serialized_der())}).to_string()
     }
 
     pub fn qr(&self, relay: &str) -> Result<Vec<String>> {
-        let qr = qrcodegen::QrCode::encode_text(&self.pairing(relay), qrcodegen::QrCodeEcc::Medium)
-            .map_err(|_| anyhow::anyhow!("relay address is too long for the pairing QR"))?;
-        let mut rows = Vec::new();
-        for y in (-4..qr.size() + 4).step_by(2) {
-            let row = (-4..qr.size() + 4)
-                .map(|x| match (qr.get_module(x, y), qr.get_module(x, y + 1)) {
-                    (true, true) => '█',
-                    (true, false) => '▀',
-                    (false, true) => '▄',
-                    (false, false) => ' ',
-                })
-                .collect();
-            rows.push(row);
-        }
-        Ok(rows)
+        qr(&self.pairing(relay))
     }
+}
 
+/// `text` as a terminal QR code, two modules to a character, with a four-module quiet
+/// zone.
+pub fn qr(text: &str) -> Result<Vec<String>> {
+    let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium)
+        .map_err(|_| anyhow::anyhow!("relay address is too long for the pairing QR"))?;
+    let mut rows = Vec::new();
+    for y in (-4..qr.size() + 4).step_by(2) {
+        let row = (-4..qr.size() + 4)
+            .map(|x| match (qr.get_module(x, y), qr.get_module(x, y + 1)) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            })
+            .collect();
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+impl Identity {
     /// Sign the relay's challenge as `role`; with `origin`, the relay's origin too, as
     /// `bhai-rc-v2`, else as the older `bhai-rc-v1` a relay from before it checks.
     fn auth(&self, nonce: String, role: &str, origin: Option<&str>) -> Result<Auth> {
@@ -291,6 +316,8 @@ struct Hub {
     /// Each machine's daemon, by machine id: at most one, the newest.
     daemons: Mutex<HashMap<String, Arc<Daemon>>>,
     requests: Mutex<Requests>,
+    /// Pairing calls by address, in the minute since each one's first.
+    pairs: Mutex<HashMap<IpAddr, (Instant, usize)>>,
 }
 
 /// Requests in flight, in all and by machine.
@@ -566,6 +593,11 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/sessions/{session}/{*path}", get(proxy).post(proxy))
         .route("/api/folders", get(folders))
         .route("/api/saved", get(saved))
+        .route(
+            "/api/pair/{machine}",
+            post(pair).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/pair/{machine}/{pairing}", get(paired))
         .route("/connect", get(connect))
         .route("/daemon", get(attach_daemon))
         // Uploads are read by the handler after the grant is checked, not by this limit.
@@ -947,6 +979,89 @@ async fn saved(State(hub): State<Arc<Hub>>, request: axum::extract::Request) -> 
     let path = format!("/saved?folder={}", encoded(&folder));
     let request = wire(None, "GET", path, b"", "application/json");
     match daemon.link.ask(request, Duration::from_secs(15)).await {
+        Ok(reply) => relayed(reply),
+        Err(why) => refused(why),
+    }
+}
+
+/// A place for one more pairing call from `address`, if it has not made too many.
+fn pairing_allowed(hub: &Hub, address: IpAddr) -> bool {
+    let now = Instant::now();
+    let mut pairs = lock(&hub.pairs);
+    pairs.retain(|_, (since, _)| now.duration_since(*since) < Duration::from_secs(60));
+    if pairs.len() >= CAPACITY && !pairs.contains_key(&address) {
+        return false;
+    }
+    let (_, count) = pairs.entry(address).or_insert((now, 0));
+    *count += 1;
+    *count <= PAIRS_PER_ADDRESS
+}
+
+fn machine_shaped(machine: &str) -> bool {
+    machine.len() == 64
+        && machine
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `POST /api/pair/{machine}`: a phone's pairing request, before it has any grant, for
+/// the machine's daemon to answer while `bhai pair` runs there.
+async fn pair(
+    State(hub): State<Arc<Hub>>,
+    Extension(Client(address)): Extension<Client>,
+    RoutePath(machine): RoutePath<String>,
+    body: Bytes,
+) -> Response {
+    if !machine_shaped(&machine) {
+        return failure(StatusCode::BAD_REQUEST, "invalid machine id");
+    }
+    if !pairing_allowed(&hub, address) {
+        return failure(StatusCode::TOO_MANY_REQUESTS, "too many pairing attempts");
+    }
+    let _permit = match permit(&hub, &machine) {
+        Ok(permit) => permit,
+        Err(why) => return refused(why),
+    };
+    let daemon = match daemon_of(&hub, &machine) {
+        Ok(daemon) => daemon,
+        Err(why) => return refused(why),
+    };
+    let request = wire(None, "POST", "/pair".into(), &body, "application/json");
+    match daemon.link.ask(request, Duration::from_secs(15)).await {
+        Ok(reply) => relayed(reply),
+        Err(why) => refused(why),
+    }
+}
+
+/// `GET /api/pair/{machine}/{pairing}`: whether the machine approved the pairing yet,
+/// waiting a little for it.
+async fn paired(
+    State(hub): State<Arc<Hub>>,
+    Extension(Client(address)): Extension<Client>,
+    RoutePath((machine, pairing)): RoutePath<(String, String)>,
+) -> Response {
+    if !machine_shaped(&machine) || uuid::Uuid::parse_str(&pairing).is_err() {
+        return failure(StatusCode::BAD_REQUEST, "invalid pairing");
+    }
+    if !pairing_allowed(&hub, address) {
+        return failure(StatusCode::TOO_MANY_REQUESTS, "too many pairing attempts");
+    }
+    let _permit = match permit(&hub, &machine) {
+        Ok(permit) => permit,
+        Err(why) => return refused(why),
+    };
+    let daemon = match daemon_of(&hub, &machine) {
+        Ok(daemon) => daemon,
+        Err(why) => return refused(why),
+    };
+    let request = wire(
+        None,
+        "GET",
+        format!("/pair/{pairing}"),
+        b"",
+        "application/json",
+    );
+    match daemon.link.ask(request, Duration::from_secs(30)).await {
         Ok(reply) => relayed(reply),
         Err(why) => refused(why),
     }
@@ -1736,6 +1851,35 @@ fn daemon_path(path: &str) -> bool {
             .any(|root| route == *root || route.starts_with(&format!("{root}/")))
 }
 
+/// The daemon's answer to a pairing call from the relay, which `crate::e2e::Host`
+/// handles in process rather than through the loopback routes; None for anything else.
+async fn pairing_reply(host: &crate::e2e::Host, request: &WireRequest) -> Option<WireReply> {
+    let answer = match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/pair") => {
+            let body = B64.decode(&request.body).unwrap_or_default();
+            host.pair_request(&body).map(|value| (200, value))
+        }
+        ("GET", path) => {
+            let pairing = path.strip_prefix("/pair/")?;
+            if uuid::Uuid::parse_str(pairing).is_err() {
+                return Some(WireReply::error(request.id.clone(), 400, "invalid pairing"));
+            }
+            host.pair_result(pairing, Duration::from_secs(20)).await
+        }
+        _ => return None,
+    };
+    let (status, body) = match answer {
+        Ok((status, body)) => (status, body),
+        Err(refusal) => (refusal.status, refusal.body()),
+    };
+    Some(WireReply {
+        id: request.id.clone(),
+        status,
+        body: B64.encode(body.to_string()),
+        content_type: "application/json".into(),
+    })
+}
+
 /// Carry one daemon link: log in as the machine, say what this daemon is, then answer
 /// each request from the daemon's loopback routes, several at once. Returns when the
 /// link drops.
@@ -1748,6 +1892,7 @@ pub(crate) async fn carry_daemon(
     local: &str,
     token: &str,
     seen: &Arc<Mutex<Replies>>,
+    host: &Arc<crate::e2e::Host>,
     up: &(dyn Fn() + Sync),
 ) -> Result<()> {
     let bearer = login(client, relay, identity, "laptop").await?;
@@ -1791,14 +1936,21 @@ pub(crate) async fn carry_daemon(
             match frame {
                 ClientMessage::Text(text) => {
                     let request: WireRequest = serde_json::from_str(&text)?;
-                    let (client, local, token, seen, out) = (
+                    let (client, local, token, seen, out, host) = (
                         client.clone(),
                         local.to_string(),
                         token.to_string(),
                         Arc::clone(seen),
                         out.clone(),
+                        Arc::clone(host),
                     );
                     tokio::spawn(async move {
+                        if let Some(reply) = pairing_reply(&host, &request).await {
+                            if let Ok(text) = serde_json::to_string(&reply) {
+                                let _ = out.send(ClientMessage::Text(text.into())).await;
+                            }
+                            return;
+                        }
                         let known = lock(&seen).get(&request);
                         let reply = match known {
                             Some(reply) => reply,
@@ -2385,6 +2537,51 @@ mod tests {
         (status, text)
     }
 
+    #[tokio::test]
+    async fn pairing_calls_need_a_machine_id_and_are_capped_per_address() {
+        let listener = server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = Arc::new(Hub::default());
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router(hub).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
+        let client = reqwest::Client::new();
+        let machine = "a".repeat(64);
+        let status = |path: String, post: bool| {
+            let client = client.clone();
+            async move {
+                let request = match post {
+                    true => client.post(path).json(&json!({})),
+                    false => client.get(path),
+                };
+                request.send().await.unwrap().status()
+            }
+        };
+        for path in ["x", "A".repeat(64).as_str(), &"a".repeat(63)] {
+            let path = format!("{base}/api/pair/{path}");
+            assert_eq!(status(path, true).await, StatusCode::BAD_REQUEST);
+        }
+        let pairing = format!("{base}/api/pair/{machine}/not-a-uuid");
+        assert_eq!(status(pairing, false).await, StatusCode::BAD_REQUEST);
+        // No daemon for that machine: 503, until the address has asked too often.
+        let mut seen = Vec::new();
+        for _ in 0..PAIRS_PER_ADDRESS + 2 {
+            seen.push(status(format!("{base}/api/pair/{machine}"), true).await);
+        }
+        assert!(
+            seen[..PAIRS_PER_ADDRESS - 4]
+                .iter()
+                .all(|s| *s == StatusCode::SERVICE_UNAVAILABLE),
+            "{seen:?}"
+        );
+        assert_eq!(seen.last(), Some(&StatusCode::TOO_MANY_REQUESTS));
+        task.abort();
+    }
+
     /// A WebSocket to `/daemon` logged in as `key`'s laptop.
     async fn daemon_socket(
         client: &reqwest::Client,
@@ -2951,6 +3148,7 @@ mod tests {
                     &local,
                     "daemon-token",
                     &seen,
+                    &Arc::new(crate::e2e::Host::new(PathBuf::from("/nonexistent"))),
                     &|| {},
                 )
                 .await;
@@ -3108,6 +3306,7 @@ mod tests {
                 &local,
                 "daemon-token",
                 &Arc::default(),
+                &Arc::new(crate::e2e::Host::new(PathBuf::from("/nonexistent"))),
                 &|| {},
             )
             .await;

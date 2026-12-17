@@ -17,6 +17,8 @@ include = ["src/**/*.rs", "assets/remote.html", "assets/vendor/jsQR.js", "assets
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["ws"] }
+# ECDSA P-256, ECDH, HKDF and AES-GCM for end-to-end remote control; already under rustls.
+aws-lc-rs = "1.18.2"
 base64 = "0.22.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.7", features = ["derive"] }

@@ -57,6 +57,7 @@ mod debug;
 #[cfg(feature = "dictation")]
 mod dictation;
 mod diff;
+pub mod e2e;
 mod egress;
 pub mod entries;
 mod environment;
@@ -83,6 +84,7 @@ mod monitorview;
 pub mod notes;
 mod notify;
 mod ollama;
+mod pair;
 mod palette;
 mod peers;
 pub mod permissions;

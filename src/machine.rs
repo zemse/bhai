@@ -169,6 +169,8 @@ pub struct Machine {
     starts: Mutex<VecDeque<Start>>,
     /// The PATH sessions it starts get, when not its own.
     path: Option<String>,
+    /// Pairing, and the end-to-end channels phones open through the relay.
+    pub(crate) host: Arc<crate::e2e::Host>,
 }
 
 /// `POST /sessions/new`. No trust, and of the modes only `ask` or `auto`; without one
@@ -212,7 +214,7 @@ impl Machine {
     pub fn new(home: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             active: home.join(".config/bhai/active"),
-            home,
+            home: home.clone(),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -220,6 +222,7 @@ impl Machine {
                 .expect("a plain client builds"),
             starts: Mutex::default(),
             path: None,
+            host: Arc::new(crate::e2e::Host::new(home.clone())),
         })
     }
 
@@ -625,7 +628,55 @@ fn routes(machine: Arc<Machine>) -> Router {
             get(|State(m): State<Arc<Machine>>| async move { Json(m.folders()) }),
         )
         .route("/saved", get(saved))
+        .route("/pair/waiting", get(pair_waiting))
+        .route("/pair/decide", post(pair_decide))
+        .route(
+            "/pair/open",
+            post(|State(m): State<Arc<Machine>>| async move {
+                m.host.open_pairing();
+                Json(json!({ "open": true }))
+            }),
+        )
+        .route(
+            "/pair/close",
+            post(|State(m): State<Arc<Machine>>| async move {
+                m.host.close_pairing();
+                Json(json!({ "closed": true }))
+            }),
+        )
         .with_state(machine)
+}
+
+/// `GET /pair/waiting`, for `bhai pair`: opens pairing while it keeps asking, and
+/// answers the requests waiting for a yes or no, waiting up to 10s for one.
+async fn pair_waiting(State(machine): State<Arc<Machine>>) -> Response {
+    let linked = machine.host.origin();
+    let mut answer = machine.host.waiting(Duration::from_secs(10)).await;
+    answer["relay"] = json!(linked);
+    Json(answer).into_response()
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    pairing: String,
+    approve: bool,
+}
+
+async fn pair_decide(State(machine): State<Arc<Machine>>, body: Bytes) -> Response {
+    let Ok(decision) = serde_json::from_slice::<Decision>(&body) else {
+        return reply(failure(
+            StatusCode::BAD_REQUEST,
+            "expected {pairing, approve}",
+        ));
+    };
+    match machine.host.decide(&decision.pairing, decision.approve) {
+        Ok(value) => Json(value).into_response(),
+        Err(refusal) => (
+            StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(refusal.body()),
+        )
+            .into_response(),
+    }
 }
 
 pub(crate) fn router(machine: Arc<Machine>, token: String) -> Router {
@@ -841,7 +892,7 @@ fn user_shell() -> Option<String> {
 }
 
 /// The relay `[remote] relay` names, else `remote_control_relay`, checked.
-fn relay_of(config: &Config) -> Option<Result<String>> {
+pub(crate) fn relay_of(config: &Config) -> Option<Result<String>> {
     let given = config
         .remote
         .relay
@@ -904,11 +955,23 @@ async fn link(
                     name: about["name"].as_str().unwrap_or_default().into(),
                     version: about["version"].as_str().unwrap_or_default().into(),
                 };
-                let up = || linked(Some(relay.clone()));
+                let up = || {
+                    machine.host.set_origin(Some(relay.clone()));
+                    linked(Some(relay.clone()));
+                };
                 let result = crate::relay::carry_daemon(
-                    &client, &relay, &identity, &hello, &local, &token, &seen, &up,
+                    &client,
+                    &relay,
+                    &identity,
+                    &hello,
+                    &local,
+                    &token,
+                    &seen,
+                    &machine.host,
+                    &up,
                 )
                 .await;
+                machine.host.set_origin(None);
                 linked(None);
                 result
             }

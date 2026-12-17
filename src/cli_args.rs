@@ -328,6 +328,16 @@ enum Cmd {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+    /// Pair a phone with this machine: show a code to scan, then approve it here.
+    #[command(
+        after_help = "The phone makes its own key and asks through the relay. Both screens show the same 6-digit code; answer y only when they match. Needs the machine daemon linked to a relay."
+    )]
+    Pair,
+    /// List the phones paired with this machine, or revoke one.
+    Devices {
+        #[command(subcommand)]
+        command: Option<DevicesCommand>,
+    },
     /// Run the remote-control relay that --rc and /remote-control connect to.
     #[command(
         after_help = "It needs no model credentials. Put an HTTPS reverse proxy in front of its loopback listener."
@@ -429,6 +439,10 @@ pub(super) enum Command {
     Daemon {
         command: DaemonCommand,
     },
+    Pair,
+    Devices {
+        command: Option<DevicesCommand>,
+    },
     Completions {
         shell: clap_complete::Shell,
     },
@@ -460,6 +474,15 @@ pub(super) enum DaemonCommand {
     Uninstall,
     /// Say whether it runs, where, and whether the login service is installed.
     Status,
+}
+
+#[derive(Debug, PartialEq, Subcommand)]
+pub(super) enum DevicesCommand {
+    /// Cut a paired phone off; it is refused from its next request.
+    Revoke {
+        /// The device's id (or its first characters) or its name.
+        device: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Subcommand)]
@@ -719,6 +742,8 @@ impl Cli {
                     Cmd::Usage => args.command = Some(Command::Usage),
                     Cmd::Mcp { command } => args.command = Some(Command::Mcp { command }),
                     Cmd::Daemon { command } => args.command = Some(Command::Daemon { command }),
+                    Cmd::Pair => args.command = Some(Command::Pair),
+                    Cmd::Devices { command } => args.command = Some(Command::Devices { command }),
                     Cmd::Relay { bind } => args.relay = Some(bind),
                     Cmd::Completions { shell } => {
                         args.command = Some(Command::Completions { shell })

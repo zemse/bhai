@@ -229,6 +229,13 @@ async fn command(
                 arguments::DaemonCommand::Status => crate::machine::status(),
             };
         }
+        Some(arguments::Command::Pair) => return crate::pair::pair().await,
+        Some(arguments::Command::Devices { command }) => {
+            return match command {
+                None => crate::pair::list(),
+                Some(arguments::DevicesCommand::Revoke { device }) => crate::pair::revoke(&device),
+            };
+        }
         Some(arguments::Command::Usage) => {
             let body = limits::fetch_now().await?;
             println!("{}", limits::report(&body, chrono::Local::now()));

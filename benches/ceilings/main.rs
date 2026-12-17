@@ -49,6 +49,8 @@ mod dictation;
 mod diff;
 #[path = "../../src/egress.rs"]
 mod egress;
+#[path = "../../src/e2e.rs"]
+mod e2e;
 #[path = "../../src/entries.rs"]
 mod entries;
 #[path = "../../src/environment.rs"]
@@ -77,6 +79,8 @@ mod judge;
 mod limits;
 #[path = "../../src/links.rs"]
 mod links;
+#[path = "../../src/machine.rs"]
+mod machine;
 #[path = "../../src/markdown.rs"]
 mod markdown;
 #[path = "../../src/mcp/mod.rs"]
@@ -97,6 +101,8 @@ mod notes;
 mod notify;
 #[path = "../../src/ollama.rs"]
 mod ollama;
+#[path = "../../src/pair.rs"]
+mod pair;
 #[path = "../../src/palette.rs"]
 mod palette;
 #[path = "../../src/peers.rs"]
@@ -117,6 +123,8 @@ mod reader;
 mod redact;
 #[path = "../../src/relay.rs"]
 mod relay;
+#[path = "../../src/risk.rs"]
+mod risk;
 #[path = "../../src/runtime.rs"]
 mod runtime;
 #[path = "../../src/sandbox.rs"]
