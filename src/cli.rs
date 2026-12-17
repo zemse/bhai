@@ -219,6 +219,14 @@ async fn command(
             .await;
         }
         Some(arguments::Command::Serve { port, open }) => return serve(port, open, args).await,
+        Some(arguments::Command::Daemon { command }) => {
+            return match command {
+                arguments::DaemonCommand::Run { port } => crate::machine::run(port).await,
+                arguments::DaemonCommand::Install => crate::machine::install(),
+                arguments::DaemonCommand::Uninstall => crate::machine::uninstall(),
+                arguments::DaemonCommand::Status => crate::machine::status(),
+            };
+        }
         Some(arguments::Command::Usage) => {
             let body = limits::fetch_now().await?;
             println!("{}", limits::report(&body, chrono::Local::now()));

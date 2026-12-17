@@ -94,7 +94,7 @@ impl Drop for Registration {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
@@ -344,6 +344,41 @@ pub async fn list(dir: &Path) -> Result<Vec<Info>> {
     .await;
     found.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(found)
+}
+
+/// A live session's control routes, as `bhai daemon` reaches them.
+pub struct Target {
+    pub id: String,
+    /// Where its `server::router` is served.
+    pub base: String,
+    pub token: String,
+    /// 0 for a session an older bhai started.
+    pub pid: u32,
+}
+
+/// The live session `id` names exactly, checked to answer with its record's token.
+pub async fn target(dir: &Path, id: &str) -> Result<Target> {
+    ensure!(valid_id(id), "invalid session id");
+    let record = read(dir, id).await?;
+    let info = inspect(&http()?, &record).await?;
+    ensure!(
+        info.pid.unwrap_or_default() == record.pid,
+        "session pid changed"
+    );
+    Ok(Target {
+        id: record.id.clone(),
+        base: format!("{}/session", record.base()),
+        token: record.token,
+        pid: record.pid,
+    })
+}
+
+/// Whether a process still holds session `id`'s registration, as a live one does.
+pub fn held(dir: &Path, id: &str) -> bool {
+    valid_id(id)
+        && std::fs::File::open(dir.join(format!("{id}.lock")))
+            .ok()
+            .is_some_and(|file| file.try_lock().is_err())
 }
 
 /// The live session the terminal host at `socket` runs, once it has registered.

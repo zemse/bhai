@@ -59,6 +59,16 @@ Notifications:
   The [notify] command in ~/.config/bhai/config.toml runs on approvals, turn ends,
   failed logins and a 98% used week.";
 
+const DAEMON_HELP: &str =
+    "The daemon lists this machine's live sessions to a paired phone, starts sessions in
+folders under [remote] roots in ~/.config/bhai/config.toml, stops them, and forwards their
+control routes. It dials [remote] relay (else remote_control_relay) with the machine key
+in ~/.bhai/control-key.pem, so a phone paired with --rc reaches it. A session it starts is
+an ordinary minimised one: bhai ls lists it and bhai attach ID returns to it.
+  [remote]
+  roots = [\"~/workspace\"]
+  relay = \"https://relay.example.com\"";
+
 const EXEC_HELP: &str =
     "Text goes to stdout, progress to stderr; --json writes session events as JSON lines.
 Approvals left at ask are rejected: configure allow rules or pass --mode auto (with --trust
@@ -312,6 +322,12 @@ enum Cmd {
         #[command(subcommand)]
         command: McpCommand,
     },
+    /// Run or manage the machine daemon a paired phone starts and stops sessions through.
+    #[command(after_help = DAEMON_HELP)]
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
     /// Run the remote-control relay that --rc and /remote-control connect to.
     #[command(
         after_help = "It needs no model credentials. Put an HTTPS reverse proxy in front of its loopback listener."
@@ -410,6 +426,9 @@ pub(super) enum Command {
     Mcp {
         command: McpCommand,
     },
+    Daemon {
+        command: DaemonCommand,
+    },
     Completions {
         shell: clap_complete::Shell,
     },
@@ -422,6 +441,22 @@ pub(super) enum SessionsCommand {
     /// List only live sessions with no terminal attached.
     #[command(visible_alias = "minimized")]
     Minimised,
+}
+
+#[derive(Debug, PartialEq, Subcommand)]
+pub(super) enum DaemonCommand {
+    /// Run it in the foreground; one per user.
+    Run {
+        /// The port on 127.0.0.1 for local clients (default: any free one).
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Install it as a login service (launchd on macOS, a systemd user unit on Linux).
+    Install,
+    /// Stop and remove the login service.
+    Uninstall,
+    /// Say whether it runs, where, and whether the login service is installed.
+    Status,
 }
 
 #[derive(Debug, PartialEq, Subcommand)]
@@ -680,6 +715,7 @@ impl Cli {
                     Cmd::Identities => args.command = Some(Command::Identities),
                     Cmd::Usage => args.command = Some(Command::Usage),
                     Cmd::Mcp { command } => args.command = Some(Command::Mcp { command }),
+                    Cmd::Daemon { command } => args.command = Some(Command::Daemon { command }),
                     Cmd::Relay { bind } => args.relay = Some(bind),
                     Cmd::Completions { shell } => {
                         args.command = Some(Command::Completions { shell })

@@ -2,7 +2,41 @@
 //! It lists the sessions live on this machine, starts new ones in folders under the
 //! configured `[remote] roots`, stops them, and forwards each one's control routes.
 
+use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use axum::body::Bytes;
+use axum::extract::{Path as Route, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::OnceCell;
+
+use crate::config::Config;
+use crate::server::{self, TOKEN_HEADER};
+use crate::{peers, sessions, shutdown, terminal_host};
+
+/// How long a new session may take to register: config, MCP servers and the
+/// terminal's own queries come first.
+const START: Duration = Duration::from_secs(60);
+/// How long a stopped session gets past its own wind-down before it is killed.
+const GRACE: Duration = Duration::from_secs(5);
+/// Session starts remembered by request id, so a retried start opens one session.
+const STARTS: usize = 256;
+/// How many recently used project folders `/folders` lists.
+const RECENT: usize = 30;
+/// How many directories `/folders` looks through for them, at most.
+const SCAN: usize = 4000;
+/// A request body the daemon reads, other than an upload forwarded to a session.
+const BODY: usize = 64 * 1024;
 
 /// `[remote] roots` as directories that exist, `~` expanded and symlinks resolved.
 pub fn roots(configured: &[String], home: &Path) -> Vec<PathBuf> {
@@ -57,6 +91,577 @@ pub fn folder(requested: &str, roots: &[PathBuf], home: &Path) -> Result<PathBuf
         ));
     }
     Ok(resolved)
+}
+
+/// What the daemon writes for `bhai daemon status` and local clients: where it listens.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Running {
+    pub pid: u32,
+    pub port: u16,
+    pub token: String,
+}
+
+/// `~/.bhai`, where the daemon keeps its lock, its address and its log.
+pub fn state_dir(home: &Path) -> PathBuf {
+    home.join(".bhai")
+}
+
+fn running_path(home: &Path) -> PathBuf {
+    state_dir(home).join("daemon.json")
+}
+
+/// The running daemon's address, if its lock is held.
+pub fn running(home: &Path) -> Option<Running> {
+    let lock = std::fs::File::open(state_dir(home).join("daemon.lock")).ok()?;
+    if lock.try_lock().is_ok() {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(running_path(home)).ok()?).ok()
+}
+
+/// This machine's hostname.
+pub fn hostname() -> String {
+    let mut buffer = [0u8; 256];
+    #[allow(unsafe_code)]
+    // SAFETY: the buffer is writable for its whole length, which is what is passed.
+    let done = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
+    let end = buffer.iter().position(|b| *b == 0).unwrap_or(buffer.len());
+    match done {
+        true => String::from_utf8_lossy(&buffer[..end]).into_owned(),
+        false => "unknown".into(),
+    }
+}
+
+/// One start the daemon remembers: its request id, a hash of what was asked, its answer.
+type Start = (String, [u8; 32], Arc<OnceCell<(StatusCode, Value)>>);
+
+/// The daemon: what it needs to start sessions and find them.
+pub struct Machine {
+    home: PathBuf,
+    /// The peer registry, where every live session on the machine is listed.
+    active: PathBuf,
+    http: reqwest::Client,
+    /// Starts by request id, with a hash of what was asked, oldest first.
+    starts: Mutex<VecDeque<Start>>,
+}
+
+/// `POST /sessions/new`. No mode or trust: a session the phone starts runs as the
+/// config says one does.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct New {
+    pub folder: String,
+    pub prompt: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// A model or effort name, kept to what one can be, so it can only ever be one argument.
+fn plain(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+fn failure(status: StatusCode, message: &str) -> (StatusCode, Value) {
+    (status, json!({ "error": message }))
+}
+
+fn reply((status, body): (StatusCode, Value)) -> Response {
+    (status, Json(body)).into_response()
+}
+
+impl Machine {
+    pub fn new(home: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            active: home.join(".config/bhai/active"),
+            home,
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("a plain client builds"),
+            starts: Mutex::default(),
+        })
+    }
+
+    fn config(&self) -> Config {
+        Config::load_global(Some(&self.home)).unwrap_or_else(|e| {
+            eprintln!("bhai: daemon: {e:#}; using defaults");
+            Config::default()
+        })
+    }
+
+    /// What the phone shows for this machine.
+    pub fn about(&self) -> Value {
+        let config = self.config();
+        let hostname = hostname();
+        json!({
+            "hostname": hostname,
+            "name": config.remote.name.unwrap_or_else(|| hostname.clone()),
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    }
+
+    async fn sessions(&self) -> Value {
+        let rows: Vec<Value> = peers::list(&self.active)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|info| {
+                json!({
+                    "id": info.id,
+                    "title": info.name.or(info.title),
+                    "project": info.cwd,
+                    "working": info.working,
+                    "attached": info.attached.unwrap_or(false),
+                })
+            })
+            .collect();
+        json!({ "sessions": rows })
+    }
+
+    /// Start a session once per `request`; a retry of the same start gets the first
+    /// one's answer, a different start under the same id a 409.
+    async fn start(self: &Arc<Self>, request: String, new: New) -> (StatusCode, Value) {
+        let hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&new).unwrap_or_default()).into();
+        let cell = {
+            let mut starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+            match starts.iter().find(|(id, _, _)| *id == request) {
+                Some((_, seen, _)) if *seen != hash => {
+                    return failure(
+                        StatusCode::CONFLICT,
+                        "request id was used for a different start",
+                    );
+                }
+                Some((_, _, cell)) => Arc::clone(cell),
+                None => {
+                    if starts.len() >= STARTS {
+                        starts.pop_front();
+                    }
+                    let cell = Arc::new(OnceCell::new());
+                    starts.push_back((request.clone(), hash, Arc::clone(&cell)));
+                    cell
+                }
+            }
+        };
+        let machine = Arc::clone(self);
+        // Run apart from the caller, so a dropped connection does not leave it half done.
+        let task = tokio::spawn(async move {
+            cell.get_or_init(|| machine.open(request, new))
+                .await
+                .clone()
+        });
+        task.await
+            .unwrap_or_else(|_| failure(StatusCode::INTERNAL_SERVER_ERROR, "the start failed"))
+    }
+
+    async fn open(&self, request: String, new: New) -> (StatusCode, Value) {
+        let config = self.config();
+        let roots = roots(&config.remote.roots, &self.home);
+        let folder = match folder(&new.folder, &roots, &self.home) {
+            Ok(folder) => folder,
+            Err(why) => return failure(StatusCode::FORBIDDEN, &why),
+        };
+        let mut args = vec!["-C".to_string(), folder.display().to_string()];
+        for (flag, value) in [("--model", &new.model), ("--effort", &new.effort)] {
+            if let Some(value) = value {
+                if !plain(value) {
+                    return failure(StatusCode::BAD_REQUEST, &format!("invalid {flag}"));
+                }
+                args.push(format!("{flag}={value}"));
+            }
+        }
+        if let Some(prompt) = &new.prompt
+            && prompt.len() > peers::MAX_MESSAGE * 4
+        {
+            return failure(StatusCode::PAYLOAD_TOO_LARGE, "the prompt is too long");
+        }
+        let started = match terminal_host::start_detached(args, &folder).await {
+            Ok(started) => started,
+            Err(e) => {
+                return failure(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("cannot start a session: {e:#}"),
+                );
+            }
+        };
+        let terminal_host::Detached { socket, mut host } = started;
+        let deadline = Instant::now() + START;
+        let id = loop {
+            if let Some(id) = peers::on_terminal(&self.active, &socket).await {
+                break id;
+            }
+            if let Ok(Some(status)) = host.try_wait() {
+                let said = terminal_host::take_failure_text(&socket);
+                let said = if said.is_empty() {
+                    status.to_string()
+                } else {
+                    said
+                };
+                return failure(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("the session did not start: {said}"),
+                );
+            }
+            if Instant::now() > deadline {
+                let _ = host.start_kill();
+                let _ = host.wait().await;
+                return failure(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "the session did not start in time",
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        // Reaped here; the session outlives the daemon if the daemon goes first.
+        tokio::spawn(async move {
+            let _ = host.wait().await;
+        });
+        eprintln!("bhai: daemon started session {id} in {}", folder.display());
+        let mut answer = json!({ "id": id });
+        if let Some(prompt) = new.prompt.filter(|p| !p.trim().is_empty()) {
+            let sent = self
+                .forward(&id, Method::POST, "prompt", None, "application/json", {
+                    Bytes::from(json!({ "text": prompt, "id": request }).to_string())
+                })
+                .await;
+            if !sent.0.is_success() {
+                let why = sent.2["error"].as_str().unwrap_or("refused").to_string();
+                answer["prompt_error"] = json!(why);
+            }
+        }
+        (StatusCode::OK, answer)
+    }
+
+    /// SIGTERM the session, as the terminal's own signal handling winds one down, and
+    /// kill it if it outlasts that.
+    async fn stop(&self, id: &str) -> (StatusCode, Value) {
+        let target = match peers::target(&self.active, id).await {
+            Ok(target) => target,
+            Err(_) => return failure(StatusCode::NOT_FOUND, "no such live session"),
+        };
+        let Ok(pid) = i32::try_from(target.pid) else {
+            return failure(StatusCode::CONFLICT, "the session's pid is invalid");
+        };
+        if pid <= 0 {
+            return failure(
+                StatusCode::CONFLICT,
+                "this session was started by an older bhai; stop it on the machine",
+            );
+        }
+        let gone = |wait: Duration| async move {
+            tokio::time::timeout(wait, async {
+                while peers::held(&self.active, id) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+        signal(pid, libc::SIGTERM);
+        if !gone(shutdown::SETTLE + GRACE).await {
+            signal(pid, libc::SIGKILL);
+            if !gone(GRACE).await {
+                return failure(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the session did not stop",
+                );
+            }
+        }
+        eprintln!("bhai: daemon stopped session {}", target.id);
+        (StatusCode::OK, json!({ "stopped": true }))
+    }
+
+    /// `[remote] roots`, and project folders under them with saved sessions, newest
+    /// first.
+    fn folders(&self) -> Value {
+        let roots = roots(&self.config().remote.roots, &self.home);
+        let mut found = Vec::new();
+        let mut budget = SCAN;
+        for root in &roots {
+            let mut queue = VecDeque::from([(root.clone(), 0)]);
+            while let Some((dir, depth)) = queue.pop_front() {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
+                if let Ok(meta) = std::fs::metadata(dir.join(sessions::DIR))
+                    && meta.is_dir()
+                {
+                    found.push((meta.modified().ok(), dir.clone()));
+                }
+                if depth >= 3 {
+                    continue;
+                }
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with('.') || matches!(name.as_ref(), "node_modules" | "target") {
+                        continue;
+                    }
+                    // Not followed: a symlink could lead out of the root.
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        queue.push_back((entry.path(), depth + 1));
+                    }
+                }
+            }
+        }
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        found.dedup_by(|a, b| a.1 == b.1);
+        let recent: Vec<Value> = found
+            .into_iter()
+            .take(RECENT)
+            .map(|(_, path)| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                json!({ "path": path, "name": name })
+            })
+            .collect();
+        json!({ "roots": roots, "recent": recent })
+    }
+
+    /// Send a control request on to session `id` on its own port, with its token.
+    async fn forward(
+        &self,
+        id: &str,
+        method: Method,
+        route: &str,
+        query: Option<&str>,
+        content_type: &str,
+        body: Bytes,
+    ) -> (StatusCode, String, Value, Bytes) {
+        let fail = |status: StatusCode, message: &str| {
+            let body = json!({ "error": message });
+            (
+                status,
+                "application/json".to_string(),
+                body.clone(),
+                Bytes::from(body.to_string()),
+            )
+        };
+        if !crate::relay::allowed(route, method.as_str()) {
+            return fail(StatusCode::NOT_FOUND, "unknown remote-control route");
+        }
+        let Ok(target) = peers::target(&self.active, id).await else {
+            return fail(StatusCode::NOT_FOUND, "session is offline");
+        };
+        let url = match query {
+            Some(query) => format!("{}/{route}?{query}", target.base),
+            None => format!("{}/{route}", target.base),
+        };
+        let Ok(method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
+            return fail(StatusCode::METHOD_NOT_ALLOWED, "unknown method");
+        };
+        let sent = self
+            .http
+            .request(method, url)
+            .header(TOKEN_HEADER, &target.token)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(body)
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(_) => return fail(StatusCode::BAD_GATEWAY, "local session request failed"),
+        };
+        let status =
+            StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        match response.bytes().await {
+            Ok(bytes) => {
+                let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, content_type, value, bytes)
+            }
+            Err(_) => fail(StatusCode::BAD_GATEWAY, "local session request failed"),
+        }
+    }
+}
+
+fn signal(pid: i32, signal: i32) {
+    #[allow(unsafe_code)]
+    // SAFETY: only sends a signal, to a pid a live session just reported as its own.
+    unsafe {
+        libc::kill(pid, signal);
+    }
+}
+
+/// The daemon's routes, without the token check, which [`serve`] and the relay link
+/// each put in front of them.
+fn routes(machine: Arc<Machine>) -> Router {
+    Router::new()
+        .route(
+            "/info",
+            get(|State(m): State<Arc<Machine>>| async move { Json(m.about()) }),
+        )
+        .route(
+            "/sessions",
+            get(|State(m): State<Arc<Machine>>| async move { Json(m.sessions().await) }),
+        )
+        .route("/sessions/new", post(start))
+        .route("/sessions/{id}/stop", post(stop))
+        .route("/sessions/{id}/{*route}", get(proxy).post(proxy))
+        .route(
+            "/folders",
+            get(|State(m): State<Arc<Machine>>| async move { Json(m.folders()) }),
+        )
+        .with_state(machine)
+}
+
+pub(crate) fn router(machine: Arc<Machine>, token: String) -> Router {
+    routes(machine).layer(middleware::from_fn(move |request: Request, next: Next| {
+        let token = token.clone();
+        async move { server::local_only(&token, request, next).await }
+    }))
+}
+
+/// The request id a caller sent, or one minted for a caller that sent none.
+fn request_id(headers: &HeaderMap) -> Option<String> {
+    match headers.get("x-bhai-request-id").map(|h| h.to_str()) {
+        None => Some(uuid::Uuid::new_v4().to_string()),
+        Some(Ok(id)) if uuid::Uuid::parse_str(id).is_ok() => Some(id.to_string()),
+        Some(_) => None,
+    }
+}
+
+async fn start(State(machine): State<Arc<Machine>>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(request) = request_id(&headers) else {
+        return reply(failure(
+            StatusCode::BAD_REQUEST,
+            "request id must be a UUID",
+        ));
+    };
+    if body.len() > BODY {
+        return reply(failure(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the body is too large",
+        ));
+    }
+    let new: New = match serde_json::from_slice(&body) {
+        Ok(new) => new,
+        Err(e) => return reply(failure(StatusCode::BAD_REQUEST, &e.to_string())),
+    };
+    reply(machine.start(request, new).await)
+}
+
+async fn stop(State(machine): State<Arc<Machine>>, Route(id): Route<String>) -> Response {
+    reply(machine.stop(&id).await)
+}
+
+async fn proxy(
+    State(machine): State<Arc<Machine>>,
+    Route((id, route)): Route<(String, String)>,
+    method: Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    let limit = match route.as_str() {
+        "upload" => server::FILE_LIMIT as usize,
+        _ => BODY,
+    };
+    let Ok(body) = axum::body::to_bytes(body, limit).await else {
+        return reply(failure(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the body is too large",
+        ));
+    };
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("application/json");
+    let (status, content_type, _, bytes) = machine
+        .forward(&id, method, &route, uri.query(), content_type, body)
+        .await;
+    let mut response = (status, bytes).into_response();
+    if let Ok(value) = content_type.parse() {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
+    response
+}
+
+/// Hold the one-per-user lock, or say which daemon does.
+fn lock(home: &Path) -> Result<std::fs::File> {
+    let dir = state_dir(home);
+    sessions::private_dir(&dir)?;
+    let file = sessions::private_append(&dir.join("daemon.lock"))?;
+    if file.try_lock().is_err() {
+        let pid = running(home)
+            .map(|r| r.pid.to_string())
+            .unwrap_or_else(|| "?".into());
+        anyhow::bail!("a bhai daemon is already running for this user (pid {pid})");
+    }
+    Ok(file)
+}
+
+/// `bhai daemon run`: hold the lock, serve the routes on loopback, and stay up until a
+/// signal. Sessions it started keep running when it stops.
+pub async fn run(port: Option<u16>) -> Result<()> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("bhai daemon needs HOME")?);
+    let _lock = lock(&home)?;
+    let listener = server::bind(port.unwrap_or(0)).await?;
+    let token = server::mint();
+    crate::redact::register(&token);
+    let running = Running {
+        pid: std::process::id(),
+        port: listener.local_addr()?.port(),
+        token: token.clone(),
+    };
+    let path = running_path(&home);
+    let staging = state_dir(&home).join(format!(".daemon-{}.tmp", server::mint()));
+    sessions::private_write(&staging, &serde_json::to_string(&running)?)?;
+    std::fs::rename(&staging, &path)?;
+    let machine = Machine::new(home.clone());
+    eprintln!(
+        "bhai: daemon on http://{} (token in {})",
+        listener.local_addr()?,
+        path.display()
+    );
+    let mut signals = shutdown::take_ending(true);
+    let result = tokio::select! {
+        result = axum::serve(listener, router(Arc::clone(&machine), token)) => result.map_err(Into::into),
+        Some(signal) = signals.recv() => {
+            eprintln!("bhai: daemon stops on {}", shutdown::name(signal));
+            Ok(())
+        }
+    };
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+/// `bhai daemon status`.
+pub fn status() -> Result<()> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("bhai daemon needs HOME")?);
+    match running(&home) {
+        Some(running) => println!(
+            "bhai daemon runs (pid {}) on http://127.0.0.1:{}",
+            running.pid, running.port
+        ),
+        None => println!("bhai daemon is not running"),
+    }
+    Ok(())
+}
+
+pub fn install() -> Result<()> {
+    anyhow::bail!("not yet")
+}
+
+pub fn uninstall() -> Result<()> {
+    anyhow::bail!("not yet")
 }
 
 #[cfg(test)]
@@ -125,5 +730,112 @@ mod tests {
         }
         let none = folder("~/work/app", &[], &home).unwrap_err();
         assert!(none.contains("[remote] roots"), "{none}");
+    }
+
+    async fn daemon(config: &str) -> (Tree, PathBuf, String, String) {
+        let dir = crate::tools::temp_dir().canonicalize().unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".config/bhai")).unwrap();
+        std::fs::create_dir_all(home.join("work/app/.bhai/sessions")).unwrap();
+        std::fs::create_dir_all(home.join("work/deep/a/b/c/.bhai/sessions")).unwrap();
+        std::fs::write(home.join(".config/bhai/config.toml"), config).unwrap();
+        let listener = server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let token = server::mint();
+        let machine = Machine::new(home.clone());
+        tokio::spawn(axum::serve(listener, router(machine, token.clone())).into_future());
+        (Tree(dir), home, base, token)
+    }
+
+    #[tokio::test]
+    async fn routes_need_the_token_and_refuse_what_a_phone_may_not_do() {
+        let (_tree, home, base, token) = daemon("[remote]\nroots = [\"~/work\"]\n").await;
+        let http = reqwest::Client::new();
+        let get = |path: &str| {
+            http.get(format!("{base}{path}"))
+                .header(TOKEN_HEADER, &token)
+        };
+        let post = |path: &str, body: Value| {
+            http.post(format!("{base}{path}"))
+                .header(TOKEN_HEADER, &token)
+                .json(&body)
+        };
+        let refused = http.get(format!("{base}/sessions")).send().await.unwrap();
+        assert_eq!(refused.status(), 403);
+        let listed: Value = get("/sessions").send().await.unwrap().json().await.unwrap();
+        assert_eq!(listed, json!({ "sessions": [] }));
+        let about: Value = get("/info").send().await.unwrap().json().await.unwrap();
+        assert_eq!(about["name"], about["hostname"]);
+        assert_eq!(about["version"], env!("CARGO_PKG_VERSION"));
+
+        let outside = post("/sessions/new", json!({ "folder": home.join("elsewhere") }));
+        let outside = outside.send().await.unwrap();
+        assert_eq!(outside.status(), 403);
+        let why: Value = outside.json().await.unwrap();
+        assert!(why["error"].is_string());
+        for body in [
+            json!({ "folder": "~/work/app", "mode": "bypass" }),
+            json!({ "folder": "~/work/app", "trust": true }),
+            json!({ "folder": "~/work/app", "model": "--trust" }),
+            json!({ "prompt": "hi" }),
+        ] {
+            let status = post("/sessions/new", body.clone())
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, 400, "{body}");
+        }
+        let bad_id = post("/sessions/new", json!({ "folder": "~/work/app" }))
+            .header("x-bhai-request-id", "not-a-uuid")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_id.status(), 400);
+
+        let stop = post("/sessions/nobody/stop", json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stop.status(), 404);
+        for path in ["/sessions/nobody/state", "/sessions/nobody/events"] {
+            assert_eq!(get(path).send().await.unwrap().status(), 404, "{path}");
+        }
+
+        let folders: Value = get("/folders").send().await.unwrap().json().await.unwrap();
+        assert_eq!(folders["roots"], json!([home.join("work")]));
+        let recent: Vec<&str> = folders["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        // deep/a/b/c is four levels down, past where the scan stops.
+        assert_eq!(recent, ["app"], "{folders}");
+    }
+
+    #[tokio::test]
+    async fn without_roots_no_session_starts() {
+        let (_tree, _home, base, token) = daemon("").await;
+        let refused = reqwest::Client::new()
+            .post(format!("{base}/sessions/new"))
+            .header(TOKEN_HEADER, &token)
+            .json(&json!({ "folder": "~/work/app" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 403);
+        let why: Value = refused.json().await.unwrap();
+        assert!(why["error"].as_str().unwrap().contains("[remote] roots"));
+    }
+
+    #[test]
+    fn only_plain_names_pass_as_a_model_or_effort() {
+        for good in ["gpt-5.5", "ollama:qwen3:8b", "high", "org/model_1"] {
+            assert!(plain(good), "{good}");
+        }
+        for bad in ["", "--trust", "a b", "x;y", &"m".repeat(101)] {
+            assert!(!plain(bad), "{bad}");
+        }
     }
 }

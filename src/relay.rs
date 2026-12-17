@@ -641,7 +641,7 @@ async fn proxy(
     }
 }
 
-fn allowed(path: &str, method: &str) -> bool {
+pub(crate) fn allowed(path: &str, method: &str) -> bool {
     if path.contains(['?', '#', '%', '\\'])
         || path.split('/').any(|part| matches!(part, "" | "." | ".."))
     {
