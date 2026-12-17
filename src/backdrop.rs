@@ -7,6 +7,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::time::{Duration, Instant};
 
 /// Carries the answer from the frontend, which owns the real terminal, to the session it
@@ -42,6 +43,7 @@ pub fn detect() -> Option<bool> {
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open("/dev/tty")
         .ok()?;
     let reply = ask(&tty)?;
@@ -95,14 +97,19 @@ fn exchange(mut tty: &File) -> Option<Vec<u8>> {
         }];
         // SAFETY: poll reads and writes exactly this one live descriptor.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, left.as_millis() as _) };
-        if ready <= 0 {
+        if ready <= 0 || fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             break;
         }
-        let read = tty.read(&mut chunk).ok()?;
-        if read == 0 {
-            break;
+        // Darwin can report a tty readable with nothing to read, so the read must not block.
+        match tty.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => reply.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
         }
-        reply.extend_from_slice(&chunk[..read]);
     }
     Some(reply)
 }

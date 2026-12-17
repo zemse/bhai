@@ -1156,6 +1156,14 @@ struct Reader {
     reading: Mutex<()>,
 }
 
+/// Clear the screen and make the next draw paint all of it. Not `Terminal::clear`, which
+/// asks the terminal for the cursor position and fails the session when an attached
+/// terminal never answers.
+fn repaint_all(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
+    let size = terminal.size()?;
+    terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))
+}
+
 /// Hand the terminal to the user's editor on the draft, and take it back.
 fn edit_draft(
     terminal: &mut ratatui::DefaultTerminal,
@@ -1173,7 +1181,7 @@ fn edit_draft(
     let _ = execute!(std::io::stdout(), EnterAlternateScreen);
     modes.restore();
     // The editor drew over the screen ratatui thinks it last drew.
-    let _ = terminal.clear();
+    let _ = repaint_all(terminal);
     drop(held);
     reader.paused.store(false, Ordering::SeqCst);
     edited
@@ -2493,7 +2501,7 @@ async fn run(
                 modes.release();
                 let entered = execute!(std::io::stdout(), EnterAlternateScreen);
                 modes.restore();
-                let cleared = terminal.clear();
+                let cleared = repaint_all(&mut terminal);
                 drop(held);
                 reader.paused.store(false, Ordering::SeqCst);
                 entered?;
