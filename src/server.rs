@@ -238,13 +238,13 @@ pub(crate) async fn local_only(token: &str, request: Request, next: Next) -> Res
 
 /// What a remote controller may not do, whoever holds the machine key: widen what runs
 /// without asking. Bypass mode, `/trust` and `/allow` rules, by route or as a prompt's
-/// command, answer 403; the terminal and local clients are unaffected.
+/// command, and approvals that remember a prefix rule answer 403; the terminal and local
+/// clients are unaffected.
 async fn remote_limits(request: Request, next: Next) -> Response {
     if !request.headers().contains_key(REMOTE_HEADER) || request.method() != Method::POST {
         return next.run(request).await;
     }
-    const REFUSED: &str =
-        "not from remote control: bypass mode, /trust and /allow are only for the terminal";
+    const REFUSED: &str = "not from remote control: bypass mode, /trust, /allow and prefix rules are only for the terminal";
     let path = request.uri().path().to_string();
     if matches!(path.as_str(), "/trust" | "/allow") {
         return error(StatusCode::FORBIDDEN, REFUSED);
@@ -262,7 +262,7 @@ async fn remote_limits(request: Request, next: Next) -> Response {
         }
         return next.run(request).await;
     }
-    if !matches!(path.as_str(), "/mode" | "/prompt") {
+    if !matches!(path.as_str(), "/mode" | "/prompt" | "/approve") {
         return next.run(request).await;
     }
     let (parts, body) = request.into_parts();
@@ -274,6 +274,7 @@ async fn remote_limits(request: Request, next: Next) -> Response {
         "/mode" => value["mode"]
             .as_str()
             .is_some_and(|mode| mode.trim() == "bypass"),
+        "/approve" => value["remember"] == "prefix",
         _ => value["text"]
             .as_str()
             .and_then(|text| crate::commands::command(text.trim()))
@@ -2363,6 +2364,7 @@ mod tests {
             ("/allow", json!({"rule": "Bash(cargo test:*)"})),
             ("/prompt", json!({"text": "/trust"})),
             ("/prompt", json!({"text": "  /allow Bash(rm:*)"})),
+            ("/approve", json!({"remember": "prefix"})),
         ] {
             let response = remote(path, body.clone()).await.unwrap();
             assert_eq!(response.status(), 403, "{path} {body}");
@@ -2383,6 +2385,11 @@ mod tests {
         assert_eq!(auto.status(), 200);
         let plan = remote("/prompt", json!({"text": "/plan"})).await.unwrap();
         assert_eq!(plan.status(), 200);
+        // An exact rule passes the limit; with nothing pending it is the usual 409.
+        let exact = remote("/approve", json!({"remember": "exact"}))
+            .await
+            .unwrap();
+        assert_eq!(exact.status(), 409);
         // Locally, without the header, bypass is still a choice.
         assert_eq!(
             post(&http, format!("{base}/mode"), json!({"mode": "bypass"})).await,
