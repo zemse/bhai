@@ -626,6 +626,8 @@ pub async fn run(port: Option<u16>) -> Result<()> {
     sessions::private_write(&staging, &serde_json::to_string(&running)?)?;
     std::fs::rename(&staging, &path)?;
     let machine = Machine::new(home.clone());
+    let local = format!("http://{}", listener.local_addr()?);
+    let linked = tokio::spawn(link(Arc::clone(&machine), local, token.clone()));
     eprintln!(
         "bhai: daemon on http://{} (token in {})",
         listener.local_addr()?,
@@ -639,8 +641,84 @@ pub async fn run(port: Option<u16>) -> Result<()> {
             Ok(())
         }
     };
+    linked.abort();
     let _ = std::fs::remove_file(&path);
     result
+}
+
+/// The relay `[remote] relay` names, else `remote_control_relay`, checked.
+fn relay_of(config: &Config) -> Option<Result<String>> {
+    let given = config
+        .remote
+        .relay
+        .clone()
+        .or_else(|| config.remote_control_relay.clone())?;
+    Some(crate::relay::address(&given))
+}
+
+/// Keep one link to the relay up, dialled again with backoff whenever it drops. The
+/// config and the machine key are read again for each attempt, so a changed relay or a
+/// rotated key takes effect on the next connection.
+async fn link(machine: Arc<Machine>, local: String, token: String) {
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build();
+    let Ok(client) = client else {
+        return;
+    };
+    let seen = Arc::default();
+    let mut backoff = Duration::from_secs(1);
+    let mut said = String::new();
+    let mut say = |text: String| {
+        if text != said {
+            eprintln!("bhai: daemon: {text}");
+            said = text;
+        }
+    };
+    loop {
+        let config = machine.config();
+        let relay = match relay_of(&config) {
+            None => {
+                say("no relay configured ([remote] relay); waiting".into());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            }
+            Some(Err(e)) => {
+                say(format!("{e:#}"));
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            }
+            Some(Ok(relay)) => relay,
+        };
+        let key = state_dir(&machine.home).join("control-key.pem");
+        let began = Instant::now();
+        let result = match crate::relay::Identity::load(&key) {
+            Ok(identity) => {
+                let about = machine.about();
+                let hello = crate::relay::Hello {
+                    hostname: about["hostname"].as_str().unwrap_or_default().into(),
+                    name: about["name"].as_str().unwrap_or_default().into(),
+                    version: about["version"].as_str().unwrap_or_default().into(),
+                };
+                crate::relay::carry_daemon(
+                    &client, &relay, &identity, &hello, &local, &token, &seen,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => say(format!("link to {relay} closed")),
+            Err(e) => say(format!("link to {relay}: {e:#}")),
+        }
+        backoff = match began.elapsed() > Duration::from_secs(60) {
+            true => Duration::from_secs(1),
+            false => (backoff * 2).min(Duration::from_secs(60)),
+        };
+        tokio::time::sleep(backoff).await;
+    }
 }
 
 /// `bhai daemon status`.

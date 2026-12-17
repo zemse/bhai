@@ -25,6 +25,12 @@ use tokio_tungstenite::tungstenite::Message as ClientMessage;
 use crate::{server, session::Session};
 
 const LIMIT: usize = 16 * 1024 * 1024;
+/// A body other than an upload.
+const SMALL: usize = 1024 * 1024;
+/// One wire message: a body of up to [`LIMIT`] in base64, and the JSON around it.
+const WIRE_LIMIT: usize = LIMIT / 3 * 4 + 64 * 1024;
+/// How long a controller waits on a session start, which may take a minute.
+const START_WAIT: Duration = Duration::from_secs(90);
 const CAPACITY: usize = 4096;
 const AUTH_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const NONCE_TTL: Duration = Duration::from_secs(60);
@@ -37,6 +43,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn failure(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error": message}))).into_response()
+}
+
+/// A refusal, before it is answered as a [`failure`].
+type Refused = (StatusCode, &'static str);
+
+fn refused((status, message): Refused) -> Response {
+    failure(status, message)
 }
 
 /// The permanent machine key never leaves the laptop except through explicit pairing.
@@ -227,7 +240,31 @@ struct Hub {
     nonces: Mutex<HashMap<String, Instant>>,
     grants: Mutex<HashMap<String, Grant>>,
     sessions: Mutex<HashMap<(String, String), Arc<Link>>>,
+    /// Each machine's daemon, by machine id: at most one, the newest.
+    daemons: Mutex<HashMap<String, Arc<Daemon>>>,
     requests: Mutex<usize>,
+}
+
+/// A machine daemon's link, and what it said of itself when it connected.
+struct Daemon {
+    link: Arc<Link>,
+    hello: Hello,
+}
+
+/// The first frame a daemon sends on its link.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Hello {
+    pub hostname: String,
+    pub name: String,
+    pub version: String,
+}
+
+impl Hello {
+    fn valid(&self) -> bool {
+        [&self.hostname, &self.name, &self.version]
+            .iter()
+            .all(|field| field.len() <= 256)
+    }
 }
 
 struct Permit(Arc<Hub>);
@@ -244,6 +281,65 @@ struct Link {
     project: String,
     sender: mpsc::Sender<WireRequest>,
     pending: Mutex<HashMap<String, oneshot::Sender<WireReply>>>,
+    /// Told when a newer link for the same key takes this one's place.
+    closed: tokio::sync::Notify,
+}
+
+impl Link {
+    fn new(title: String, project: String, sender: mpsc::Sender<WireRequest>) -> Self {
+        Self {
+            generation: server::mint(),
+            title,
+            project,
+            sender,
+            pending: Mutex::new(HashMap::new()),
+            closed: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Send `request` down the link and wait up to `wait` for its reply.
+    async fn ask(&self, request: WireRequest, wait: Duration) -> Result<WireReply, Refused> {
+        let id = request.id.clone();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut pending = lock(&self.pending);
+            if pending.len() >= 32 || pending.contains_key(&id) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "request is already pending or the laptop is busy",
+                ));
+            }
+            pending.insert(id.clone(), sender);
+        }
+        let response = async {
+            self.sender.send(request).await.ok()?;
+            receiver.await.ok()
+        };
+        let result = tokio::time::timeout(wait, response).await;
+        lock(&self.pending).remove(&id);
+        match result {
+            Ok(Some(reply)) => Ok(reply),
+            _ => Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "laptop disconnected or response timed out; check session state before retrying",
+            )),
+        }
+    }
+}
+
+/// A reply from the laptop as the controller gets it.
+fn relayed(reply: WireReply) -> Response {
+    let Ok(body) = B64.decode(&reply.body) else {
+        return failure(StatusCode::BAD_GATEWAY, "bad laptop response");
+    };
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut response = (status, body).into_response();
+    if let Ok(content_type) = reply.content_type.parse() {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type);
+    }
+    response
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -330,9 +426,11 @@ fn router(hub: Arc<Hub>) -> Router {
             "/api/auth",
             post(authenticate).layer(DefaultBodyLimit::max(4096)),
         )
-        .route("/api/sessions", get(list))
+        .route("/api/sessions", get(list).post(create))
         .route("/api/sessions/{session}/{*path}", get(proxy).post(proxy))
+        .route("/api/folders", get(folders))
         .route("/connect", get(connect))
+        .route("/daemon", get(attach_daemon))
         .layer(DefaultBodyLimit::max(LIMIT))
         .layer(axum::middleware::from_fn(security))
         .with_state(hub)
@@ -448,15 +546,178 @@ fn authorized(hub: &Hub, headers: &HeaderMap, role: &str) -> Option<Grant> {
     (grant.role == role && grant.expires > Instant::now()).then_some(grant)
 }
 
+/// A request for a laptop, under a fresh id unless `id` is given.
+fn wire(
+    id: Option<String>,
+    method: &str,
+    path: String,
+    body: &[u8],
+    content_type: &str,
+) -> WireRequest {
+    WireRequest {
+        id: id.unwrap_or_else(server::mint),
+        method: method.to_string(),
+        path,
+        body: B64.encode(body),
+        content_type: content_type.to_string(),
+    }
+}
+
+/// A body read once the caller is known, no larger than `limit`.
+async fn body(body: axum::body::Body, limit: usize) -> Result<Bytes, Refused> {
+    axum::body::to_bytes(body, limit)
+        .await
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "request too large"))
+}
+
+/// The caller's `x-bhai-request-id`, a UUID; one is minted when `required` is false.
+fn request_id(headers: &HeaderMap, required: bool) -> Result<String, Refused> {
+    let given = headers
+        .get("x-bhai-request-id")
+        .and_then(|h| h.to_str().ok())
+        .filter(|id| !id.is_empty());
+    let id = match given {
+        Some(id) => id.to_string(),
+        None if !required => server::mint(),
+        None => {
+            return Err((StatusCode::BAD_REQUEST, "x-bhai-request-id is required"));
+        }
+    };
+    match uuid::Uuid::parse_str(&id) {
+        Ok(_) => Ok(id),
+        Err(_) => Err((StatusCode::BAD_REQUEST, "request id must be a UUID")),
+    }
+}
+
+fn daemon_of(hub: &Hub, machine: &str) -> Result<Arc<Daemon>, Refused> {
+    lock(&hub.daemons)
+        .get(machine)
+        .cloned()
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "machine daemon is offline"))
+}
+
+/// The machine's sessions: each one's own link, and what its daemon lists, the session's
+/// link winning where both have one.
 async fn list(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
     let Some(grant) = authorized(&hub, &headers, "controller") else {
         return failure(StatusCode::UNAUTHORIZED, "authenticate again");
     };
-    let mut rows: Vec<Value> = lock(&hub.sessions).iter()
+    let mut rows: std::collections::BTreeMap<String, Value> = lock(&hub.sessions)
+        .iter()
         .filter(|((machine, _), _)| *machine == grant.machine)
-        .map(|((_, id), link)| json!({"id":id,"title":link.title,"project":link.project,"connected":true})).collect();
-    rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    Json(json!({"sessions":rows})).into_response()
+        .map(|((_, id), link)| {
+            let row = json!({
+                "id": id, "title": link.title, "project": link.project, "connected": true,
+                "working": false, "attached": false, "via": "session",
+            });
+            (id.clone(), row)
+        })
+        .collect();
+    let daemon = lock(&hub.daemons).get(&grant.machine).cloned();
+    let about = match daemon {
+        None => Value::Null,
+        Some(daemon) => {
+            let request = wire(None, "GET", "/sessions".into(), b"", "application/json");
+            let listed = daemon
+                .link
+                .ask(request, Duration::from_secs(10))
+                .await
+                .ok()
+                .filter(|reply| reply.status == 200)
+                .and_then(|reply| B64.decode(&reply.body).ok())
+                .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+            let listed = listed
+                .as_ref()
+                .and_then(|listed| listed["sessions"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            for row in listed {
+                let Some(id) = row["id"].as_str().filter(|id| crate::peers::valid_id(id)) else {
+                    continue;
+                };
+                let (working, attached) = (row["working"].as_bool(), row["attached"].as_bool());
+                match rows.get_mut(id) {
+                    Some(own) => {
+                        own["working"] = json!(working.unwrap_or(false));
+                        own["attached"] = json!(attached.unwrap_or(false));
+                    }
+                    None => {
+                        let text = |key: &str, cap: usize| {
+                            row[key]
+                                .as_str()
+                                .map(|t| t.chars().take(cap).collect::<String>())
+                        };
+                        rows.insert(
+                            id.to_string(),
+                            json!({
+                                "id": id,
+                                "title": text("title", 1024).unwrap_or_else(|| "bhai".into()),
+                                "project": text("project", 4096).unwrap_or_default(),
+                                "connected": true,
+                                "working": working.unwrap_or(false),
+                                "attached": attached.unwrap_or(false),
+                                "via": "daemon",
+                            }),
+                        );
+                    }
+                }
+            }
+            json!({
+                "online": true,
+                "hostname": daemon.hello.hostname,
+                "name": daemon.hello.name,
+                "version": daemon.hello.version,
+            })
+        }
+    };
+    let rows: Vec<Value> = rows.into_values().collect();
+    Json(json!({"sessions": rows, "daemon": about})).into_response()
+}
+
+/// `POST /api/sessions`: start a session on the machine, through its daemon.
+async fn create(State(hub): State<Arc<Hub>>, request: axum::extract::Request) -> Response {
+    let Some(grant) = authorized(&hub, request.headers(), "controller") else {
+        return failure(StatusCode::UNAUTHORIZED, "authenticate again");
+    };
+    let id = match request_id(request.headers(), true) {
+        Ok(id) => id,
+        Err(why) => return refused(why),
+    };
+    let daemon = match daemon_of(&hub, &grant.machine) {
+        Ok(daemon) => daemon,
+        Err(why) => return refused(why),
+    };
+    let bytes = match body(request.into_body(), SMALL).await {
+        Ok(bytes) => bytes,
+        Err(why) => return refused(why),
+    };
+    let request = wire(
+        Some(id),
+        "POST",
+        "/sessions/new".into(),
+        &bytes,
+        "application/json",
+    );
+    match daemon.link.ask(request, START_WAIT).await {
+        Ok(reply) => relayed(reply),
+        Err(why) => refused(why),
+    }
+}
+
+/// `GET /api/folders`: where the daemon may start sessions.
+async fn folders(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
+    let Some(grant) = authorized(&hub, &headers, "controller") else {
+        return failure(StatusCode::UNAUTHORIZED, "authenticate again");
+    };
+    let daemon = match daemon_of(&hub, &grant.machine) {
+        Ok(daemon) => daemon,
+        Err(why) => return refused(why),
+    };
+    let request = wire(None, "GET", "/folders".into(), b"", "application/json");
+    match daemon.link.ask(request, Duration::from_secs(15)).await {
+        Ok(reply) => relayed(reply),
+        Err(why) => refused(why),
+    }
 }
 
 #[derive(Deserialize)]
@@ -475,12 +736,22 @@ async fn connect(
     let Some(grant) = authorized(&hub, &headers, "laptop") else {
         return failure(StatusCode::UNAUTHORIZED, "authenticate again");
     };
-    if uuid::Uuid::parse_str(&registration.session).is_err()
+    if !crate::peers::valid_id(&registration.session)
         || registration.title.len() > 1024
         || registration.project.len() > 4096
     {
         return failure(StatusCode::BAD_REQUEST, "invalid session registration");
     }
+    consume(&hub, &headers);
+    upgrade
+        .max_message_size(WIRE_LIMIT)
+        .max_frame_size(WIRE_LIMIT)
+        .on_upgrade(move |socket| connected(hub, grant, registration, socket))
+        .into_response()
+}
+
+/// A laptop grant opens one link; the token is spent once it does.
+fn consume(hub: &Hub, headers: &HeaderMap) {
     if let Some(token) = headers
         .get(header::AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
@@ -488,34 +759,106 @@ async fn connect(
     {
         lock(&hub.grants).remove(token);
     }
-    upgrade
-        .max_message_size(LIMIT * 2)
-        .max_frame_size(LIMIT * 2)
-        .on_upgrade(move |socket| connected(hub, grant, registration, socket))
-        .into_response()
 }
 
 async fn connected(hub: Arc<Hub>, grant: Grant, registration: Registration, mut socket: WebSocket) {
-    let (sender, mut receiver) = mpsc::channel(32);
-    let link = Arc::new(Link {
-        generation: server::mint(),
-        title: registration.title,
-        project: registration.project,
-        sender,
-        pending: Mutex::new(HashMap::new()),
-    });
-    let key = (grant.machine, registration.session);
+    let (sender, receiver) = mpsc::channel(32);
+    let link = Arc::new(Link::new(registration.title, registration.project, sender));
+    let key = (grant.machine.clone(), registration.session);
     {
         let mut sessions = lock(&hub.sessions);
         if !sessions.contains_key(&key) && sessions.len() >= 128 {
             return;
         }
-        sessions.insert(key.clone(), Arc::clone(&link));
+        if let Some(old) = sessions.insert(key.clone(), Arc::clone(&link)) {
+            old.closed.notify_one();
+        }
     }
+    pump(&mut socket, &link, receiver, &grant).await;
+    let mut sessions = lock(&hub.sessions);
+    if sessions
+        .get(&key)
+        .is_some_and(|current| current.generation == link.generation)
+    {
+        sessions.remove(&key);
+    }
+    lock(&link.pending).clear();
+}
+
+/// `GET /daemon`: a machine daemon's link. Its first frame says what it is; a newer link
+/// from the same machine replaces this one.
+async fn attach_daemon(
+    State(hub): State<Arc<Hub>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let Some(grant) = authorized(&hub, &headers, "laptop") else {
+        return failure(StatusCode::UNAUTHORIZED, "authenticate again");
+    };
+    consume(&hub, &headers);
+    upgrade
+        .max_message_size(WIRE_LIMIT)
+        .max_frame_size(WIRE_LIMIT)
+        .on_upgrade(move |socket| daemon_connected(hub, grant, socket))
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct Introduction {
+    hello: Hello,
+}
+
+async fn daemon_connected(hub: Arc<Hub>, grant: Grant, mut socket: WebSocket) {
+    let first = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
+    let Ok(Some(Ok(Message::Text(text)))) = first else {
+        return;
+    };
+    let Some(hello) = serde_json::from_str::<Introduction>(&text)
+        .ok()
+        .map(|i| i.hello)
+        .filter(Hello::valid)
+    else {
+        return;
+    };
+    let (sender, receiver) = mpsc::channel(32);
+    let link = Arc::new(Link::new(String::new(), String::new(), sender));
+    {
+        let mut daemons = lock(&hub.daemons);
+        if !daemons.contains_key(&grant.machine) && daemons.len() >= CAPACITY {
+            return;
+        }
+        let daemon = Arc::new(Daemon {
+            link: Arc::clone(&link),
+            hello,
+        });
+        if let Some(old) = daemons.insert(grant.machine.clone(), daemon) {
+            old.link.closed.notify_one();
+        }
+    }
+    pump(&mut socket, &link, receiver, &grant).await;
+    let mut daemons = lock(&hub.daemons);
+    if daemons
+        .get(&grant.machine)
+        .is_some_and(|current| current.link.generation == link.generation)
+    {
+        daemons.remove(&grant.machine);
+    }
+    lock(&link.pending).clear();
+}
+
+/// Carry requests down `link` and replies back until it dies, its grant expires or a
+/// newer link replaces it.
+async fn pump(
+    socket: &mut WebSocket,
+    link: &Link,
+    mut receiver: mpsc::Receiver<WireRequest>,
+    grant: &Grant,
+) {
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut heard = Instant::now();
     loop {
         tokio::select! {
+            _ = link.closed.notified() => break,
             _ = heartbeat.tick() => {
                 if heard.elapsed() > DEAD || grant.expires <= Instant::now() || socket.send(Message::Ping(Bytes::new())).await.is_err() { break; }
             }
@@ -539,25 +882,15 @@ async fn connected(hub: Arc<Hub>, grant: Grant, registration: Registration, mut 
             }
         }
     }
-    let mut sessions = lock(&hub.sessions);
-    if sessions
-        .get(&key)
-        .is_some_and(|current| current.generation == link.generation)
-    {
-        sessions.remove(&key);
-    }
-    lock(&link.pending).clear();
+    let _ = socket.send(Message::Close(None)).await;
 }
 
 async fn proxy(
     State(hub): State<Arc<Hub>>,
-    headers: HeaderMap,
     RoutePath((session, path)): RoutePath<(String, String)>,
-    method: Method,
-    uri: axum::http::Uri,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> Response {
-    let Some(grant) = authorized(&hub, &headers, "controller") else {
+    let Some(grant) = authorized(&hub, request.headers(), "controller") else {
         return failure(StatusCode::UNAUTHORIZED, "authenticate again");
     };
     let _permit = {
@@ -568,76 +901,68 @@ async fn proxy(
         *requests += 1;
         Permit(Arc::clone(&hub))
     };
-    let link = lock(&hub.sessions).get(&(grant.machine, session)).cloned();
-    let Some(link) = link else {
-        return failure(StatusCode::NOT_FOUND, "session is offline");
-    };
-    if !allowed(&path, method.as_str()) {
+    if !crate::peers::valid_id(&session) {
+        return failure(StatusCode::BAD_REQUEST, "invalid session id");
+    }
+    let method = request.method().clone();
+    let stop = path == "stop";
+    if !(stop && method == Method::POST) && !allowed(&path, method.as_str()) {
         return failure(StatusCode::NOT_FOUND, "unknown remote-control route");
     }
-    let id = headers
-        .get("x-bhai-request-id")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or_default();
-    let id = if id.is_empty() {
-        server::mint()
-    } else {
-        id.to_string()
+    let id = match request_id(request.headers(), false) {
+        Ok(id) => id,
+        Err(why) => return refused(why),
     };
-    if uuid::Uuid::parse_str(&id).is_err() {
-        return failure(StatusCode::BAD_REQUEST, "request id must be a UUID");
-    }
-    let path = match uri.query() {
-        Some(query) => format!("/{path}?{query}"),
-        None => format!("/{path}"),
-    };
-    let content_type = headers
+    let content_type = request
+        .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
-    let request = WireRequest {
-        id: id.clone(),
-        method: method.to_string(),
-        path,
-        body: B64.encode(&body),
-        content_type,
+    let query = request.uri().query().map(str::to_string);
+    let limit = if path == "upload" { LIMIT } else { SMALL };
+    let bytes = match body(request.into_body(), limit).await {
+        Ok(bytes) => bytes,
+        Err(why) => return refused(why),
     };
-    let (sender, receiver) = oneshot::channel();
-    {
-        let mut pending = lock(&link.pending);
-        if pending.len() >= 32 || pending.contains_key(&id) {
-            return failure(
-                StatusCode::CONFLICT,
-                "request is already pending or session is busy",
-            );
-        }
-        pending.insert(id.clone(), sender);
-    }
-    let response = async {
-        link.sender.send(request).await.ok()?;
-        receiver.await.ok()
+    let route = match &query {
+        Some(query) => format!("{path}?{query}"),
+        None => path.clone(),
     };
-    let result = tokio::time::timeout(Duration::from_secs(30), response).await;
-    lock(&link.pending).remove(&id);
-    match result {
-        Ok(Some(reply)) => {
-            let Ok(body) = B64.decode(&reply.body) else {
-                return failure(StatusCode::BAD_GATEWAY, "bad laptop response");
-            };
-            let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut response = (status, body).into_response();
-            if let Ok(content_type) = reply.content_type.parse() {
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_TYPE, content_type);
+    let own = (!stop)
+        .then(|| {
+            lock(&hub.sessions)
+                .get(&(grant.machine.clone(), session.clone()))
+                .cloned()
+        })
+        .flatten();
+    let (link, route, wait) = match own {
+        Some(link) => (link, format!("/{route}"), Duration::from_secs(30)),
+        None => match daemon_of(&hub, &grant.machine) {
+            Ok(daemon) => {
+                // Stopping waits out the session's wind-down.
+                let wait = Duration::from_secs(if stop { 45 } else { 30 });
+                (
+                    Arc::clone(&daemon.link),
+                    format!("/sessions/{session}/{route}"),
+                    wait,
+                )
             }
-            response
-        }
-        _ => failure(
-            StatusCode::GATEWAY_TIMEOUT,
-            "laptop disconnected or response timed out; check session state before retrying",
-        ),
+            Err(_) if stop => {
+                return failure(StatusCode::SERVICE_UNAVAILABLE, "machine daemon is offline");
+            }
+            Err(_) => return failure(StatusCode::NOT_FOUND, "session is offline"),
+        },
+    };
+    match link
+        .ask(
+            wire(Some(id), method.as_str(), route, &bytes, &content_type),
+            wait,
+        )
+        .await
+    {
+        Ok(reply) => relayed(reply),
+        Err(why) => refused(why),
     }
 }
 
@@ -812,7 +1137,7 @@ impl Control {
 }
 
 #[derive(Default)]
-struct Replies {
+pub(crate) struct Replies {
     rows: VecDeque<(String, [u8; 32], WireReply)>,
 }
 
@@ -865,15 +1190,13 @@ impl Replies {
     }
 }
 
-async fn carry(
+/// Sign the relay's challenge as `role` and answer its bearer token.
+pub(crate) async fn login(
     client: &reqwest::Client,
     relay: &str,
     identity: &Identity,
-    registration: &Registration,
-    local: &str,
-    token: &str,
-    seen: &mut Replies,
-) -> Result<()> {
+    role: &str,
+) -> Result<String> {
     let nonce: Value = client
         .get(format!("{relay}/api/challenge"))
         .timeout(Duration::from_secs(15))
@@ -887,7 +1210,7 @@ async fn carry(
             .as_str()
             .context("relay returned no challenge")?
             .to_string(),
-        "laptop",
+        role,
     )?;
     let grant: Value = client
         .post(format!("{relay}/api/auth"))
@@ -898,9 +1221,22 @@ async fn carry(
         .error_for_status()?
         .json()
         .await?;
-    let bearer = grant["token"]
+    Ok(grant["token"]
         .as_str()
-        .context("relay returned no authorization")?;
+        .context("relay returned no authorization")?
+        .to_string())
+}
+
+async fn carry(
+    client: &reqwest::Client,
+    relay: &str,
+    identity: &Identity,
+    registration: &Registration,
+    local: &str,
+    token: &str,
+    seen: &mut Replies,
+) -> Result<()> {
+    let bearer = login(client, relay, identity, "laptop").await?;
     let (key, accept) = crate::websocket::key();
     let mut url = url::Url::parse(&format!("{relay}/connect"))?;
     url.query_pairs_mut().extend_pairs([
@@ -969,6 +1305,16 @@ async fn dispatch(
     if !allowed(route, &request.method) || uuid::Uuid::parse_str(&request.id).is_err() {
         return WireReply::error(request.id.clone(), 400, "invalid remote-control request");
     }
+    local_request(client, local, token, request).await
+}
+
+/// Make `request` of the local server at `local`, with its token and the request id.
+async fn local_request(
+    client: &reqwest::Client,
+    local: &str,
+    token: &str,
+    request: &WireRequest,
+) -> WireReply {
     let result = async {
         let body = B64.decode(&request.body)?;
         if body.len() > LIMIT {
@@ -978,9 +1324,10 @@ async fn dispatch(
         let response = client
             .request(method, format!("{local}{}", request.path))
             .header(server::TOKEN_HEADER, token)
+            .header("x-bhai-request-id", &request.id)
             .header(header::CONTENT_TYPE, &request.content_type)
             .body(body)
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(80))
             .send()
             .await?;
         let status = response.status().as_u16();
@@ -1010,6 +1357,115 @@ async fn dispatch(
     result.unwrap_or_else(|_| {
         WireReply::error(request.id.clone(), 502, "local session request failed")
     })
+}
+
+/// Paths a relay may ask a daemon for: its own routes, nothing that climbs out of them.
+fn daemon_path(path: &str) -> bool {
+    let route = path.split('?').next().unwrap_or_default();
+    !route.contains(['#', '%', '\\'])
+        && route
+            .strip_prefix('/')
+            .is_some_and(|route| !route.split('/').any(|part| matches!(part, "" | "." | "..")))
+        && ["/info", "/sessions", "/folders"]
+            .iter()
+            .any(|root| route == *root || route.starts_with(&format!("{root}/")))
+}
+
+/// Carry one daemon link: log in as the machine, say what this daemon is, then answer
+/// each request from the daemon's loopback routes, several at once. Returns when the
+/// link drops.
+pub(crate) async fn carry_daemon(
+    client: &reqwest::Client,
+    relay: &str,
+    identity: &Identity,
+    hello: &Hello,
+    local: &str,
+    token: &str,
+    seen: &Arc<Mutex<Replies>>,
+) -> Result<()> {
+    let bearer = login(client, relay, identity, "laptop").await?;
+    let (key, accept) = crate::websocket::key();
+    let response = client
+        .get(format!("{relay}/daemon"))
+        .bearer_auth(bearer)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", key)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        bail!("the relay does not take machine daemons yet");
+    }
+    let connection = crate::websocket::open(response, &accept)
+        .await
+        .map_err(|_| anyhow::anyhow!("relay WebSocket upgrade failed"))?;
+    let (mut sink, mut stream) = connection.ws.split();
+    sink.send(ClientMessage::Text(
+        json!({ "hello": hello }).to_string().into(),
+    ))
+    .await?;
+    eprintln!("bhai: daemon linked to {relay}");
+    let (out, mut outgoing) = mpsc::channel::<ClientMessage>(64);
+    let writer = async move {
+        while let Some(message) = outgoing.recv().await {
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+    };
+    let reader = async {
+        loop {
+            let frame = tokio::time::timeout(DEAD, stream.next())
+                .await?
+                .context("relay disconnected")??;
+            match frame {
+                ClientMessage::Text(text) => {
+                    let request: WireRequest = serde_json::from_str(&text)?;
+                    let (client, local, token, seen, out) = (
+                        client.clone(),
+                        local.to_string(),
+                        token.to_string(),
+                        Arc::clone(seen),
+                        out.clone(),
+                    );
+                    tokio::spawn(async move {
+                        let known = lock(&seen).get(&request);
+                        let reply = match known {
+                            Some(reply) => reply,
+                            None if !daemon_path(&request.path)
+                                || uuid::Uuid::parse_str(&request.id).is_err() =>
+                            {
+                                WireReply::error(request.id.clone(), 400, "invalid daemon request")
+                            }
+                            None => {
+                                let reply = local_request(&client, &local, &token, &request).await;
+                                if request.method == "POST" {
+                                    lock(&seen).insert(request, reply.clone());
+                                }
+                                reply
+                            }
+                        };
+                        if let Ok(text) = serde_json::to_string(&reply) {
+                            let _ = out.send(ClientMessage::Text(text.into())).await;
+                        }
+                    });
+                }
+                ClientMessage::Ping(data) => {
+                    let _ = out.send(ClientMessage::Pong(data)).await;
+                }
+                ClientMessage::Pong(_) => {}
+                ClientMessage::Close(_) => break,
+                _ => bail!("unexpected relay frame"),
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = reader => result,
+        _ = writer => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1577,5 +2033,318 @@ mod tests {
         );
         assert!(authorized(&hub, &headers, "controller").is_some());
         assert!(authorized(&hub, &headers, "laptop").is_none());
+    }
+
+    /// A stand-in for `bhai daemon`'s loopback routes, counting starts.
+    async fn stub_daemon(starts: Arc<std::sync::atomic::AtomicUsize>) -> String {
+        use axum::extract::Path as P;
+        let local = Router::new()
+            .route(
+                "/sessions",
+                get(|| async {
+                    Json(json!({"sessions":[{"id":"abc-1","title":"from daemon","project":"/p","working":true,"attached":false}]}))
+                }),
+            )
+            .route(
+                "/sessions/new",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let starts = Arc::clone(&starts);
+                    async move {
+                        if body["folder"] == "/nope" {
+                            return (StatusCode::FORBIDDEN, Json(json!({"error":"outside"})));
+                        }
+                        assert!(headers.contains_key("x-bhai-request-id"));
+                        assert_eq!(headers[server::TOKEN_HEADER], "daemon-token");
+                        starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (StatusCode::OK, Json(json!({"id":"new-1"})))
+                    }
+                }),
+            )
+            .route(
+                "/sessions/{id}/stop",
+                post(|P(id): P<String>| async move { Json(json!({"stopped": id == "abc-1"})) }),
+            )
+            .route(
+                "/sessions/{id}/state",
+                get(|P(id): P<String>| async move { Json(json!({"working":true,"id":id})) }),
+            )
+            .route(
+                "/folders",
+                get(|| async { Json(json!({"roots":["/w"],"recent":[]})) }),
+            );
+        let listener = server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, local).await.unwrap() });
+        base
+    }
+
+    fn hello(name: &str) -> Hello {
+        Hello {
+            hostname: "host".into(),
+            name: name.into(),
+            version: "0.0.1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_machine_daemon_lists_starts_and_stops_for_its_own_controller() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let relay_task = tokio::spawn(async move {
+            axum::serve(listener, router(Arc::new(Hub::default())))
+                .await
+                .unwrap();
+        });
+        let starts = Arc::new(AtomicUsize::new(0));
+        let local = stub_daemon(Arc::clone(&starts)).await;
+        let key = identity();
+        let controller = Identity {
+            key: rcgen::KeyPair::from_pem(&key.key.serialize_pem()).unwrap(),
+        };
+        let client = reqwest::Client::new();
+        let token = login(&client, &base, &controller, "controller").await;
+        let get = |path: &str| client.get(format!("{base}{path}")).bearer_auth(&token);
+        let post = |path: &str, body: Value| {
+            client
+                .post(format!("{base}{path}"))
+                .bearer_auth(&token)
+                .json(&body)
+        };
+
+        let list: Value = get("/api/sessions")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list, json!({"sessions": [], "daemon": null}));
+        let id = uuid::Uuid::new_v4().to_string();
+        let offline = post("/api/sessions", json!({"folder":"/w"}))
+            .header("x-bhai-request-id", &id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(offline.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let why: Value = offline.json().await.unwrap();
+        assert_eq!(why["error"], "machine daemon is offline");
+        assert_eq!(get("/api/folders").send().await.unwrap().status(), 503);
+        let stop = post("/api/sessions/abc-1/stop", json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stop.status(), 503);
+
+        let relay = base.clone();
+        let laptop = tokio::spawn(async move {
+            let client = reqwest::Client::builder().http1_only().build().unwrap();
+            let seen = Arc::default();
+            loop {
+                let _ = carry_daemon(
+                    &client,
+                    &relay,
+                    &key,
+                    &hello("first"),
+                    &local,
+                    "daemon-token",
+                    &seen,
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let list = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let list: Value = get("/api/sessions")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if !list["daemon"].is_null() {
+                    return list;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            list,
+            json!({
+                "sessions": [{"id":"abc-1","title":"from daemon","project":"/p","connected":true,"working":true,"attached":false,"via":"daemon"}],
+                "daemon": {"online":true,"hostname":"host","name":"first","version":"0.0.1"},
+            })
+        );
+
+        let missing = post("/api/sessions", json!({"folder":"/w"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST, "no request id");
+        let start =
+            || post("/api/sessions", json!({"folder":"/w"})).header("x-bhai-request-id", &id);
+        for _ in 0..2 {
+            let started = start().send().await.unwrap();
+            assert_eq!(started.status(), StatusCode::OK);
+            assert_eq!(
+                started.json::<Value>().await.unwrap(),
+                json!({"id":"new-1"})
+            );
+        }
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "a retried start runs once"
+        );
+        let refused = post("/api/sessions", json!({"folder":"/nope"}))
+            .header("x-bhai-request-id", uuid::Uuid::new_v4().to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let folders: Value = get("/api/folders")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(folders["roots"], json!(["/w"]));
+        let state: Value = get("/api/sessions/abc-1/state")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(state, json!({"working":true,"id":"abc-1"}));
+        assert_eq!(
+            get("/api/sessions/abc-1/events")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("/api/sessions/bad%2Fid/state")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let stopped: Value = post("/api/sessions/abc-1/stop", json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stopped, json!({"stopped":true}));
+
+        for (method, path) in [
+            (Method::POST, "/api/sessions"),
+            (Method::POST, "/api/sessions/abc-1/stop"),
+            (Method::GET, "/api/folders"),
+        ] {
+            let status = client
+                .request(method, format!("{base}{path}"))
+                .header("x-bhai-request-id", uuid::Uuid::new_v4().to_string())
+                .json(&json!({"folder":"/w"}))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        let stranger = login(&client, &base, &identity(), "controller").await;
+        let theirs: Value = client
+            .get(format!("{base}/api/sessions"))
+            .bearer_auth(&stranger)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(theirs, json!({"sessions": [], "daemon": null}));
+        let theirs = client
+            .post(format!("{base}/api/sessions"))
+            .bearer_auth(&stranger)
+            .header("x-bhai-request-id", uuid::Uuid::new_v4().to_string())
+            .json(&json!({"folder":"/w"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(theirs.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        // A second daemon for the machine replaces the first.
+        let again = Identity {
+            key: rcgen::KeyPair::from_pem(&controller.key.serialize_pem()).unwrap(),
+        };
+        let relay = base.clone();
+        let second = tokio::spawn(async move {
+            let client = reqwest::Client::builder().http1_only().build().unwrap();
+            let local = stub_daemon(Arc::default()).await;
+            let _ = carry_daemon(
+                &client,
+                &relay,
+                &again,
+                &hello("second"),
+                &local,
+                "daemon-token",
+                &Arc::default(),
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let list: Value = get("/api/sessions")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if list["daemon"]["name"] == "second" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        laptop.abort();
+        second.abort();
+        relay_task.abort();
+    }
+
+    #[test]
+    fn a_daemon_answers_only_its_own_routes() {
+        for good in [
+            "/sessions",
+            "/sessions/new",
+            "/sessions/a-1/state?x=1",
+            "/folders",
+            "/info",
+        ] {
+            assert!(daemon_path(good), "{good}");
+        }
+        for bad in [
+            "/",
+            "/sessions/../x",
+            "/sessions//x",
+            "/foldersx",
+            "/other",
+            "sessions",
+            "/sessions/%2e%2e",
+        ] {
+            assert!(!daemon_path(bad), "{bad}");
+        }
     }
 }
