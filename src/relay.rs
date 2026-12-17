@@ -326,7 +326,13 @@ struct Hub {
     requests: Mutex<Requests>,
     /// Pairing calls by address, in the minute since each one's first.
     pairs: Mutex<HashMap<IpAddr, (Instant, usize)>>,
+    /// Shown everything carried between phones and machines, for a test.
+    tap: Option<Tap>,
 }
+
+/// What a relay is shown of each request and reply it carries down a machine's link:
+/// the route and the decoded bodies.
+pub type Tap = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 /// Requests in flight, in all and by machine.
 #[derive(Default)]
@@ -437,10 +443,16 @@ struct Link {
     closed: tokio::sync::Notify,
     /// Why it was closed, sent to the far end in the close frame.
     replaced: Mutex<Option<String>>,
+    tap: Option<Tap>,
 }
 
 impl Link {
-    fn new(title: String, project: String, sender: mpsc::Sender<WireRequest>) -> Self {
+    fn new(
+        title: String,
+        project: String,
+        sender: mpsc::Sender<WireRequest>,
+        tap: Option<Tap>,
+    ) -> Self {
         Self {
             generation: server::mint(),
             title,
@@ -449,11 +461,16 @@ impl Link {
             pending: Mutex::new(HashMap::new()),
             closed: tokio::sync::Notify::new(),
             replaced: Mutex::new(None),
+            tap,
         }
     }
 
     /// Send `request` down the link and wait up to `wait` for its reply.
     async fn ask(&self, request: WireRequest, wait: Duration) -> Result<WireReply, Refused> {
+        if let Some(tap) = &self.tap {
+            tap(request.path.as_bytes());
+            tap(&B64.decode(&request.body).unwrap_or_default());
+        }
         let id = request.id.clone();
         let (sender, receiver) = oneshot::channel();
         {
@@ -473,7 +490,12 @@ impl Link {
         let result = tokio::time::timeout(wait, response).await;
         lock(&self.pending).remove(&id);
         match result {
-            Ok(Some(reply)) => Ok(reply),
+            Ok(Some(reply)) => {
+                if let Some(tap) = &self.tap {
+                    tap(&B64.decode(&reply.body).unwrap_or_default());
+                }
+                Ok(reply)
+            }
             _ => Err((
                 StatusCode::GATEWAY_TIMEOUT,
                 "laptop disconnected or response timed out; check session state before retrying",
@@ -548,7 +570,17 @@ pub async fn serve(bind: std::net::SocketAddr) -> Result<()> {
         "bhai: relay on {} (put HTTPS in front of this listener)",
         listener.local_addr()?
     );
-    let app = router(Arc::new(Hub::default()));
+    serve_on(listener, None).await
+}
+
+/// A relay on `listener`, showing `tap` what it carries; for a test that checks what a
+/// relay sees.
+#[doc(hidden)]
+pub async fn serve_on(listener: tokio::net::TcpListener, tap: Option<Tap>) -> Result<()> {
+    let app = router(Arc::new(Hub {
+        tap,
+        ..Hub::default()
+    }));
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -1237,7 +1269,12 @@ fn consume(hub: &Hub, headers: &HeaderMap) {
 
 async fn connected(hub: Arc<Hub>, grant: Grant, registration: Registration, mut socket: WebSocket) {
     let (sender, receiver) = mpsc::channel(32);
-    let link = Arc::new(Link::new(registration.title, registration.project, sender));
+    let link = Arc::new(Link::new(
+        registration.title,
+        registration.project,
+        sender,
+        hub.tap.clone(),
+    ));
     let key = (grant.machine.clone(), registration.session);
     {
         let mut sessions = lock(&hub.sessions);
@@ -1297,7 +1334,12 @@ async fn daemon_connected(hub: Arc<Hub>, grant: Grant, mut socket: WebSocket) {
         return;
     };
     let (sender, receiver) = mpsc::channel(32);
-    let link = Arc::new(Link::new(String::new(), String::new(), sender));
+    let link = Arc::new(Link::new(
+        String::new(),
+        String::new(),
+        sender,
+        hub.tap.clone(),
+    ));
     {
         let mut daemons = lock(&hub.daemons);
         if !daemons.contains_key(&grant.machine) && daemons.len() >= CAPACITY {
@@ -1990,6 +2032,29 @@ fn daemon_path(path: &str) -> bool {
             .any(|root| route == *root || route.starts_with(&format!("{root}/")))
 }
 
+/// The daemon's answer to one of its own routes, asked by the relay or inside a frame:
+/// a repeated POST gets its first answer, and only the daemon's routes are asked.
+async fn answer(
+    client: &reqwest::Client,
+    local: &str,
+    token: &str,
+    seen: &Mutex<Replies>,
+    request: WireRequest,
+) -> WireReply {
+    let known = lock(seen).get(&request);
+    if let Some(reply) = known {
+        return reply;
+    }
+    if !daemon_path(&request.path) || uuid::Uuid::parse_str(&request.id).is_err() {
+        return WireReply::error(request.id.clone(), 400, "invalid daemon request");
+    }
+    let reply = local_request(client, local, token, &request).await;
+    if request.method == "POST" {
+        lock(seen).insert(request, reply.clone());
+    }
+    reply
+}
+
 /// The daemon's answer to a pairing call from the relay, which `crate::e2e::Host`
 /// handles in process rather than through the loopback routes; None for anything else.
 async fn pairing_reply(host: &crate::e2e::Host, request: &WireRequest) -> Option<WireReply> {
@@ -2084,27 +2149,37 @@ pub(crate) async fn carry_daemon(
                         Arc::clone(host),
                     );
                     tokio::spawn(async move {
-                        if let Some(reply) = pairing_reply(&host, &request).await {
-                            if let Ok(text) = serde_json::to_string(&reply) {
-                                let _ = out.send(ClientMessage::Text(text.into())).await;
-                            }
-                            return;
-                        }
-                        let known = lock(&seen).get(&request);
-                        let reply = match known {
+                        let reply = match pairing_reply(&host, &request).await {
                             Some(reply) => reply,
-                            None if !daemon_path(&request.path)
-                                || uuid::Uuid::parse_str(&request.id).is_err() =>
-                            {
-                                WireReply::error(request.id.clone(), 400, "invalid daemon request")
-                            }
-                            None => {
-                                let reply = local_request(&client, &local, &token, &request).await;
-                                if request.method == "POST" {
-                                    lock(&seen).insert(request, reply.clone());
+                            None if request.method == "POST" && request.path == "/e2e" => {
+                                let body = B64.decode(&request.body).unwrap_or_default();
+                                let (status, bytes) = host
+                                    .e2e(&body, |inner| async {
+                                        let inner = WireRequest {
+                                            id: inner.id,
+                                            method: inner.method,
+                                            path: inner.path,
+                                            body: inner.body,
+                                            content_type: inner.content_type,
+                                        };
+                                        let reply =
+                                            answer(&client, &local, &token, &seen, inner).await;
+                                        crate::e2e::Reply {
+                                            id: reply.id,
+                                            status: reply.status,
+                                            body: reply.body,
+                                            content_type: reply.content_type,
+                                        }
+                                    })
+                                    .await;
+                                WireReply {
+                                    id: request.id.clone(),
+                                    status,
+                                    body: B64.encode(bytes),
+                                    content_type: "application/json".into(),
                                 }
-                                reply
                             }
+                            None => answer(&client, &local, &token, &seen, request).await,
                         };
                         if let Ok(text) = serde_json::to_string(&reply) {
                             let _ = out.send(ClientMessage::Text(text.into())).await;

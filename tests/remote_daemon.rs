@@ -682,23 +682,119 @@ async fn pairing_answer(http: &reqwest::Client, link: &Link, pairing: &str) -> (
     .expect("the machine never answered the pairing")
 }
 
+/// A paired phone's end-to-end channel through the relay.
+struct Device {
+    http: reqwest::Client,
+    relay: String,
+    token: String,
+    channel: bhai::e2e::PhoneChannel,
+}
+
+impl Device {
+    async fn connect(
+        http: &reqwest::Client,
+        relay: &str,
+        key: &bhai::e2e::SigningKey,
+        certificate: &bhai::e2e::Certificate,
+    ) -> Self {
+        let token = bhai::relay::login_device(http, relay, key, certificate)
+            .await
+            .unwrap();
+        let ephemeral = bhai::e2e::Ephemeral::generate().unwrap();
+        let (hello, message) =
+            bhai::e2e::PhoneChannel::hello(key, certificate, relay, &ephemeral, bhai::e2e::now())
+                .unwrap();
+        let response = http
+            .post(format!("{relay}/api/e2e"))
+            .bearer_auth(&token)
+            .json(&hello)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let accept: Value = response.json().await.unwrap();
+        let channel =
+            bhai::e2e::PhoneChannel::accept(&accept, &message, &ephemeral, certificate, relay)
+                .unwrap();
+        Self {
+            http: http.clone(),
+            relay: relay.to_string(),
+            token,
+            channel,
+        }
+    }
+
+    /// POST an envelope to /api/e2e as it is.
+    async fn raw(&self, envelope: &Value) -> (StatusCode, Value) {
+        let response = self
+            .http
+            .post(format!("{}/api/e2e", self.relay))
+            .bearer_auth(&self.token)
+            .json(envelope)
+            .send()
+            .await
+            .unwrap();
+        (
+            response.status(),
+            response.json().await.unwrap_or(Value::Null),
+        )
+    }
+
+    /// Ask the machine `request` end to end: the reply's status and JSON body, and the
+    /// envelope that carried it, for replaying.
+    async fn ask(&mut self, request: &bhai::e2e::Request) -> (u16, Value, Value) {
+        let (counter, envelope) = self.channel.seal(request).unwrap();
+        let (status, answer) = self.raw(&envelope).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let reply = self.channel.open(counter, &answer).unwrap();
+        assert_eq!(reply.id, request.id);
+        (reply.status, reply.json(), envelope)
+    }
+
+    async fn call(&mut self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let body = match body {
+            Value::Null => Vec::new(),
+            body => body.to_string().into_bytes(),
+        };
+        let (status, reply, _) = self
+            .ask(&bhai::e2e::Request::new(method, path, &body))
+            .await;
+        (status, reply)
+    }
+
+    /// Wait until `check` holds of what `path` answers.
+    async fn until(&mut self, what: &str, path: &str, check: impl Fn(&Value) -> bool) -> Value {
+        let mut last = Value::Null;
+        let done = timeout(WAIT, async {
+            loop {
+                let (status, reply) = self.call("GET", path, Value::Null).await;
+                if status == 200 && check(&reply) {
+                    return reply;
+                }
+                last = reply;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        done.unwrap_or_else(|_| panic!("{what}: {last}"))
+    }
+}
+
 #[tokio::test]
-async fn a_phone_pairs_its_own_key_by_a_code_approved_on_the_machine() {
+async fn a_paired_phone_drives_sessions_end_to_end_and_the_relay_reads_none_of_it() {
+    const PROMPT: &str = "a prompt the relay must never read 7f3a";
+    const ANSWER: &str = "an answer the relay must never read 9c1e";
     let scratch = Scratch::new();
     let fake = Arc::new(Fake::default());
     let backend = serve_fake(Arc::clone(&fake)).await;
-    let relay_home = scratch.0.join("relay");
-    std::fs::create_dir_all(&relay_home).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bhai"));
-    command
-        .args(["relay", "127.0.0.1:0"])
-        .env("HOME", &relay_home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let (_relay, rest, _) = until_line(command, "bhai: relay on ").await;
-    let relay = format!("http://{}", rest.split_whitespace().next().unwrap());
+    // The relay runs here, showing the test every route and body it carries.
+    let carried: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let tapped = Arc::clone(&carried);
+    let tap: bhai::relay::Tap =
+        Arc::new(move |bytes: &[u8]| tapped.lock().unwrap().push(bytes.to_vec()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(bhai::relay::serve_on(listener, Some(tap)));
     let a = Machine::new(&scratch.0.join("a"), &relay);
     let key = a.key();
     let (_daemon, _, _) =
@@ -760,8 +856,6 @@ async fn a_phone_pairs_its_own_key_by_a_code_approved_on_the_machine() {
     assert!(paired.contains(&certificate.device), "{paired}");
     let exit = timeout(WAIT, pair.child.wait()).await.unwrap().unwrap();
     assert!(exit.success());
-
-    // Listed on the machine, in a file only the user reads; revoked by name.
     use std::os::unix::fs::PermissionsExt as _;
     let devices = a.home.join(".bhai/devices.json");
     assert_eq!(
@@ -783,7 +877,149 @@ async fn a_phone_pairs_its_own_key_by_a_code_approved_on_the_machine() {
         "{listed}"
     );
     assert!(!listed.contains("not mine"), "{listed}");
+
+    // End to end: list, start with a prompt, read the answer, the index and an item.
+    let mut device = Device::connect(&http, &relay, &phone, &certificate).await;
+    let (status, sessions) = device.call("GET", "/sessions", Value::Null).await;
+    assert_eq!((status, sessions), (200, json!({"sessions": []})));
+    fake.replies.lock().unwrap().push_back(says(ANSWER));
+    let start = bhai::e2e::Request::new(
+        "POST",
+        "/sessions/new",
+        json!({"folder": "~/work/proj", "prompt": PROMPT})
+            .to_string()
+            .as_bytes(),
+    );
+    let (status, started, sent) = device.ask(&start).await;
+    assert_eq!(status, 200, "{started}");
+    let id = started["id"].as_str().unwrap().to_string();
+    // The same request id again is the same start, not a second session.
+    let (status, again, _) = device.ask(&start).await;
+    assert_eq!((status, &again["id"]), (200, &started["id"]));
+    // The same frame again is a replay.
+    let (status, why) = device.raw(&sent).await;
+    assert_eq!(
+        (status, why["code"].as_str()),
+        (StatusCode::CONFLICT, Some("replay"))
+    );
+    device
+        .until("listed", "/sessions", |l| l.to_string().contains(&id))
+        .await;
+    let index = device
+        .until(
+            "answered",
+            &format!("/sessions/{id}/transcript/index"),
+            |index| {
+                index["turns"]
+                    .as_array()
+                    .and_then(|turns| turns.last())
+                    .is_some_and(|last| last["final"] == ANSWER)
+            },
+        )
+        .await;
+    let last = index["turns"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["prompt"], PROMPT);
+    let n = last["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "message")
+        .unwrap()["n"]
+        .clone();
+    let (status, item) = device
+        .call(
+            "GET",
+            &format!("/sessions/{id}/transcript/item?n={n}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!((status, &item["text"]), (200, &json!(ANSWER)), "{item}");
+    let (status, snapshot) = device
+        .call("GET", &format!("/sessions/{id}/snapshot"), Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    assert!(snapshot.to_string().contains(PROMPT));
+
+    // The remote limits hold end to end as on the plain path.
+    for (route, body) in [
+        ("mode", json!({"mode": "bypass"})),
+        ("trust", json!({})),
+        ("allow", json!({"rule": "Bash(rm:*)"})),
+        ("prompt", json!({"text": "/trust"})),
+    ] {
+        let (status, why) = device
+            .call("POST", &format!("/sessions/{id}/{route}"), body)
+            .await;
+        assert_eq!(status, 403, "{route}: {why}");
+    }
+    let outside = scratch.0.join("a/outside").display().to_string();
+    let (status, _) = device
+        .call("POST", "/sessions/new", json!({"folder": outside}))
+        .await;
+    assert_eq!(status, 403);
+    let (status, _) = device.call("GET", "/pair/waiting", Value::Null).await;
+    assert_eq!(status, 400, "the daemon's local routes stay local");
+
+    // Stop it, and it is gone.
+    let (status, stopped) = device
+        .call("POST", &format!("/sessions/{id}/stop"), json!({}))
+        .await;
+    assert_eq!((status, stopped), (200, json!({"stopped": true})));
+    device
+        .until("gone", "/sessions", |l| !l.to_string().contains(&id))
+        .await;
+
+    // A device grant is no controller.
+    let status = http
+        .get(format!("{relay}/api/sessions"))
+        .bearer_auth(&device.token)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Revoked on the machine, it is refused on its open channel and at a new hello.
     list(&["devices", "revoke", "Pixel 9"]);
     assert!(list(&["devices"]).contains("revoked"));
+    let (_, envelope) = device
+        .channel
+        .seal(&bhai::e2e::Request::new("GET", "/sessions", b""))
+        .unwrap();
+    let (status, why) = device.raw(&envelope).await;
+    assert_eq!(
+        (status, why["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("revoked"))
+    );
+    let ephemeral = bhai::e2e::Ephemeral::generate().unwrap();
+    let (hello, _) =
+        bhai::e2e::PhoneChannel::hello(&phone, &certificate, &relay, &ephemeral, bhai::e2e::now())
+            .unwrap();
+    let (status, why) = device.raw(&hello).await;
+    assert_eq!(
+        (status, why["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("revoked"))
+    );
+
+    // The relay carried all of that and read none of it: not the prompt, not the
+    // answer, not the project, not even which routes were asked.
+    let seen = |carried: &[Vec<u8>], needle: &str| {
+        carried
+            .iter()
+            .any(|bytes| bytes.windows(needle.len()).any(|w| w == needle.as_bytes()))
+    };
+    let end_to_end = carried.lock().unwrap().clone();
+    assert!(
+        seen(&end_to_end, "\"type\":\"frame\""),
+        "the tap saw no frames"
+    );
+    for secret in [PROMPT, ANSWER, "work/proj", "transcript", "/sessions/"] {
+        assert!(!seen(&end_to_end, secret), "the relay read {secret:?}");
+    }
+    // A legacy controller's request, by contrast, it reads: the tap is not blind.
+    let legacy = Phone::new(&relay, &key).await;
+    let (status, _) = legacy.get("/api/folders").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(seen(&carried.lock().unwrap(), "work/proj"));
     drop(scratch);
 }
