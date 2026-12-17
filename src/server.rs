@@ -247,6 +247,19 @@ async fn remote_limits(request: Request, next: Next) -> Response {
     if matches!(path.as_str(), "/trust" | "/allow") {
         return error(StatusCode::FORBIDDEN, REFUSED);
     }
+    if path == "/upload" {
+        let target = url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+            .find(|(key, _)| key == "path")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default();
+        if runs_on_its_own(&target) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "not from remote control: this file configures what builds, tests or the shell run",
+            );
+        }
+        return next.run(request).await;
+    }
     if !matches!(path.as_str(), "/mode" | "/prompt") {
         return next.run(request).await;
     }
@@ -269,6 +282,72 @@ async fn remote_limits(request: Request, next: Next) -> Response {
     }
     next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
         .await
+}
+
+/// Whether a file at `path` is one that tools run or read as commands without anyone
+/// opening it: build files, package scripts, shell environment hooks, CI, the agent's
+/// own instructions and config. A remote upload may not write one. Compared without case,
+/// as macOS file systems are.
+fn runs_on_its_own(path: &str) -> bool {
+    const DIRECTORIES: &[&str] = &[
+        ".git",
+        ".github",
+        ".gitlab",
+        ".cargo",
+        ".bhai",
+        ".claude",
+        ".codex",
+        ".vscode",
+        ".idea",
+        ".husky",
+        ".direnv",
+        ".devcontainer",
+    ];
+    const FILES: &[&str] = &[
+        "makefile",
+        "gnumakefile",
+        "justfile",
+        "build.rs",
+        "cargo.toml",
+        "package.json",
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        ".envrc",
+        ".env",
+        "setup.py",
+        "setup.cfg",
+        "pyproject.toml",
+        "conftest.py",
+        "tox.ini",
+        "noxfile.py",
+        "rakefile",
+        "gemfile",
+        "cmakelists.txt",
+        "build.gradle",
+        "build.gradle.kts",
+        "pom.xml",
+        ".gitmodules",
+        ".gitattributes",
+        ".pre-commit-config.yaml",
+        ".gitlab-ci.yml",
+        "agents.md",
+        "agent.md",
+        "claude.md",
+    ];
+    let parts: Vec<String> = path
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let Some((name, directories)) = parts.split_last() else {
+        return false;
+    };
+    FILES.contains(&name.as_str())
+        || DIRECTORIES.contains(&name.as_str())
+        || directories
+            .iter()
+            .any(|part| DIRECTORIES.contains(&part.as_str()))
 }
 
 /// Compare without stopping at the first wrong byte.
@@ -2582,6 +2661,58 @@ mod tests {
             .unwrap()
             .status();
         assert_eq!(status.as_u16(), 403);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_remote_upload_cannot_write_what_builds_or_the_shell_run() {
+        let dir = crate::tools::temp_dir();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let base = rooted(&root).await;
+        let http = reqwest::Client::new();
+        let put = |path: &str, remote: bool| {
+            let url = url::Url::parse_with_params(&format!("{base}/upload"), [("path", path)]);
+            let mut request = http
+                .post(url.unwrap())
+                .header(TOKEN_HEADER, TOKEN)
+                .body(b"x".to_vec());
+            if remote {
+                request = request.header(REMOTE_HEADER, "relay");
+            }
+            async move { request.send().await.unwrap().status().as_u16() }
+        };
+        for path in [
+            "Makefile",
+            "sub/GNUmakefile",
+            "./build.rs",
+            "crates/a/Cargo.toml",
+            "web/package.json",
+            ".envrc",
+            ".cargo/config.toml",
+            ".github/workflows/ci.yml",
+            ".vscode/tasks.json",
+            "AGENTS.md",
+            "docs/../CLAUDE.md",
+            "PyProject.TOML",
+        ] {
+            assert_eq!(put(path, true).await, 403, "{path}");
+        }
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing written"
+        );
+        for path in [
+            "notes/plan.md",
+            "src/main.rs",
+            "scripts/run.sh",
+            "Makefile.txt",
+        ] {
+            assert_eq!(put(path, true).await, 200, "{path}");
+        }
+        // The terminal's own uploads are not limited this way.
+        assert_eq!(put("Makefile", false).await, 200);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
