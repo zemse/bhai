@@ -199,6 +199,9 @@ fn failed_attaches_leave_the_session_running_minimised() {
     // must time out rather than hold the start.
     let first = OnPty::spawn(scratch.command(&[]), 120, 40);
     first.wait_for("for commands", Duration::from_secs(30));
+    // Disambiguated keys (shift+enter) are pushed without asking a terminal that may
+    // not be there to answer.
+    assert!(first.text().contains("\x1b[>1u"), "no keyboard push");
     first.signal(libc::SIGHUP);
     assert!(
         first.exit(Duration::from_secs(10)).is_some(),

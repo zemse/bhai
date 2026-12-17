@@ -6,6 +6,7 @@ carries the shape of what is there.
 
 ## 2026-12-17
 
+- A session on a terminal host no longer asks for keyboard enhancement support; it pushes disambiguated keys outright. Started with nothing attached, or behind a terminal that does not answer, it used to wait out the 2s query and come up without shift+enter.
 - The background probe reads the terminal's reply for its full 250ms again: Darwin's `poll` on `/dev/tty` reports it invalid at once, which the previous fix took as the end of the wait, so a reply later than the first read was missed. It now reads without blocking and naps 5ms between reads.
 - `bhai daemon run` reads the PATH the user's shell sets up once at start (`$SHELL`, else the user database's shell, run as `-i -l -c` with a 5s limit) and starts sessions with it, so a session started from the phone finds what a terminal would; if that fails it falls back to its own PATH, the installing shell's under launchd or systemd. `terminal_host::start_detached` takes the environment to add.
 - A terminal socket path refused for one of its ancestors names that ancestor and why: a symlink (with where it leads, and to set HOME to a path with none), not a directory, another user's, or writable by others.

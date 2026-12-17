@@ -767,7 +767,7 @@ allow it.",
         return result;
     }
 
-    let (terminal, modes) = match take_terminal() {
+    let (terminal, modes) = match take_terminal(native_socket.is_none()) {
         Ok(terminal) => terminal,
         Err(error) => {
             session.end(session::END_WITHIN).await;
@@ -848,8 +848,12 @@ allow it.",
     Ok(())
 }
 
-/// Take over the terminal for the tui, with every mode it can be put in.
-fn take_terminal() -> Result<(ratatui::DefaultTerminal, Modes)> {
+/// Take over the terminal for the tui, with every mode it can be put in. Without `ask`,
+/// keyboard enhancement is assumed rather than asked for: a session on a terminal host
+/// may have nothing attached to answer, which costs the query's 2s and loses
+/// shift+enter, and each terminal that attaches later is a different one anyway. A
+/// terminal without the protocol ignores the push.
+fn take_terminal(ask: bool) -> Result<(ratatui::DefaultTerminal, Modes)> {
     let terminal = ratatui::try_init()
         .inspect_err(|_| {
             let _ = ratatui::try_restore();
@@ -863,7 +867,7 @@ fn take_terminal() -> Result<(ratatui::DefaultTerminal, Modes)> {
     let paste = execute!(std::io::stdout(), EnableBracketedPaste).is_ok();
     let focus = execute!(std::io::stdout(), EnableFocusChange).is_ok();
     // Disambiguated keys are how a terminal reports shift+enter; not all of them can.
-    let keyboard = terminal::supports_keyboard_enhancement().unwrap_or(false)
+    let keyboard = (!ask || terminal::supports_keyboard_enhancement().unwrap_or(false))
         && execute!(
             std::io::stdout(),
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
@@ -1020,7 +1024,7 @@ async fn attach(
         "attached to {base}. What you type runs there; ctrl+c detaches and leaves the session running, esc interrupts its turn and enter on an empty prompt resumes it. \
 !commands, @ files, pasted images and the commands that act on this machine are off."
     )];
-    let (terminal, modes) = take_terminal()?;
+    let (terminal, modes) = take_terminal(true)?;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         modes.release();
