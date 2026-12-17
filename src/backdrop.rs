@@ -85,27 +85,15 @@ fn exchange(mut tty: &File) -> Option<Vec<u8>> {
     let deadline = Instant::now() + TIMEOUT;
     let mut reply = Vec::new();
     let mut chunk = [0u8; 256];
-    while !answered(&reply) {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        let mut fds = [libc::pollfd {
-            fd: tty.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        // SAFETY: poll reads and writes exactly this one live descriptor.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, left.as_millis() as _) };
-        if ready <= 0 || fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            break;
-        }
-        // Darwin can report a tty readable with nothing to read, so the read must not block.
+    // Read without blocking and nap between reads, not poll: Darwin's poll on /dev/tty
+    // answers POLLNVAL at once, and a blocking read then waits forever on a terminal that
+    // never replies.
+    while !answered(&reply) && Instant::now() < deadline {
         match tty.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => reply.extend_from_slice(&chunk[..read]),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return None,
