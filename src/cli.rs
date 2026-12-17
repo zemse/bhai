@@ -623,12 +623,14 @@ allow it.",
     if private {
         start_private(&session).await?;
     }
-    let mut remote_control = crate::relay::Controller::new(remote_control_relay);
+    // The daemon lists only sessions in the peer registry, which a private one is not.
+    let mut remote_control =
+        crate::relay::Controller::new(remote_control_relay).deferring(!private);
     let rc_pairing = if let Some(relay) = &args.rc {
+        crate::machine::ensure(relay);
         remote_control
             .enable(relay, Arc::clone(&session), session_id.clone())
             .await?;
-        crate::machine::ensure(relay);
         notices.push(format!(
             "remote control: {relay}; machine key in ~/.bhai/control-key.pem; /rc reopens pairing"
         ));

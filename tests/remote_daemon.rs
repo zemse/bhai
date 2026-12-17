@@ -1,7 +1,7 @@
 //! Two machines' `bhai daemon`s on one relay, all real binaries on a fake Responses
 //! backend: a phone's controller starts, prompts, lists and stops sessions on its own
-//! machine and sees nothing of the other's, and an older `--rc` session's own link still
-//! works beside the daemon.
+//! machine and sees nothing of the other's, and a `--rc` session on the same relay is
+//! carried by the daemon rather than its own link.
 //!
 //! `BHAI_TEST_BASE_URL` only moves the backend in a debug build, so these only run there.
 #![cfg(debug_assertions)]
@@ -430,7 +430,11 @@ async fn phones_start_prompt_and_stop_sessions_on_their_own_machine_only() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
     }
 
-    // An older session's own --rc link: listed by its link, and driven through it.
+    // A --rc session on the relay the daemon is linked to leaves remote control to it:
+    // listed once, by the daemon, and driven through it.
+    let running: Value =
+        serde_json::from_slice(&std::fs::read(a.home.join(".bhai/daemon.json")).unwrap()).unwrap();
+    assert_eq!(running["linked"], relay.as_str(), "{running}");
     let (rc, rest, before) = until_line(
         a.command(
             &backend,
@@ -453,12 +457,12 @@ async fn phones_start_prompt_and_stop_sessions_on_their_own_machine_only() {
         .trim()
         .to_string();
     let listed = phone_a
-        .until("the --rc session by its link", |l| {
+        .until("the --rc session by the daemon", |l| {
             l["sessions"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|s| s["id"] == rc_id.as_str() && s["via"] == "session")
+                .any(|s| s["id"] == rc_id.as_str() && s["via"] == "daemon")
         })
         .await;
     assert_eq!(

@@ -857,19 +857,52 @@ async fn folders(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
 #[derive(Deserialize)]
 struct Registration {
     session: String,
+    #[serde(default)]
     title: String,
+    #[serde(default)]
     project: String,
+}
+
+/// The title and the project folder, percent-encoded, which a session sends as headers
+/// rather than in the query string, where proxies log it. Older sessions send them in the
+/// query, still read when these are absent.
+const TITLE_HEADER: &str = "x-bhai-title";
+const PROJECT_HEADER: &str = "x-bhai-project";
+
+fn encoded(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+/// A header `encoded` wrote, decoded; None when absent or not valid.
+fn decoded(headers: &HeaderMap, name: &str) -> Option<Option<String>> {
+    let value = headers.get(name)?;
+    Some(value.to_str().ok().map(|value| {
+        url::form_urlencoded::parse(format!("v={value}").as_bytes())
+            .next()
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    }))
 }
 
 async fn connect(
     State(hub): State<Arc<Hub>>,
     headers: HeaderMap,
-    Query(registration): Query<Registration>,
+    Query(mut registration): Query<Registration>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let Some(grant) = authorized(&hub, &headers, "laptop") else {
         return failure(StatusCode::UNAUTHORIZED, "authenticate again");
     };
+    for (name, field) in [
+        (TITLE_HEADER, &mut registration.title),
+        (PROJECT_HEADER, &mut registration.project),
+    ] {
+        match decoded(&headers, name) {
+            None => {}
+            Some(Some(value)) => *field = value,
+            Some(None) => return failure(StatusCode::BAD_REQUEST, "invalid session registration"),
+        }
+    }
     if !crate::peers::valid_id(&registration.session)
         || registration.title.len() > 1024
         || registration.project.len() > 4096
@@ -1178,6 +1211,9 @@ pub enum Change {
 pub struct Controller {
     address: Option<String>,
     control: Option<Control>,
+    /// Whether the machine daemon may carry this session when it is linked to the same
+    /// relay; only for a session it can see in the peer registry.
+    defer: bool,
 }
 
 impl Controller {
@@ -1185,7 +1221,14 @@ impl Controller {
         Self {
             address,
             control: None,
+            defer: false,
         }
+    }
+
+    /// Leave remote control to the machine daemon while it is linked to the same relay.
+    pub fn deferring(mut self, defer: bool) -> Self {
+        self.defer = defer;
+        self
     }
 
     pub fn address(&self) -> Option<&str> {
@@ -1215,8 +1258,14 @@ impl Controller {
         session: Arc<Session>,
         id: String,
     ) -> Result<()> {
-        let key = Some(machine_path()?);
-        let control = Control::start(relay.clone(), identity, key, session, id).await?;
+        let key = machine_path()?;
+        let daemon = self
+            .defer
+            .then(|| key.parent().and_then(Path::parent).map(Path::to_path_buf))
+            .flatten();
+        let control = Control::start(relay.clone(), identity, Some(key), session, id)
+            .await?
+            .deferring(daemon);
         self.control = Some(control);
         self.address = Some(relay);
         Ok(())
@@ -1227,7 +1276,13 @@ impl Controller {
 pub struct Control {
     local: tokio::task::JoinHandle<Result<()>>,
     remote: tokio::task::JoinHandle<()>,
+    /// The home whose machine daemon may carry this session instead, shared with the
+    /// connection loop.
+    daemon: Arc<Mutex<Option<PathBuf>>>,
 }
+
+/// How often a session that left remote control to the daemon checks it still has it.
+const DAEMON_CHECK: Duration = Duration::from_secs(10);
 
 impl Drop for Control {
     fn drop(&mut self) {
@@ -1256,7 +1311,10 @@ impl Control {
             project: session.roots().0.display().to_string(),
         };
         let local_task = tokio::spawn(server::serve(listener, session, token.clone()));
+        let daemon: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+        let shared = Arc::clone(&daemon);
         let remote = tokio::spawn(async move {
+            let daemon = shared;
             let client = reqwest::Client::builder()
                 .http1_only()
                 .redirect(reqwest::redirect::Policy::none())
@@ -1266,7 +1324,29 @@ impl Control {
                 return;
             };
             let mut seen = Replies::default();
+            let mut first = true;
             loop {
+                let home = lock(&daemon).clone();
+                if let Some(home) = home {
+                    // `--rc` starts a daemon beside the session: give it a moment to link
+                    // first, unless none is running a second in.
+                    let mut waited = Duration::ZERO;
+                    while first
+                        && waited < Duration::from_secs(5)
+                        && !crate::machine::carries(&home, &relay)
+                        && (waited < Duration::from_secs(1)
+                            || crate::machine::running(&home).is_some())
+                    {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        waited += Duration::from_millis(250);
+                    }
+                    if crate::machine::carries(&home, &relay) {
+                        first = false;
+                        tokio::time::sleep(DAEMON_CHECK).await;
+                        continue;
+                    }
+                }
+                first = false;
                 let reloaded = key.as_deref().and_then(|key| Identity::load(key).ok());
                 let _ = carry(
                     &client,
@@ -1284,7 +1364,15 @@ impl Control {
         Ok(Self {
             local: local_task,
             remote,
+            daemon,
         })
+    }
+
+    /// Leave remote control to the machine daemon of `home` while it is linked to the
+    /// same relay; the session's own link is kept as the fallback.
+    pub fn deferring(self, home: Option<PathBuf>) -> Self {
+        *lock(&self.daemon) = home;
+        self
     }
 }
 
@@ -1391,14 +1479,17 @@ async fn carry(
     let bearer = login(client, relay, identity, "laptop").await?;
     let (key, accept) = crate::websocket::key();
     let mut url = url::Url::parse(&format!("{relay}/connect"))?;
+    // Empty title and project keep a relay from before the headers accepting the link.
     url.query_pairs_mut().extend_pairs([
-        ("session", &registration.session),
-        ("title", &registration.title),
-        ("project", &registration.project),
+        ("session", registration.session.as_str()),
+        ("title", ""),
+        ("project", ""),
     ]);
     let response = client
         .get(url)
         .bearer_auth(bearer)
+        .header(TITLE_HEADER, encoded(&registration.title))
+        .header(PROJECT_HEADER, encoded(&registration.project))
         .header("connection", "Upgrade")
         .header("upgrade", "websocket")
         .header("sec-websocket-version", "13")
@@ -1526,6 +1617,7 @@ fn daemon_path(path: &str) -> bool {
 /// Carry one daemon link: log in as the machine, say what this daemon is, then answer
 /// each request from the daemon's loopback routes, several at once. Returns when the
 /// link drops.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn carry_daemon(
     client: &reqwest::Client,
     relay: &str,
@@ -1534,6 +1626,7 @@ pub(crate) async fn carry_daemon(
     local: &str,
     token: &str,
     seen: &Arc<Mutex<Replies>>,
+    up: &(dyn Fn() + Sync),
 ) -> Result<()> {
     let bearer = login(client, relay, identity, "laptop").await?;
     let (key, accept) = crate::websocket::key();
@@ -1559,6 +1652,7 @@ pub(crate) async fn carry_daemon(
     ))
     .await?;
     eprintln!("bhai: daemon linked to {relay}");
+    up();
     let (out, mut outgoing) = mpsc::channel::<ClientMessage>(64);
     let writer = async move {
         while let Some(message) = outgoing.recv().await {
@@ -2016,6 +2110,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_link_registers_its_title_by_header_or_by_the_older_query() {
+        let listener = server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let relay_task = tokio::spawn(async move {
+            axum::serve(listener, router(Arc::new(Hub::default())))
+                .await
+                .unwrap()
+        });
+        let key = identity();
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let mut sockets = Vec::new();
+        for (id, query, headers) in [
+            (
+                "new-1",
+                "title=&project=",
+                Some(("caf\u{e9} & co+", "/w/a b")),
+            ),
+            ("old-1", "title=Old%20one&project=%2Fw%2Fold", None),
+        ] {
+            let bearer = login(&client, &base, &key, "laptop").await;
+            let (ws_key, accept) = crate::websocket::key();
+            let mut request = client
+                .get(format!("{base}/connect?session={id}&{query}"))
+                .bearer_auth(bearer)
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", ws_key);
+            if let Some((title, project)) = headers {
+                request = request
+                    .header(TITLE_HEADER, encoded(title))
+                    .header(PROJECT_HEADER, encoded(project));
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS, "{id}");
+            let Ok(socket) = crate::websocket::open(response, &accept).await else {
+                panic!("{id}: no WebSocket");
+            };
+            sockets.push(socket);
+        }
+        let controller = Identity {
+            key: rcgen::KeyPair::from_pem(&key.key.serialize_pem()).unwrap(),
+        };
+        let token = login(&client, &base, &controller, "controller").await;
+        // The links register once their upgrade is done, after the 101 is answered.
+        let list = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let list: Value = client
+                    .get(format!("{base}/api/sessions"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if list["sessions"].as_array().unwrap().len() == 2 {
+                    break list;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let row = |id: &str| {
+            list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} not listed: {list}"))
+        };
+        assert_eq!(row("new-1")["title"], "caf\u{e9} & co+");
+        assert_eq!(row("new-1")["project"], "/w/a b");
+        assert_eq!(row("old-1")["title"], "Old one");
+        assert_eq!(row("old-1")["project"], "/w/old");
+        drop(sockets);
+        relay_task.abort();
+    }
+
+    #[tokio::test]
     async fn a_session_link_reads_a_rotated_key_when_it_reconnects() {
         let listener = server::bind(0).await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2389,6 +2565,7 @@ mod tests {
                     &local,
                     "daemon-token",
                     &seen,
+                    &|| {},
                 )
                 .await;
                 if let Err(error) = result
@@ -2545,6 +2722,7 @@ mod tests {
                 &local,
                 "daemon-token",
                 &Arc::default(),
+                &|| {},
             )
             .await;
         });

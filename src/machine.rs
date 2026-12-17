@@ -103,6 +103,26 @@ pub struct Running {
     pub pid: u32,
     pub port: u16,
     pub token: String,
+    /// The relay its link is up to, if any; a `--rc` session on the same relay leaves its
+    /// remote control to the daemon then.
+    #[serde(default)]
+    pub linked: Option<String>,
+}
+
+/// Write `running` where `running` reads it, whole or not at all.
+fn write_running(home: &Path, running: &Running) -> Result<()> {
+    let staging = state_dir(home).join(format!(".daemon-{}.tmp", server::mint()));
+    sessions::private_write(&staging, &serde_json::to_string(running)?)?;
+    if let Err(error) = std::fs::rename(&staging, running_path(home)) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Whether a running daemon's link is up to `relay`.
+pub fn carries(home: &Path, relay: &str) -> bool {
+    running(home).is_some_and(|running| running.linked.as_deref() == Some(relay))
 }
 
 /// `~/.bhai`, where the daemon keeps its lock, its address and its log.
@@ -643,11 +663,21 @@ pub async fn run(port: Option<u16>, relay: Option<String>) -> Result<()> {
         pid: std::process::id(),
         port: listener.local_addr()?.port(),
         token: token.clone(),
+        linked: None,
     };
     let path = running_path(&home);
-    let staging = state_dir(&home).join(format!(".daemon-{}.tmp", server::mint()));
-    sessions::private_write(&staging, &serde_json::to_string(&running)?)?;
-    std::fs::rename(&staging, &path)?;
+    write_running(&home, &running)?;
+    let running = Arc::new(Mutex::new(running));
+    let linked_home = home.clone();
+    let set_linked = move |relay: Option<String>| {
+        let mut running = running.lock().unwrap_or_else(|e| e.into_inner());
+        if running.linked != relay {
+            running.linked = relay;
+            if let Err(e) = write_running(&linked_home, &running) {
+                eprintln!("bhai: daemon: could not record the link: {e:#}");
+            }
+        }
+    };
     let shell_path = login_path(std::env::var("SHELL").ok().or_else(user_shell)).await;
     match &shell_path {
         Some(_) => eprintln!("bhai: daemon: sessions get the login shell's PATH"),
@@ -657,7 +687,13 @@ pub async fn run(port: Option<u16>, relay: Option<String>) -> Result<()> {
     }
     let machine = Machine::with_path(home.clone(), shell_path);
     let local = format!("http://{}", listener.local_addr()?);
-    let linked = tokio::spawn(link(Arc::clone(&machine), relay, local, token.clone()));
+    let linked = tokio::spawn(link(
+        Arc::clone(&machine),
+        relay,
+        local,
+        token.clone(),
+        Arc::new(set_linked),
+    ));
     eprintln!(
         "bhai: daemon on http://{} (token in {})",
         listener.local_addr()?,
@@ -737,7 +773,13 @@ fn relay_of(config: &Config) -> Option<Result<String>> {
 /// Keep one link to the relay up, dialled again with backoff whenever it drops. The
 /// config and the machine key are read again for each attempt, so a changed relay or a
 /// rotated key takes effect on the next connection.
-async fn link(machine: Arc<Machine>, given: Option<String>, local: String, token: String) {
+async fn link(
+    machine: Arc<Machine>,
+    given: Option<String>,
+    local: String,
+    token: String,
+    linked: Arc<dyn Fn(Option<String>) + Send + Sync>,
+) {
     let client = reqwest::Client::builder()
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
@@ -782,10 +824,13 @@ async fn link(machine: Arc<Machine>, given: Option<String>, local: String, token
                     name: about["name"].as_str().unwrap_or_default().into(),
                     version: about["version"].as_str().unwrap_or_default().into(),
                 };
-                crate::relay::carry_daemon(
-                    &client, &relay, &identity, &hello, &local, &token, &seen,
+                let up = || linked(Some(relay.clone()));
+                let result = crate::relay::carry_daemon(
+                    &client, &relay, &identity, &hello, &local, &token, &seen, &up,
                 )
-                .await
+                .await;
+                linked(None);
+                result
             }
             Err(e) => Err(e),
         };
