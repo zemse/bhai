@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-17
+
+- A live session's record in `~/.config/bhai/active` carries its pid, and `/info` answers it; the control routes it serves under `/session` on that port are tested against a missing or wrong token, an `Origin` and a foreign `Host`.
+
 ## 2026-12-16
 
 - `wait` can keep a goal parked on one command exit, a monitor result or a deadline, without model calls for intermediate observations.

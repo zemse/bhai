@@ -35,6 +35,10 @@ struct Record {
     token: String,
     #[serde(default)]
     terminal: Option<PathBuf>,
+    /// The session's own process, which `bhai daemon` signals to stop it. 0 from an
+    /// older bhai.
+    #[serde(default)]
+    pid: u32,
 }
 
 impl Record {
@@ -54,6 +58,8 @@ pub struct Info {
     pub attached: Option<bool>,
     #[serde(default)]
     pub attachable: bool,
+    #[serde(default)]
+    pub pid: Option<u32>,
 }
 
 pub struct Attachment {
@@ -166,6 +172,7 @@ pub async fn register_terminal(
         port: listener.local_addr()?.port(),
         token: crate::server::mint(),
         terminal,
+        pid: std::process::id(),
     };
     crate::redact::register(&record.token);
     let staging = dir.join(format!("{}.tmp", crate::server::mint()));
@@ -240,6 +247,7 @@ async fn info(State(peer): State<Arc<Peer>>) -> Response {
             working,
             attached,
             attachable: true,
+            pid: Some(peer.record.pid),
         })
     }) {
         Ok(info) => Json(info).into_response(),
@@ -540,6 +548,56 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn control_routes_answer_on_the_peer_port_only_with_its_token() {
+        let dir = directory();
+        let (a, _rx) = quiet();
+        let registered = register(&dir, "controlled", Path::new("/c"), &a)
+            .await
+            .unwrap();
+        let record = read(&dir, "controlled").await.unwrap();
+        assert_eq!(record.pid, std::process::id());
+        let client = http().unwrap();
+        let state = format!("{}/session/state", record.base());
+        let refused = [
+            client.get(&state),
+            client
+                .get(&state)
+                .header(crate::server::TOKEN_HEADER, "wrong"),
+            // A browser, then a rebound name.
+            client
+                .get(&state)
+                .header(crate::server::TOKEN_HEADER, &record.token)
+                .header(header::ORIGIN, "http://127.0.0.1"),
+            client
+                .get(&state)
+                .header(crate::server::TOKEN_HEADER, &record.token)
+                .header(header::HOST, "evil.example"),
+        ];
+        for request in refused {
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let answered: Value = client
+            .get(&state)
+            .header(crate::server::TOKEN_HEADER, &record.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(answered["working"], false);
+        let info = inspect(&client, &record).await.unwrap();
+        assert_eq!(info.pid, Some(std::process::id()));
+        drop(registered);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn minimised_report_lists_only_detached_native_sessions() {
         let row = |id: &str, attachable, attached| Info {
@@ -550,6 +608,7 @@ mod tests {
             working: false,
             attached,
             attachable,
+            pid: None,
         };
         let rows = [
             row("on-screen", true, Some(true)),
