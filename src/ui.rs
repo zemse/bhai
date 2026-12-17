@@ -3770,6 +3770,7 @@ mod tests {
                 exact: exact.map(str::to_string),
                 prefix: None,
             },
+            risk: Default::default(),
         }
     }
 

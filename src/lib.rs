@@ -94,6 +94,7 @@ mod reader;
 mod redact;
 pub mod relay;
 pub mod remote;
+pub mod risk;
 mod runtime;
 mod sandbox;
 pub mod schedule;

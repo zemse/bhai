@@ -324,6 +324,9 @@ pub struct Approval {
     /// Rules the user may choose to remember.
     #[serde(flatten)]
     pub offers: Offers,
+    /// How risky the call looks, from its tool and summary alone.
+    #[serde(default)]
+    pub risk: crate::risk::Risk,
 }
 
 /// A snapshot of the session, as `GET /state` reports it.
@@ -1182,6 +1185,7 @@ impl Session {
                     command: command.clone(),
                     preview: preview.clone(),
                     offers: offers.clone(),
+                    risk: crate::risk::classify(tool, command, self.policy.cwd()),
                 };
                 inner.pending.retain(|(a, _, _)| a.id != *id);
                 inner
@@ -2700,6 +2704,7 @@ A background session can be polled with write_stdin.",
                         command: command.clone(),
                         preview: preview.clone(),
                         offers: offers.clone(),
+                        risk: crate::risk::classify(&tool, &command, self.policy.cwd()),
                     },
                     reply,
                     child,
@@ -3673,6 +3678,17 @@ mod tests {
             reply,
         });
         wait
+    }
+
+    #[test]
+    fn a_pending_approval_says_how_risky_it_is() {
+        let (session, _rx) = session();
+        let _wait = approval(&session);
+        let state = serde_json::to_value(session.state()).unwrap();
+        assert_eq!(
+            state["pending"]["risk"],
+            serde_json::json!({"level": "low", "reason": "reads, searches, tests or builds in the project"})
+        );
     }
 
     /// Start child `id` and have it say something, as `run_child` does.

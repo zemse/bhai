@@ -1917,6 +1917,7 @@ impl App {
                     command,
                     preview,
                     offers,
+                    risk: Default::default(),
                 });
                 self.reset_approval_view();
             }
@@ -3745,6 +3746,7 @@ mod tests {
                         command: "ls".to_string(),
                         preview: None,
                         offers: Default::default(),
+                        risk: Default::default(),
                     });
                 }
                 let entries = app.entries().list.len();
@@ -3804,6 +3806,7 @@ mod tests {
             command: "cargo test".into(),
             preview: None,
             offers: Default::default(),
+            risk: Default::default(),
         });
         app.input.set("unsent draft".into());
         app.on_key(key(KeyCode::F(3), KeyModifiers::NONE));
@@ -5993,6 +5996,7 @@ mod tests {
             command: "ls".to_string(),
             preview: None,
             offers: Default::default(),
+            risk: Default::default(),
         });
         app.on_key(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
         assert!(!app.editing);
