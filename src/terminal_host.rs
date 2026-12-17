@@ -71,17 +71,32 @@ fn check_path(path: &Path, socket: bool) -> Result<()> {
     // Reject symlinks in every ancestor, including otherwise trusted registry paths. A
     // root-owned sticky directory such as /tmp is fine: no one else can move what is in it.
     for ancestor in path.parent().unwrap().ancestors() {
-        let meta = fs::symlink_metadata(ancestor)?;
+        let meta = fs::symlink_metadata(ancestor)
+            .with_context(|| format!("terminal socket ancestor {}", ancestor.display()))?;
         // SAFETY: geteuid has no preconditions.
         let owner = meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() };
         let sticky = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
-        ensure!(
-            meta.is_dir()
-                && !meta.file_type().is_symlink()
-                && owner
-                && (meta.mode() & 0o022 == 0 || sticky),
-            "untrusted terminal socket ancestor"
-        );
+        let why = if meta.file_type().is_symlink() {
+            let real = fs::canonicalize(ancestor)
+                .map_or_else(|_| "an unresolved path".into(), |p| p.display().to_string());
+            Some(format!(
+                "is a symlink to {real}; set HOME to a path with no symlinks in it"
+            ))
+        } else if !meta.is_dir() {
+            Some("is not a directory".to_string())
+        } else if !owner {
+            Some("is owned by another user".to_string())
+        } else if meta.mode() & 0o022 != 0 && !sticky {
+            Some("is writable by group or others".to_string())
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            bail!(
+                "untrusted terminal socket ancestor: {} {why}",
+                ancestor.display()
+            );
+        }
     }
     if socket {
         let meta = fs::symlink_metadata(path)?;
@@ -1339,6 +1354,25 @@ mod tests {
         assert!(connect(&alias).await.is_err());
         assert!(check_path(&directory.0.join("x".repeat(104)), false).is_err());
         drop(listener);
+        // A symlinked ancestor, as a symlinked HOME is, is named in the refusal.
+        let real = directory.0.join("real");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(real.join("t").parent().unwrap())
+            .unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(real.join("t"))
+            .unwrap();
+        let home = directory.0.join("home");
+        symlink(&real, &home).unwrap();
+        let error = check_path(&home.join("t/s.sock"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("{} is a symlink to ", home.display())),
+            "{error}"
+        );
     }
 
     #[tokio::test]
