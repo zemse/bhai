@@ -68,14 +68,16 @@ enum Event {
 pub async fn entry() -> Result<()> {
     startup::begin();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    if args
-        .first()
-        .is_some_and(|arg| arg == crate::terminal_host::HOST_FLAG)
-    {
+    let host = args.first().and_then(|arg| match arg.as_str() {
+        crate::terminal_host::HOST_FLAG => Some(true),
+        crate::terminal_host::DETACHED_FLAG => Some(false),
+        _ => None,
+    });
+    if let Some(attached) = host {
         anyhow::ensure!(args.len() >= 2, "missing terminal host socket");
         let path = PathBuf::from(args.remove(1));
         args.remove(0);
-        return crate::terminal_host::host(path, args).await;
+        return crate::terminal_host::host(path, args, attached).await;
     }
     let native_child = args
         .first()

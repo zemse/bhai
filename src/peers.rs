@@ -346,6 +346,25 @@ pub async fn list(dir: &Path) -> Result<Vec<Info>> {
     Ok(found)
 }
 
+/// The live session the terminal host at `socket` runs, once it has registered.
+pub async fn on_terminal(dir: &Path, socket: &Path) -> Option<String> {
+    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
+    check_private(dir, true).ok()?;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let file = entry.file_name();
+        let Some(id) = file.to_str().and_then(|s| s.strip_suffix(".json")) else {
+            continue;
+        };
+        if let Ok(record) = read(dir, id).await
+            && record.terminal.as_deref() == Some(socket)
+            && inspect(&http().ok()?, &record).await.is_ok()
+        {
+            return Some(record.id);
+        }
+    }
+    None
+}
+
 /// Resolve only a live, authenticated session, never a saved transcript or stale record.
 pub async fn attachment(dir: &Path, prefix: &str) -> Result<Attachment> {
     ensure!(valid_id(prefix), "invalid session id");

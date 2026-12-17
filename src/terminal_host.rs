@@ -27,6 +27,8 @@ use tokio::{
 
 pub const HOST_FLAG: &str = "__terminal-host";
 pub const CHILD_FLAG: &str = "__terminal-child";
+/// As [`HOST_FLAG`], for a host that starts its session with no terminal attached.
+pub const DETACHED_FLAG: &str = "__terminal-host-detached";
 pub const SOCKET_ENV: &str = crate::childenv::TERMINAL_SOCKET_ENV;
 const ATTACH: u8 = 1;
 const INPUT: u8 = 2;
@@ -66,15 +68,18 @@ fn check_path(path: &Path, socket: bool) -> Result<()> {
         "terminal socket path must be absolute and shorter than 104 bytes"
     );
     private_dir(path.parent().context("socket has no parent")?)?;
-    // Reject symlinks in every ancestor, including otherwise trusted registry paths.
+    // Reject symlinks in every ancestor, including otherwise trusted registry paths. A
+    // root-owned sticky directory such as /tmp is fine: no one else can move what is in it.
     for ancestor in path.parent().unwrap().ancestors() {
         let meta = fs::symlink_metadata(ancestor)?;
         // SAFETY: geteuid has no preconditions.
+        let owner = meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() };
+        let sticky = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
         ensure!(
             meta.is_dir()
                 && !meta.file_type().is_symlink()
-                && (meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() })
-                && meta.mode() & 0o022 == 0,
+                && owner
+                && (meta.mode() & 0o022 == 0 || sticky),
             "untrusted terminal socket ancestor"
         );
     }
@@ -119,6 +124,13 @@ pub fn record_panics(socket: PathBuf) {
         record_failure(&socket, &info.to_string());
         hook(info);
     }));
+}
+
+/// What a session started with no terminal recorded as it failed, once its host is gone.
+pub fn take_failure_text(socket: &Path) -> String {
+    String::from_utf8_lossy(&take_failure(socket))
+        .trim()
+        .to_string()
 }
 
 fn take_failure(socket: &Path) -> Vec<u8> {
@@ -208,11 +220,64 @@ pub async fn launch(args: Vec<String>, light: Option<bool>) -> Result<Ended> {
     bail!("terminal host did not become ready")
 }
 
-pub async fn host(path: PathBuf, args: Vec<String>) -> Result<()> {
+/// A session started by [`start_detached`]: its socket, and the host to reap.
+pub struct Detached {
+    pub socket: PathBuf,
+    pub host: tokio::process::Child,
+}
+
+/// Start a session in `cwd` the way `/minimise` leaves one: running on a terminal host
+/// that nothing is attached to, for `bhai attach` to reach later. Returns once the host
+/// answers; the session registers itself in the peer registry after that.
+pub async fn start_detached(args: Vec<String>, cwd: &Path) -> Result<Detached> {
+    let directory = create_terminal_directory()?;
+    let socket = directory.join(format!(
+        "{}.sock",
+        &uuid::Uuid::new_v4().simple().to_string()[..16]
+    ));
+    check_path(&socket, false)?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg(DETACHED_FLAG)
+        .arg(&socket)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: the closure only invokes async-signal-safe process setup functions.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut host = command.spawn()?;
+    for _ in 0..200 {
+        if matches!(
+            tokio::time::timeout(Duration::from_millis(250), status(&socket)).await,
+            Ok(Ok(_))
+        ) {
+            return Ok(Detached { socket, host });
+        }
+        if let Some(status) = host.try_wait()? {
+            bail!("terminal host exited: {status}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = host.start_kill();
+    bail!("terminal host did not become ready")
+}
+
+/// Run the host; `attached` is false for one [`start_detached`] started.
+pub async fn host(path: PathBuf, args: Vec<String>, attached: bool) -> Result<()> {
     trusted_path(&path)?;
     let mut command = Command::new(std::env::current_exe()?);
     command.arg(CHILD_FLAG).args(args);
-    host_inner(path, command, true).await
+    host_inner(path, command, attached).await
 }
 
 struct SocketGuard {
@@ -521,6 +586,8 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
     }
     let mut guard = WorkerGuard(worker.id());
     drop(command);
+    // A session no terminal ever saw keeps its failure for whoever started it.
+    let mut seen = attached.is_some();
     let mut pending_input = Vec::new();
     // Output the frontend has no room for yet. The pty is not read while it waits, so a
     // slow terminal slows the worker; a stuck one is dropped by the write timeout.
@@ -548,7 +615,9 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
                     exit.extend(take_failure(&path));
                     let _ = tokio::time::timeout(Duration::from_secs(2), tx.send((EXIT, exit))).await;
                 }
-                let _ = fs::remove_file(failure_path(&path));
+                if seen {
+                    let _ = fs::remove_file(failure_path(&path));
+                }
                 break;
             }
             accepted = listener.accept() => {
@@ -592,6 +661,7 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
                         if resize(master.get_ref(), &data).is_err() { let _ = reply.try_send((ERROR, b"invalid terminal size".to_vec())); continue; }
                         let _ = reply.try_send((OK, vec![]));
                         attached = Some((id, reply));
+                        seen = true;
                         if let Some(pid) = worker.id() {
                             // SAFETY: worker is an unreaped child, not a registry PID.
                             unsafe { libc::kill(pid as i32, libc::SIGUSR1); }
@@ -1160,6 +1230,60 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+        assert!(!failure_path(&socket).exists());
+    }
+
+    #[tokio::test]
+    async fn a_detached_start_runs_unattended_and_keeps_an_unseen_failure() {
+        let directory = Directory::new();
+        let socket = directory.socket();
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("echo started > started; read line; stty size; read line")
+            .current_dir(&directory.0);
+        let task = tokio::spawn(host_inner(socket.clone(), command, false));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !directory.0.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!status(&socket).await.unwrap().attached);
+        let mut stream = frontend(&socket, 81, 23).await;
+        write_frame(&mut stream, &(INPUT, b"size\n".to_vec()))
+            .await
+            .unwrap();
+        until(&mut stream, "23 81").await;
+        write_frame(&mut stream, &(INPUT, b"quit\n".to_vec()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let directory = Directory::new();
+        let socket = directory.socket();
+        let command = {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(format!(
+                "printf 'no model configured\\n' > '{}.err'; exit 1",
+                socket.display()
+            ));
+            command
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            host_inner(socket.clone(), command, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!socket.exists());
+        assert_eq!(take_failure_text(&socket), "no model configured");
         assert!(!failure_path(&socket).exists());
     }
 

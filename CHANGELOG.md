@@ -6,6 +6,7 @@ carries the shape of what is there.
 
 ## 2026-12-17
 
+- A session can start on a terminal host with nothing attached (`terminal_host::start_detached`, the hidden `__terminal-host-detached` flag), the state `/minimise` leaves one in, so it lists as minimised in `bhai sessions` and `bhai attach <id>` reaches it. A failure before any terminal saw it stays beside the socket for the starter to read. Socket ancestors may now be root-owned sticky directories such as `/tmp`.
 - A live session's record in `~/.config/bhai/active` carries its pid, and `/info` answers it; the control routes it serves under `/session` on that port are tested against a missing or wrong token, an `Origin` and a foreign `Host`.
 
 ## 2026-12-16
