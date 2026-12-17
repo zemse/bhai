@@ -72,6 +72,7 @@ pub mod instructions;
 pub mod judge;
 pub mod limits;
 mod links;
+mod machine;
 mod markdown;
 pub mod mcp;
 pub mod memory;

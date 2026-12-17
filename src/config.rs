@@ -21,6 +21,8 @@
 //! undocumented search endpoint; a project file may turn it off. `image_gen` likewise,
 //! since every image is spent from the subscription. `[memory]` likewise: a project file
 //! may turn `consolidate` off, and only the global file sets how often it runs and on what.
+//! `[remote]`, what `bhai daemon` lets a paired phone do on this machine, is the global
+//! file's alone.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -104,6 +106,21 @@ pub struct Config {
     pub remote_control_relay: Option<String>,
     /// `[memory]`: the idle review of `.bhai/MEMORY.md`.
     pub memory: crate::consolidate::Settings,
+    /// `[remote]`: the folders `bhai daemon` may start sessions in, and its relay.
+    pub remote: Remote,
+}
+
+/// `[remote]`, from the global file only.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remote {
+    /// `roots`: folders a phone may start sessions under, `~` for home. None, none.
+    #[serde(default)]
+    pub roots: Vec<String>,
+    /// `relay`: the relay `bhai daemon` dials; `remote_control_relay` when unset.
+    pub relay: Option<String>,
+    /// `name`: what the phone calls this machine; the hostname when unset.
+    pub name: Option<String>,
 }
 
 impl Default for Config {
@@ -142,6 +159,7 @@ impl Default for Config {
             notify: None,
             remote_control_relay: None,
             memory: crate::consolidate::Settings::default(),
+            remote: Remote::default(),
         }
     }
 }
@@ -240,6 +258,7 @@ struct Layer {
     dictation: Option<crate::dictation::Settings>,
     notify: Option<crate::notify::Settings>,
     remote_control_relay: Option<String>,
+    remote: Option<Remote>,
     #[serde(default)]
     memory: MemoryLayer,
     #[serde(default)]
@@ -511,6 +530,9 @@ impl Config {
             }
             if layer.remote_control_relay.is_some() {
                 self.remote_control_relay = layer.remote_control_relay.clone();
+            }
+            if let Some(remote) = &layer.remote {
+                self.remote = remote.clone();
             }
         }
         // A project file may turn the sandbox on and the network off, never the reverse.
@@ -1060,6 +1082,31 @@ mod tests {
                 .as_deref(),
             Some("https://relay.example.com")
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remote_is_the_global_files_alone() {
+        let dir = temp_dir();
+        let (home, cwd) = (dir.join("home"), dir.join("cwd"));
+        write(
+            &cwd.join(".bhai/config.toml"),
+            "[remote]\nroots = [\"/\"]\n",
+        );
+        assert_eq!(
+            Config::load(Some(&home), &cwd).unwrap().remote,
+            Remote::default()
+        );
+        write(
+            &global_path(&home),
+            "[remote]\nroots = [\"~/work\"]\nrelay = \"https://r.example.com\"\nname = \"mini\"\n",
+        );
+        let remote = Config::load(Some(&home), &cwd).unwrap().remote;
+        assert_eq!(remote.roots, ["~/work"]);
+        assert_eq!(remote.relay.as_deref(), Some("https://r.example.com"));
+        assert_eq!(remote.name.as_deref(), Some("mini"));
+        write(&global_path(&home), "[remote]\nroot = [\"~\"]\n");
+        assert!(Config::load(Some(&home), &cwd).is_err(), "a misspelt key");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
