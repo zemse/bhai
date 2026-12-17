@@ -1215,7 +1215,8 @@ impl Controller {
         session: Arc<Session>,
         id: String,
     ) -> Result<()> {
-        let control = Control::start(relay.clone(), identity, session, id).await?;
+        let key = Some(machine_path()?);
+        let control = Control::start(relay.clone(), identity, key, session, id).await?;
         self.control = Some(control);
         self.address = Some(relay);
         Ok(())
@@ -1236,9 +1237,12 @@ impl Drop for Control {
 }
 
 impl Control {
+    /// With `key`, the key is read from there again for each connection, so a rotated
+    /// key takes effect on the next one; `identity` is used while it cannot be read.
     pub async fn start(
         relay: String,
         identity: Identity,
+        key: Option<PathBuf>,
         session: Arc<Session>,
         id: String,
     ) -> Result<Self> {
@@ -1263,10 +1267,11 @@ impl Control {
             };
             let mut seen = Replies::default();
             loop {
+                let reloaded = key.as_deref().and_then(|key| Identity::load(key).ok());
                 let _ = carry(
                     &client,
                     &relay,
-                    &identity,
+                    reloaded.as_ref().unwrap_or(&identity),
                     &registration,
                     &local,
                     &token,
@@ -2011,6 +2016,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_link_reads_a_rotated_key_when_it_reconnects() {
+        let listener = server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = Arc::new(Hub::default());
+        let relay_task = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move { axum::serve(listener, router(hub)).await.unwrap() }
+        });
+        let (tx_user, _user) = mpsc::channel(1);
+        let (tx_control, _control) = mpsc::channel(1);
+        let session = Session::new(
+            "test-model".into(),
+            "medium".into(),
+            "general".into(),
+            tx_user,
+            tx_control,
+            Arc::new(crate::agent::Cancel::default()),
+            Arc::default(),
+            None,
+        );
+        let dir = crate::tools::temp_dir();
+        let path = dir.join("control-key.pem");
+        let first = Identity::load(&path).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let started = Identity::load(&path).unwrap();
+        let _remote = Control::start(
+            base.clone(),
+            started,
+            Some(path.clone()),
+            session,
+            id.clone(),
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+        let listed = |key: Identity| {
+            let (client, base, id) = (client.clone(), base.clone(), id.clone());
+            async move {
+                let token = login(&client, &base, &key, "controller").await;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let list: Value = client
+                            .get(format!("{base}/api/sessions"))
+                            .bearer_auth(&token)
+                            .send()
+                            .await
+                            .unwrap()
+                            .json()
+                            .await
+                            .unwrap();
+                        if list["sessions"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|s| s["id"] == id.as_str())
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            }
+        };
+        assert!(listed(first).await, "listed for the first key");
+        let second = Identity::rotate_at(&path).unwrap();
+        // Drop the link from the relay's side; the session dials again.
+        for link in lock(&hub.sessions).values() {
+            link.closed.notify_one();
+        }
+        assert!(listed(second).await, "listed for the rotated key");
+        relay_task.abort();
+    }
+
+    #[tokio::test]
     async fn controller_drives_real_session_prompts_and_permission_decisions() {
         use crate::agent::{AgentEvent, Cancel};
         use crate::permissions::{Answer, Offers, Policy};
@@ -2040,9 +2121,15 @@ mod tests {
             key: rcgen::KeyPair::from_pem(&laptop_key.key.serialize_pem()).unwrap(),
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let remote = Control::start(base.clone(), laptop_key, Arc::clone(&session), id.clone())
-            .await
-            .unwrap();
+        let remote = Control::start(
+            base.clone(),
+            laptop_key,
+            None,
+            Arc::clone(&session),
+            id.clone(),
+        )
+        .await
+        .unwrap();
         let client = reqwest::Client::new();
         let token = login(&client, &base, &controller_key, "controller").await;
         let route = format!("{base}/api/sessions/{id}");
