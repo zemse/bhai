@@ -505,6 +505,8 @@ impl Machine {
             .http
             .request(method, url)
             .header(TOKEN_HEADER, &target.token)
+            // The daemon serves these routes for its relay link, so each one is remote.
+            .header(server::REMOTE_HEADER, "daemon")
             .header(header::CONTENT_TYPE, content_type)
             .body(body)
             .timeout(Duration::from_secs(25))

@@ -473,6 +473,19 @@ async fn phones_start_prompt_and_stop_sessions_on_their_own_machine_only() {
     let (status, state) = phone_a.get(&format!("/api/sessions/{rc_id}/state")).await;
     assert_eq!(status, StatusCode::OK, "{state}");
     assert_eq!(state["working"], false);
+    // Through the relay, nothing widens what runs without asking.
+    for (route, body) in [
+        ("mode", json!({"mode": "bypass"})),
+        ("trust", json!({})),
+        ("allow", json!({"rule": "Bash(rm:*)"})),
+        ("prompt", json!({"text": "/trust"})),
+    ] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (status, why) = phone_a
+            .post(&format!("/api/sessions/{rc_id}/{route}"), Some(&id), body)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {why}");
+    }
     drop(rc);
 
     // Stop both, and they are gone.

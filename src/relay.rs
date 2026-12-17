@@ -1567,6 +1567,7 @@ async fn local_request(
         let response = client
             .request(method, format!("{local}{}", request.path))
             .header(server::TOKEN_HEADER, token)
+            .header(server::REMOTE_HEADER, "relay")
             .header("x-bhai-request-id", &request.id)
             .header(header::CONTENT_TYPE, &request.content_type)
             .body(body)
@@ -2325,6 +2326,16 @@ mod tests {
         })
         .await
         .unwrap();
+        // A session's own link carries requests as remote too.
+        let bypass = client
+            .post(format!("{route}/mode"))
+            .bearer_auth(&token)
+            .header("x-bhai-request-id", uuid::Uuid::new_v4().to_string())
+            .json(&json!({"mode": "bypass"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bypass.status(), StatusCode::FORBIDDEN);
         for (text, expected) in [
             ("/plan", StatusCode::OK),
             ("/prompt-history", StatusCode::BAD_REQUEST),

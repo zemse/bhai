@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{self, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -25,6 +25,9 @@ use crate::session::{self, Session, SubmitError, Submitted};
 pub const DEFAULT_PORT: u16 = 7878;
 /// The header every request carries the run's token in.
 pub const TOKEN_HEADER: &str = "x-bhai-token";
+/// Set by what carries a relay's requests to the session (its own link, the machine
+/// daemon), so the session refuses what a remote controller may not do.
+pub const REMOTE_HEADER: &str = "x-bhai-remote";
 
 /// How often a quiet `/events` stream sends a comment, so a client can tell a link that
 /// went dead under an ssh tunnel, which leaves its socket open, from one with nothing to say.
@@ -190,6 +193,7 @@ pub(crate) fn router(session: Arc<Session>, token: String) -> Router {
             "/upload",
             post(upload).layer(DefaultBodyLimit::max(FILE_LIMIT as usize)),
         )
+        .layer(middleware::from_fn(remote_limits))
         .layer(middleware::from_fn(move |request, next| {
             let token = token.clone();
             async move { local_only(&token, request, next).await }
@@ -228,6 +232,43 @@ pub(crate) async fn local_only(token: &str, request: Request, next: Next) -> Res
         );
     }
     next.run(request).await
+}
+
+/// What a remote controller may not do, whoever holds the machine key: widen what runs
+/// without asking. Bypass mode, `/trust` and `/allow` rules, by route or as a prompt's
+/// command, answer 403; the terminal and local clients are unaffected.
+async fn remote_limits(request: Request, next: Next) -> Response {
+    if !request.headers().contains_key(REMOTE_HEADER) || request.method() != Method::POST {
+        return next.run(request).await;
+    }
+    const REFUSED: &str =
+        "not from remote control: bypass mode, /trust and /allow are only for the terminal";
+    let path = request.uri().path().to_string();
+    if matches!(path.as_str(), "/trust" | "/allow") {
+        return error(StatusCode::FORBIDDEN, REFUSED);
+    }
+    if !matches!(path.as_str(), "/mode" | "/prompt") {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
+    };
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let refused = match path.as_str() {
+        "/mode" => value["mode"]
+            .as_str()
+            .is_some_and(|mode| mode.trim() == "bypass"),
+        _ => value["text"]
+            .as_str()
+            .and_then(|text| crate::commands::command(text.trim()))
+            .is_some_and(|(name, _)| matches!(name, "trust" | "allow")),
+    };
+    if refused {
+        return error(StatusCode::FORBIDDEN, REFUSED);
+    }
+    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await
 }
 
 /// Compare without stopping at the first wrong byte.
@@ -2015,6 +2056,50 @@ mod tests {
             post(&http, format!("{base}/allow"), json!({"rule": "Bash(rm"}))
                 .await
                 .is_client_error()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remote_controller_cannot_widen_what_runs_without_asking() {
+        let (base, _) = start().await;
+        let http = reqwest::Client::new();
+        let remote = |path: &str, body: Value| {
+            http.post(format!("{base}{path}"))
+                .header(TOKEN_HEADER, TOKEN)
+                .header(REMOTE_HEADER, "relay")
+                .json(&body)
+                .send()
+        };
+        for (path, body) in [
+            ("/mode", json!({"mode": "bypass"})),
+            ("/trust", json!({})),
+            ("/allow", json!({"rule": "Bash(cargo test:*)"})),
+            ("/prompt", json!({"text": "/trust"})),
+            ("/prompt", json!({"text": "  /allow Bash(rm:*)"})),
+        ] {
+            let response = remote(path, body.clone()).await.unwrap();
+            assert_eq!(response.status(), 403, "{path} {body}");
+            let why: Value = response.json().await.unwrap();
+            assert!(
+                why["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not from remote control")
+            );
+        }
+        assert_eq!(
+            get_json(&http, format!("{base}/state")).await["mode"],
+            "ask"
+        );
+        // What stays open: other modes, other commands, plain prompts' parsing.
+        let auto = remote("/mode", json!({"mode": "auto"})).await.unwrap();
+        assert_eq!(auto.status(), 200);
+        let plan = remote("/prompt", json!({"text": "/plan"})).await.unwrap();
+        assert_eq!(plan.status(), 200);
+        // Locally, without the header, bypass is still a choice.
+        assert_eq!(
+            post(&http, format!("{base}/mode"), json!({"mode": "bypass"})).await,
+            StatusCode::OK
         );
     }
 
