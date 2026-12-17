@@ -412,9 +412,25 @@ fn relayed(reply: WireReply) -> Response {
     let Ok(body) = B64.decode(&reply.body) else {
         return failure(StatusCode::BAD_GATEWAY, "bad laptop response");
     };
-    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    // What a machine answers is not trusted: no informational or upgrade statuses, and no
+    // type a browser would render as a page on the relay's origin.
+    let status = StatusCode::from_u16(reply.status)
+        .ok()
+        .filter(|status| (200..=599).contains(&status.as_u16()))
+        .unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = (status, body).into_response();
-    if let Ok(content_type) = reply.content_type.parse() {
+    let kind = reply.content_type.to_ascii_lowercase();
+    let essence = kind.split(';').next().unwrap_or_default().trim();
+    let safe = matches!(
+        essence,
+        "application/json" | "text/plain" | "application/octet-stream" | "text/event-stream"
+    ) || (essence.starts_with("image/") && essence != "image/svg+xml");
+    let content_type = if safe {
+        reply.content_type.parse().ok()
+    } else {
+        Some(header::HeaderValue::from_static("application/octet-stream"))
+    };
+    if let Some(content_type) = content_type {
         response
             .headers_mut()
             .insert(header::CONTENT_TYPE, content_type);
@@ -2196,6 +2212,204 @@ mod tests {
         assert_eq!(row("old-1")["title"], "Old one");
         assert_eq!(row("old-1")["project"], "/w/old");
         drop(sockets);
+        relay_task.abort();
+    }
+
+    /// One HTTP/1.1 request written as given, so the path reaches the relay without a
+    /// client normalizing it; answers the status and the raw response.
+    async fn raw(addr: &str, request: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+        let text = String::from_utf8_lossy(&response).into_owned();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        (status, text)
+    }
+
+    /// A WebSocket to `/daemon` logged in as `key`'s laptop.
+    async fn daemon_socket(
+        client: &reqwest::Client,
+        base: &str,
+        key: &Identity,
+    ) -> tokio_tungstenite::WebSocketStream<reqwest::Upgraded> {
+        let bearer = login(client, base, key, "laptop").await;
+        let (ws_key, accept) = crate::websocket::key();
+        let response = client
+            .get(format!("{base}/daemon"))
+            .bearer_auth(bearer)
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", ws_key)
+            .send()
+            .await
+            .unwrap();
+        let Ok(connection) = crate::websocket::open(response, &accept).await else {
+            panic!("no daemon WebSocket");
+        };
+        connection.ws
+    }
+
+    #[tokio::test]
+    async fn abuse_is_refused_before_it_reaches_a_machine() {
+        let listener = server::bind(0).await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let base = format!("http://{addr}");
+        let hub = Arc::new(Hub::default());
+        let served = Arc::clone(&hub);
+        let relay_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router(served).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        let key = identity();
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let controller = Identity {
+            key: rcgen::KeyPair::from_pem(&key.key.serialize_pem()).unwrap(),
+        };
+        let token = login(&client, &base, &controller, "controller").await;
+        let daemon_listed = || !lock(&hub.daemons).is_empty();
+        let until = |linked: bool| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while daemon_listed() != linked {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+
+        // A first frame that is not a hello, and a binary frame on a linked daemon, each
+        // drop the link.
+        let mut garbage = daemon_socket(&client, &base, &key).await;
+        garbage
+            .send(ClientMessage::Text("not json".into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!daemon_listed(), "a garbage hello was linked");
+        let hello = json!({"hello": hello("abuse")}).to_string();
+        let mut binary = daemon_socket(&client, &base, &key).await;
+        binary
+            .send(ClientMessage::Text(hello.clone().into()))
+            .await
+            .unwrap();
+        assert!(until(true).await, "a hello was not linked");
+        binary
+            .send(ClientMessage::Binary(vec![0xff; 32].into()))
+            .await
+            .unwrap();
+        assert!(until(false).await, "a binary frame kept the link");
+
+        // A daemon that records what reaches it, and answers as a hostile machine might.
+        let mut socket = daemon_socket(&client, &base, &key).await;
+        socket
+            .send(ClientMessage::Text(hello.into()))
+            .await
+            .unwrap();
+        let reached: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&reached);
+        let daemon = tokio::spawn(async move {
+            while let Some(Ok(frame)) = socket.next().await {
+                let ClientMessage::Text(text) = frame else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                lock(&seen).push(request["path"].as_str().unwrap().to_string());
+                let reply = json!({
+                    "id": request["id"], "status": 101,
+                    "body": B64.encode("<script>alert(1)</script>"),
+                    "content_type": "text/html",
+                });
+                let _ = socket
+                    .send(ClientMessage::Text(reply.to_string().into()))
+                    .await;
+            }
+        });
+        assert!(until(true).await, "a hello was not linked");
+
+        let request = |method: &str, path: &str, extra: &str| {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        };
+        for (path, want) in [
+            ("/api/sessions/s1/%2e%2e/state", 404),
+            ("/api/sessions/s1/..%2fstate", 404),
+            ("/api/sessions/s1/state%2f..", 404),
+            ("/api/sessions/s1//state", 404),
+            ("/api/sessions/s1/state%3fx=1", 404),
+            ("/api/sessions/s1/%252e%252e/state", 404),
+            ("/api/sessions/s1/state%00", 404),
+            ("/api/sessions/s1/sessions%2fs2%2fstate", 404),
+            ("/api/sessions/%2e%2e/state", 400),
+            ("/api/sessions/a%2fb/state", 400),
+            ("/api/sessions/s1%2f..%2fs2/state", 400),
+        ] {
+            let (status, text) = raw(&addr, &request("GET", path, "")).await;
+            assert_eq!(status, want, "{path}: {text}");
+        }
+        let (status, text) = raw(
+            &addr,
+            &request(
+                "GET",
+                "/api/sessions/s1/state",
+                "x-bhai-request-id: ../../x\r\n",
+            ),
+        )
+        .await;
+        assert_eq!(status, 400, "{text}");
+        assert!(lock(&reached).is_empty(), "reached: {:?}", lock(&reached));
+
+        // What does get through is the route asked for, and its answer is defanged.
+        let (status, text) = raw(
+            &addr,
+            &request("GET", "/api/sessions/s1/state?x=%0d%0a", ""),
+        )
+        .await;
+        assert_eq!(status, 502, "{text}");
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-type: application/octet-stream"),
+            "{text}"
+        );
+        assert!(!lower.contains("text/html"), "{text}");
+        assert_eq!(*lock(&reached), ["/sessions/s1/state?x=%0d%0a"]);
+
+        // Bodies past the limits are refused before anything is asked.
+        let big = format!("{{\"folder\":\"{}\"}}", "a".repeat(SMALL + 1));
+        let response = client
+            .post(format!("{base}/api/sessions"))
+            .bearer_auth(&token)
+            .header("x-bhai-request-id", uuid::Uuid::new_v4().to_string())
+            .header("content-type", "application/json")
+            .body(big)
+            .send()
+            .await;
+        if let Ok(response) = response {
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let auth = client
+            .post(format!("{base}/api/auth"))
+            .header("content-type", "application/json")
+            .body(format!("{{\"nonce\":\"{}\"}}", "n".repeat(5000)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(lock(&reached).len(), 1);
+
+        daemon.abort();
         relay_task.abort();
     }
 
