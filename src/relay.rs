@@ -1,6 +1,7 @@
 //! Remote control over an outbound laptop connection to a trusted relay.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path as RoutePath, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path as RoutePath, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -32,6 +33,16 @@ const WIRE_LIMIT: usize = LIMIT / 3 * 4 + 64 * 1024;
 /// How long a controller waits on a session start, which may take a minute.
 const START_WAIT: Duration = Duration::from_secs(90);
 const CAPACITY: usize = 4096;
+/// Outstanding challenges from one address.
+const NONCES_PER_ADDRESS: usize = 16;
+/// Live grants from one address, and for one machine; past them the oldest goes.
+const GRANTS_PER_ADDRESS: usize = 64;
+const GRANTS_PER_MACHINE: usize = 64;
+/// Session links one machine may hold open.
+const LINKS_PER_MACHINE: usize = 64;
+/// Requests waiting on laptops, in all and for one machine.
+const REQUESTS: usize = 256;
+const REQUESTS_PER_MACHINE: usize = 16;
 const AUTH_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const NONCE_TTL: Duration = Duration::from_secs(60);
 const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -233,16 +244,46 @@ struct Grant {
     machine: String,
     role: String,
     expires: Instant,
+    /// Where the login came from.
+    address: IpAddr,
 }
 
 #[derive(Default)]
 struct Hub {
-    nonces: Mutex<HashMap<String, Instant>>,
+    nonces: Mutex<HashMap<String, (Instant, IpAddr)>>,
     grants: Mutex<HashMap<String, Grant>>,
     sessions: Mutex<HashMap<(String, String), Arc<Link>>>,
     /// Each machine's daemon, by machine id: at most one, the newest.
     daemons: Mutex<HashMap<String, Arc<Daemon>>>,
-    requests: Mutex<usize>,
+    requests: Mutex<Requests>,
+}
+
+/// Requests in flight, in all and by machine.
+#[derive(Default)]
+struct Requests {
+    total: usize,
+    machines: HashMap<String, usize>,
+}
+
+/// Where a request came from: the peer, or behind a proxy on loopback (Caddy), the
+/// address that proxy appended last to `X-Forwarded-For`. Earlier entries are whatever
+/// the client sent, so they are never read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Client(IpAddr);
+
+fn client(peer: Option<std::net::SocketAddr>, headers: &HeaderMap) -> IpAddr {
+    let peer = peer.map_or(IpAddr::from([127, 0, 0, 1]), |peer| peer.ip());
+    if !peer.is_loopback() {
+        return peer;
+    }
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|last| last.trim().parse().ok())
+        .unwrap_or(peer)
 }
 
 /// A machine daemon's link, and what it said of itself when it connected.
@@ -267,12 +308,31 @@ impl Hello {
     }
 }
 
-struct Permit(Arc<Hub>);
+struct Permit(Arc<Hub>, String);
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        *lock(&self.0.requests) -= 1;
+        let mut requests = lock(&self.0.requests);
+        requests.total -= 1;
+        if let Some(count) = requests.machines.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                requests.machines.remove(&self.1);
+            }
+        }
     }
+}
+
+/// A place among the requests in flight for `machine`, if there is room.
+fn permit(hub: &Arc<Hub>, machine: &str) -> Result<Permit, Refused> {
+    let mut requests = lock(&hub.requests);
+    let mine = requests.machines.get(machine).copied().unwrap_or(0);
+    if requests.total >= REQUESTS || mine >= REQUESTS_PER_MACHINE {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "relay is busy"));
+    }
+    requests.total += 1;
+    *requests.machines.entry(machine.to_string()).or_default() += 1;
+    Ok(Permit(Arc::clone(hub), machine.to_string()))
 }
 
 struct Link {
@@ -377,7 +437,12 @@ pub async fn serve(bind: std::net::SocketAddr) -> Result<()> {
         "bhai: relay on {} (put HTTPS in front of this listener)",
         listener.local_addr()?
     );
-    axum::serve(listener, router(Arc::new(Hub::default()))).await?;
+    let app = router(Arc::new(Hub::default()));
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -431,7 +496,8 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/folders", get(folders))
         .route("/connect", get(connect))
         .route("/daemon", get(attach_daemon))
-        .layer(DefaultBodyLimit::max(LIMIT))
+        // Uploads are read by the handler after the grant is checked, not by this limit.
+        .layer(DefaultBodyLimit::max(SMALL))
         .layer(axum::middleware::from_fn(security))
         .with_state(hub)
 }
@@ -440,7 +506,13 @@ async fn index() -> Response {
     Html(include_str!("../assets/remote.html")).into_response()
 }
 
-async fn security(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+async fn security(mut request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
+    let address = client(peer, request.headers());
+    request.extensions_mut().insert(Client(address));
     // Browser requests are same-origin. Native laptop requests have no Origin.
     if let Some(origin) = request.headers().get(header::ORIGIN) {
         let valid = origin
@@ -470,25 +542,33 @@ async fn security(request: axum::extract::Request, next: axum::middleware::Next)
     response
 }
 
-async fn nonce(State(hub): State<Arc<Hub>>) -> Response {
+async fn nonce(
+    State(hub): State<Arc<Hub>>,
+    Extension(Client(address)): Extension<Client>,
+) -> Response {
     let now = Instant::now();
     let mut nonces = lock(&hub.nonces);
-    nonces.retain(|_, expires| *expires > now);
-    if nonces.len() >= CAPACITY {
+    nonces.retain(|_, (expires, _)| *expires > now);
+    let theirs = nonces.values().filter(|(_, from)| *from == address).count();
+    if nonces.len() >= CAPACITY || theirs >= NONCES_PER_ADDRESS {
         return failure(
             StatusCode::TOO_MANY_REQUESTS,
             "too many authentication attempts",
         );
     }
     let nonce = format!("{}{}", server::mint(), server::mint());
-    nonces.insert(nonce.clone(), now + NONCE_TTL);
+    nonces.insert(nonce.clone(), (now + NONCE_TTL, address));
     Json(json!({"nonce":nonce})).into_response()
 }
 
-async fn authenticate(State(hub): State<Arc<Hub>>, Json(auth): Json<Auth>) -> Response {
+async fn authenticate(
+    State(hub): State<Arc<Hub>>,
+    Extension(Client(address)): Extension<Client>,
+    Json(auth): Json<Auth>,
+) -> Response {
     let now = Instant::now();
     let expires = lock(&hub.nonces).remove(&auth.nonce);
-    if expires.is_none_or(|expires| expires <= now)
+    if expires.is_none_or(|(expires, _)| expires <= now)
         || !matches!(auth.role.as_str(), "laptop" | "controller")
     {
         return failure(StatusCode::UNAUTHORIZED, "expired or invalid challenge");
@@ -499,6 +579,27 @@ async fn authenticate(State(hub): State<Arc<Hub>>, Json(auth): Json<Auth>) -> Re
     let token = format!("{}{}", server::mint(), server::mint());
     let mut grants = lock(&hub.grants);
     grants.retain(|_, grant| grant.expires > now);
+    // Past a cap the oldest grant goes rather than the new login: whoever holds the key
+    // can always get in, and an address or a machine never holds more than its share.
+    for (cap, matches) in [
+        (
+            GRANTS_PER_MACHINE,
+            &(|g: &Grant| g.machine == machine) as &dyn Fn(&Grant) -> bool,
+        ),
+        (GRANTS_PER_ADDRESS, &|g: &Grant| g.address == address),
+    ] {
+        while grants.values().filter(|g| matches(g)).count() >= cap {
+            let oldest = grants
+                .iter()
+                .filter(|(_, g)| matches(g))
+                .min_by_key(|(_, g)| g.expires)
+                .map(|(token, _)| token.clone());
+            match oldest {
+                Some(token) => grants.remove(&token),
+                None => break,
+            };
+        }
+    }
     if grants.len() >= CAPACITY {
         return failure(
             StatusCode::TOO_MANY_REQUESTS,
@@ -511,6 +612,7 @@ async fn authenticate(State(hub): State<Arc<Hub>>, Json(auth): Json<Auth>) -> Re
             machine: machine.clone(),
             role: auth.role,
             expires: now + AUTH_TTL,
+            address,
         },
     );
     Json(json!({"token":token,"machine":machine})).into_response()
@@ -613,6 +715,10 @@ async fn list(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
             (id.clone(), row)
         })
         .collect();
+    let _permit = match permit(&hub, &grant.machine) {
+        Ok(permit) => permit,
+        Err(why) => return refused(why),
+    };
     let daemon = lock(&hub.daemons).get(&grant.machine).cloned();
     let about = match daemon {
         None => Value::Null,
@@ -683,6 +789,10 @@ async fn create(State(hub): State<Arc<Hub>>, request: axum::extract::Request) ->
         Ok(id) => id,
         Err(why) => return refused(why),
     };
+    let _permit = match permit(&hub, &grant.machine) {
+        Ok(permit) => permit,
+        Err(why) => return refused(why),
+    };
     let daemon = match daemon_of(&hub, &grant.machine) {
         Ok(daemon) => daemon,
         Err(why) => return refused(why),
@@ -711,6 +821,10 @@ async fn folders(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
     };
     let daemon = match daemon_of(&hub, &grant.machine) {
         Ok(daemon) => daemon,
+        Err(why) => return refused(why),
+    };
+    let _permit = match permit(&hub, &grant.machine) {
+        Ok(permit) => permit,
         Err(why) => return refused(why),
     };
     let request = wire(None, "GET", "/folders".into(), b"", "application/json");
@@ -767,7 +881,9 @@ async fn connected(hub: Arc<Hub>, grant: Grant, registration: Registration, mut 
     let key = (grant.machine.clone(), registration.session);
     {
         let mut sessions = lock(&hub.sessions);
-        if !sessions.contains_key(&key) && sessions.len() >= 128 {
+        let mine = sessions.keys().filter(|(m, _)| *m == key.0).count();
+        if !sessions.contains_key(&key) && (sessions.len() >= CAPACITY || mine >= LINKS_PER_MACHINE)
+        {
             return;
         }
         if let Some(old) = sessions.insert(key.clone(), Arc::clone(&link)) {
@@ -893,13 +1009,9 @@ async fn proxy(
     let Some(grant) = authorized(&hub, request.headers(), "controller") else {
         return failure(StatusCode::UNAUTHORIZED, "authenticate again");
     };
-    let _permit = {
-        let mut requests = lock(&hub.requests);
-        if *requests >= 32 {
-            return failure(StatusCode::TOO_MANY_REQUESTS, "relay is busy");
-        }
-        *requests += 1;
-        Permit(Arc::clone(&hub))
+    let _permit = match permit(&hub, &grant.machine) {
+        Ok(permit) => permit,
+        Err(why) => return refused(why),
     };
     if !crate::peers::valid_id(&session) {
         return failure(StatusCode::BAD_REQUEST, "invalid session id");
@@ -2010,13 +2122,15 @@ mod tests {
     async fn challenge_is_single_use_and_grants_are_role_scoped() {
         let hub = Arc::new(Hub::default());
         let nonce = "test-nonce".to_string();
-        lock(&hub.nonces).insert(nonce.clone(), Instant::now() + NONCE_TTL);
+        let here = Extension(Client(IpAddr::from([127, 0, 0, 1])));
+        lock(&hub.nonces).insert(nonce.clone(), (Instant::now() + NONCE_TTL, here.0.0));
         let identity = identity();
         let auth = identity.auth(nonce.clone(), "controller").unwrap();
-        let response = authenticate(State(Arc::clone(&hub)), Json(auth)).await;
+        let response = authenticate(State(Arc::clone(&hub)), here, Json(auth)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let again = authenticate(
             State(Arc::clone(&hub)),
+            here,
             Json(identity.auth(nonce, "controller").unwrap()),
         )
         .await;
@@ -2346,5 +2460,146 @@ mod tests {
         ] {
             assert!(!daemon_path(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_a_loopback_proxy_says_where_a_request_came_from() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "6.6.6.6, 1.2.3.4".parse().unwrap());
+        headers.append("x-forwarded-for", "9.9.9.9 , 5.6.7.8".parse().unwrap());
+        let local = "127.0.0.1:5000".parse().ok();
+        let remote = "8.8.8.8:5000".parse().ok();
+        assert_eq!(client(local, &headers), IpAddr::from([5, 6, 7, 8]));
+        assert_eq!(client(remote, &headers), IpAddr::from([8, 8, 8, 8]));
+        assert_eq!(
+            client(local, &HeaderMap::new()),
+            IpAddr::from([127, 0, 0, 1])
+        );
+        let mut garbage = HeaderMap::new();
+        garbage.insert("x-forwarded-for", "not-an-address".parse().unwrap());
+        assert_eq!(client(local, &garbage), IpAddr::from([127, 0, 0, 1]));
+    }
+
+    #[test]
+    fn one_machine_cannot_take_every_place_in_flight() {
+        let hub = Arc::new(Hub::default());
+        let mine: Vec<_> = (0..REQUESTS_PER_MACHINE)
+            .map(|_| permit(&hub, "a").unwrap())
+            .collect();
+        assert!(permit(&hub, "a").is_err());
+        let other = permit(&hub, "b").unwrap();
+        drop(mine);
+        assert!(permit(&hub, "a").is_ok());
+        drop(other);
+        let requests = lock(&hub.requests);
+        assert_eq!(requests.total, 0);
+        assert!(requests.machines.is_empty());
+    }
+
+    #[tokio::test]
+    async fn challenges_and_grants_are_capped_per_address_and_machine() {
+        let listener = server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = Arc::new(Hub::default());
+        let state = Arc::clone(&hub);
+        let task = tokio::spawn(async move {
+            let app = router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let ask = |from: &str| {
+            client
+                .get(format!("{base}/api/challenge"))
+                .header("x-forwarded-for", from)
+                .send()
+        };
+        for _ in 0..NONCES_PER_ADDRESS {
+            assert_eq!(ask("1.2.3.4").await.unwrap().status(), StatusCode::OK);
+        }
+        assert_eq!(
+            ask("1.2.3.4").await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(ask("5.6.7.8").await.unwrap().status(), StatusCode::OK);
+
+        let key = identity();
+        let first = login(&client, &base, &key, "controller").await;
+        let mut last = String::new();
+        for _ in 0..GRANTS_PER_MACHINE {
+            last = login(&client, &base, &key, "controller").await;
+        }
+        let status = |token: String| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                client
+                    .get(format!("{base}/api/sessions"))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(
+            status(first).await,
+            StatusCode::UNAUTHORIZED,
+            "the oldest went"
+        );
+        assert_eq!(status(last).await, StatusCode::OK);
+        let machine = lock(&hub.grants).values().next().unwrap().machine.clone();
+        let held = lock(&hub.grants)
+            .values()
+            .filter(|g| g.machine == machine)
+            .count();
+        assert_eq!(held, GRANTS_PER_MACHINE);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn bodies_are_read_only_for_a_grant_and_only_so_far() {
+        let listener = server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router(Arc::new(Hub::default())))
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::new();
+        let big = vec![b'x'; SMALL + 1];
+        let route = format!("{base}/api/sessions/abc-1/prompt");
+        let anonymous = client.post(&route).body(big.clone()).send().await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let token = login(&client, &base, &identity(), "controller").await;
+        let large = client
+            .post(&route)
+            .bearer_auth(&token)
+            .body(big.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let start = client
+            .post(format!("{base}/api/sessions"))
+            .bearer_auth(&token)
+            .header("x-bhai-request-id", uuid::Uuid::new_v4().to_string())
+            .body(big)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            start.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no daemon, so unread"
+        );
+        let auth = client
+            .post(format!("{base}/api/auth"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(vec![b' '; 8192])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        task.abort();
     }
 }
