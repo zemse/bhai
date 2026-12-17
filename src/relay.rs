@@ -45,6 +45,8 @@ const LINKS_PER_MACHINE: usize = 64;
 /// Requests waiting on laptops, in all and for one machine.
 const REQUESTS: usize = 256;
 const REQUESTS_PER_MACHINE: usize = 16;
+/// End-to-end requests one paired device may have in flight.
+const REQUESTS_PER_DEVICE: usize = 8;
 const AUTH_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const NONCE_TTL: Duration = Duration::from_secs(60);
 const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -226,6 +228,7 @@ impl Identity {
             origin: origin.map(str::to_string),
             public_key: B64.encode(self.key.public_key_raw()),
             signature: B64.encode(signature),
+            certificate: None,
         })
     }
 }
@@ -278,6 +281,9 @@ struct Auth {
     origin: Option<String>,
     public_key: String,
     signature: String,
+    /// For `device`: the machine's certificate of the key that signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certificate: Option<crate::e2e::Certificate>,
 }
 
 /// The origin this relay is reached at: `Host`, under the scheme a loopback proxy says
@@ -303,6 +309,8 @@ fn reached(peer: Option<std::net::SocketAddr>, headers: &HeaderMap) -> Option<St
 struct Grant {
     machine: String,
     role: String,
+    /// The device a `device` grant is for.
+    device: Option<String>,
     expires: Instant,
     /// Where the login came from.
     address: IpAddr,
@@ -404,9 +412,14 @@ impl Drop for Permit {
 
 /// A place among the requests in flight for `machine`, if there is room.
 fn permit(hub: &Arc<Hub>, machine: &str) -> Result<Permit, Refused> {
+    permit_up_to(hub, machine, REQUESTS_PER_MACHINE)
+}
+
+/// A place among the requests in flight for `key`, of which it may hold `cap`.
+fn permit_up_to(hub: &Arc<Hub>, machine: &str, cap: usize) -> Result<Permit, Refused> {
     let mut requests = lock(&hub.requests);
     let mine = requests.machines.get(machine).copied().unwrap_or(0);
-    if requests.total >= REQUESTS || mine >= REQUESTS_PER_MACHINE {
+    if requests.total >= REQUESTS || mine >= cap {
         return Err((StatusCode::TOO_MANY_REQUESTS, "relay is busy"));
     }
     requests.total += 1;
@@ -598,6 +611,7 @@ fn router(hub: Arc<Hub>) -> Router {
             post(pair).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/pair/{machine}/{pairing}", get(paired))
+        .route("/api/e2e", post(e2e))
         .route("/connect", get(connect))
         .route("/daemon", get(attach_daemon))
         // Uploads are read by the handler after the grant is checked, not by this limit.
@@ -676,15 +690,30 @@ async fn authenticate(
     let now = Instant::now();
     let expires = lock(&hub.nonces).remove(&auth.nonce);
     if expires.is_none_or(|(expires, _)| expires <= now)
-        || !matches!(auth.role.as_str(), "laptop" | "controller")
+        || !matches!(auth.role.as_str(), "laptop" | "controller" | "device")
     {
         return failure(StatusCode::UNAUTHORIZED, "expired or invalid challenge");
     }
     if auth.origin.is_some() && auth.origin != origin {
         return failure(StatusCode::UNAUTHORIZED, "signed for another relay");
     }
-    let Some(machine) = verified(&auth) else {
-        return failure(StatusCode::UNAUTHORIZED, "invalid signature");
+    // A device key is only ever a device: never the machine's links, never a plain
+    // controller. The machine key is never a device.
+    if (auth.role == "device") != auth.certificate.is_some() {
+        return failure(
+            StatusCode::UNAUTHORIZED,
+            "a device logs in as device, with its certificate, and only a device does",
+        );
+    }
+    let (machine, device) = match &auth.certificate {
+        Some(certificate) => match verified_device(&auth, certificate) {
+            Some(machine) => (machine, Some(certificate.device.clone())),
+            None => return failure(StatusCode::UNAUTHORIZED, "invalid signature or certificate"),
+        },
+        None => match verified(&auth) {
+            Some(machine) => (machine, None),
+            None => return failure(StatusCode::UNAUTHORIZED, "invalid signature"),
+        },
     };
     let token = format!("{}{}", server::mint(), server::mint());
     let mut grants = lock(&hub.grants);
@@ -721,11 +750,26 @@ async fn authenticate(
         Grant {
             machine: machine.clone(),
             role: auth.role,
+            device,
             expires: now + AUTH_TTL,
             address,
         },
     );
     Json(json!({"token":token,"machine":machine})).into_response()
+}
+
+/// The machine a device login is for, when its certificate holds and its key signed the
+/// `bhai-rc-v2` challenge as 64 bytes `r || s`. The certificate names the machine's key,
+/// whose hash is the machine id, so the relay needs no list of devices; whether the
+/// device is still paired is the machine's to say, at every handshake.
+fn verified_device(auth: &Auth, certificate: &crate::e2e::Certificate) -> Option<String> {
+    let origin = auth.origin.as_deref()?;
+    let key = certificate.verify()?;
+    let public = B64.decode(&auth.public_key).ok()?;
+    let signature = B64.decode(&auth.signature).ok()?;
+    let message = challenge_v2(origin, &auth.role, &auth.nonce);
+    (public == key && crate::e2e::verify(&key, message.as_bytes(), &signature))
+        .then(|| certificate.machine.clone())
 }
 
 fn verified(auth: &Auth) -> Option<String> {
@@ -756,6 +800,20 @@ fn verified(auth: &Auth) -> Option<String> {
                 .is_ok()
         });
     valid.then(|| format!("{:x}", Sha256::digest(&public)))
+}
+
+/// A controller's grant, or the refusal: a device's grant is good only end to end.
+fn controller(hub: &Hub, headers: &HeaderMap) -> Result<Grant, Refused> {
+    if let Some(grant) = authorized(hub, headers, "controller") {
+        return Ok(grant);
+    }
+    if authorized(hub, headers, "device").is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "a paired device speaks end to end only: POST /api/e2e",
+        ));
+    }
+    Err((StatusCode::UNAUTHORIZED, "authenticate again"))
 }
 
 fn authorized(hub: &Hub, headers: &HeaderMap, role: &str) -> Option<Grant> {
@@ -821,8 +879,9 @@ fn daemon_of(hub: &Hub, machine: &str) -> Result<Arc<Daemon>, Refused> {
 /// The machine's sessions: each one's own link, and what its daemon lists, the session's
 /// link winning where both have one.
 async fn list(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
-    let Some(grant) = authorized(&hub, &headers, "controller") else {
-        return failure(StatusCode::UNAUTHORIZED, "authenticate again");
+    let grant = match controller(&hub, &headers) {
+        Ok(grant) => grant,
+        Err(why) => return refused(why),
     };
     let mut rows: std::collections::BTreeMap<String, Value> = lock(&hub.sessions)
         .iter()
@@ -902,8 +961,9 @@ async fn list(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
 
 /// `POST /api/sessions`: start a session on the machine, through its daemon.
 async fn create(State(hub): State<Arc<Hub>>, request: axum::extract::Request) -> Response {
-    let Some(grant) = authorized(&hub, request.headers(), "controller") else {
-        return failure(StatusCode::UNAUTHORIZED, "authenticate again");
+    let grant = match controller(&hub, request.headers()) {
+        Ok(grant) => grant,
+        Err(why) => return refused(why),
     };
     let id = match request_id(request.headers(), true) {
         Ok(id) => id,
@@ -936,8 +996,9 @@ async fn create(State(hub): State<Arc<Hub>>, request: axum::extract::Request) ->
 
 /// `GET /api/folders`: where the daemon may start sessions.
 async fn folders(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
-    let Some(grant) = authorized(&hub, &headers, "controller") else {
-        return failure(StatusCode::UNAUTHORIZED, "authenticate again");
+    let grant = match controller(&hub, &headers) {
+        Ok(grant) => grant,
+        Err(why) => return refused(why),
     };
     let daemon = match daemon_of(&hub, &grant.machine) {
         Ok(daemon) => daemon,
@@ -957,8 +1018,9 @@ async fn folders(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
 /// `GET /api/saved?folder=...`: the daemon's saved sessions of one folder under its
 /// roots.
 async fn saved(State(hub): State<Arc<Hub>>, request: axum::extract::Request) -> Response {
-    let Some(grant) = authorized(&hub, request.headers(), "controller") else {
-        return failure(StatusCode::UNAUTHORIZED, "authenticate again");
+    let grant = match controller(&hub, request.headers()) {
+        Ok(grant) => grant,
+        Err(why) => return refused(why),
     };
     let Some(folder) = url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
         .find(|(key, _)| key == "folder")
@@ -1062,6 +1124,38 @@ async fn paired(
         "application/json",
     );
     match daemon.link.ask(request, Duration::from_secs(30)).await {
+        Ok(reply) => relayed(reply),
+        Err(why) => refused(why),
+    }
+}
+
+/// `POST /api/e2e`: a paired device's frame for its machine, carried as it is. The
+/// relay reads nothing in it; the grant says which machine, and the machine decides
+/// whether the device may.
+async fn e2e(State(hub): State<Arc<Hub>>, request: axum::extract::Request) -> Response {
+    let Some(grant) = authorized(&hub, request.headers(), "device") else {
+        return failure(StatusCode::UNAUTHORIZED, "authenticate again");
+    };
+    let _permit = match permit(&hub, &grant.machine) {
+        Ok(permit) => permit,
+        Err(why) => return refused(why),
+    };
+    // And a share for the device, so one phone cannot hold all of its machine's.
+    let device = format!("device {}", grant.device.as_deref().unwrap_or_default());
+    let _share = match permit_up_to(&hub, &device, REQUESTS_PER_DEVICE) {
+        Ok(permit) => permit,
+        Err(why) => return refused(why),
+    };
+    let daemon = match daemon_of(&hub, &grant.machine) {
+        Ok(daemon) => daemon,
+        Err(why) => return refused(why),
+    };
+    let bytes = match body(request.into_body(), LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(why) => return refused(why),
+    };
+    let request = wire(None, "POST", "/e2e".into(), &bytes, "application/json");
+    match daemon.link.ask(request, START_WAIT).await {
         Ok(reply) => relayed(reply),
         Err(why) => refused(why),
     }
@@ -1287,8 +1381,9 @@ async fn proxy(
     RoutePath((session, path)): RoutePath<(String, String)>,
     request: axum::extract::Request,
 ) -> Response {
-    let Some(grant) = authorized(&hub, request.headers(), "controller") else {
-        return failure(StatusCode::UNAUTHORIZED, "authenticate again");
+    let grant = match controller(&hub, request.headers()) {
+        Ok(grant) => grant,
+        Err(why) => return refused(why),
     };
     let _permit = match permit(&hub, &grant.machine) {
         Ok(permit) => permit,
@@ -1663,6 +1758,50 @@ pub async fn login(
         }
         result => result,
     }
+}
+
+/// Log in to the relay as a paired device: sign its `bhai-rc-v2` challenge with the
+/// device key and show the machine's certificate. Answers a grant for `/api/e2e`.
+pub async fn login_device(
+    client: &reqwest::Client,
+    relay: &str,
+    key: &crate::e2e::SigningKey,
+    certificate: &crate::e2e::Certificate,
+) -> Result<String> {
+    let nonce: Value = client
+        .get(format!("{relay}/api/challenge"))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let nonce = nonce["nonce"]
+        .as_str()
+        .context("relay returned no challenge")?
+        .to_string();
+    let signature = key.sign(challenge_v2(relay, "device", &nonce).as_bytes())?;
+    let auth = Auth {
+        nonce,
+        role: "device".into(),
+        origin: Some(relay.to_string()),
+        public_key: B64.encode(key.public()),
+        signature: B64.encode(signature),
+        certificate: Some(certificate.clone()),
+    };
+    let grant: Value = client
+        .post(format!("{relay}/api/auth"))
+        .json(&auth)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(grant["token"]
+        .as_str()
+        .context("relay returned no authorization")?
+        .to_string())
 }
 
 async fn login_as(
@@ -2604,6 +2743,185 @@ mod tests {
             panic!("no daemon WebSocket");
         };
         connection.ws
+    }
+
+    #[tokio::test]
+    async fn a_device_logs_in_only_as_a_device_and_reaches_only_its_machine_end_to_end() {
+        let listener = server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = Arc::new(Hub::default());
+        let served = Arc::clone(&hub);
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router(served).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let machine = identity();
+        let device = crate::e2e::SigningKey::generate().unwrap();
+        let certificate = crate::e2e::Certificate::issue(
+            &machine.signing_key().unwrap(),
+            &device.public(),
+            "phone",
+            crate::e2e::now(),
+        )
+        .unwrap();
+        let token = login_device(&client, &base, &device, &certificate)
+            .await
+            .unwrap();
+        let grant = lock(&hub.grants).get(&token).cloned().unwrap();
+        assert_eq!(
+            (grant.role.as_str(), grant.machine.as_str()),
+            ("device", machine.id().as_str())
+        );
+        assert_eq!(grant.device.as_deref(), Some(certificate.device.as_str()));
+
+        // Never a plain controller, never the machine's links (B6).
+        let get = |path: &str| client.get(format!("{base}{path}")).bearer_auth(&token);
+        assert_eq!(get("/api/sessions").send().await.unwrap().status(), 403);
+        assert_eq!(get("/api/folders").send().await.unwrap().status(), 403);
+        assert_eq!(
+            get("/api/sessions/abc-1/state")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        for path in ["/daemon", "/connect?session=abc-1"] {
+            let (ws_key, _) = crate::websocket::key();
+            let status = get(path)
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", ws_key)
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, 401, "{path}");
+        }
+
+        // Logins that are refused: a certificate on another role, a device without its
+        // certificate or without the origin, another key's certificate, a forged one.
+        let here = Extension(Client(IpAddr::from([127, 0, 0, 1])));
+        let reached = || Extension(Reached(Some(base.clone())));
+        let attempt = |role: &str,
+                       origin: Option<&str>,
+                       key: &crate::e2e::SigningKey,
+                       certificate: Option<crate::e2e::Certificate>| {
+            let nonce = server::mint();
+            lock(&hub.nonces).insert(nonce.clone(), (Instant::now() + NONCE_TTL, here.0.0));
+            let message = match origin {
+                Some(origin) => challenge_v2(origin, role, &nonce),
+                None => challenge(role, &nonce),
+            };
+            Auth {
+                nonce,
+                role: role.into(),
+                origin: origin.map(str::to_string),
+                public_key: B64.encode(key.public()),
+                signature: B64.encode(key.sign(message.as_bytes()).unwrap()),
+                certificate,
+            }
+        };
+        let other = crate::e2e::SigningKey::generate().unwrap();
+        let mut forged =
+            crate::e2e::Certificate::issue(&other, &device.public(), "phone", 1).unwrap();
+        forged.machine = certificate.machine.clone();
+        forged.machine_key = certificate.machine_key.clone();
+        for auth in [
+            attempt("laptop", Some(&base), &device, Some(certificate.clone())),
+            attempt(
+                "controller",
+                Some(&base),
+                &device,
+                Some(certificate.clone()),
+            ),
+            attempt("device", Some(&base), &device, None),
+            attempt("device", None, &device, Some(certificate.clone())),
+            attempt("device", Some(&base), &other, Some(certificate.clone())),
+            attempt("device", Some(&base), &device, Some(forged)),
+        ] {
+            let response = authenticate(State(Arc::clone(&hub)), here, reached(), Json(auth)).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let fine = attempt("device", Some(&base), &device, Some(certificate.clone()));
+        let response = authenticate(State(Arc::clone(&hub)), here, reached(), Json(fine)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // The frame reaches the machine's daemon as it was sent, and its answer comes
+        // back as it was given; a controller cannot use the route.
+        let e2e = |token: &str, body: &'static [u8]| {
+            client
+                .post(format!("{base}/api/e2e"))
+                .bearer_auth(token)
+                .body(body)
+        };
+        assert_eq!(e2e(&token, b"{}").send().await.unwrap().status(), 503);
+        let mut socket = daemon_socket(&client, &base, &machine).await;
+        socket
+            .send(ClientMessage::Text(
+                json!({"hello": hello("m")}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let daemon = tokio::spawn(async move {
+            let mut reached = Vec::new();
+            while let Some(Ok(frame)) = socket.next().await {
+                let ClientMessage::Text(text) = frame else {
+                    continue;
+                };
+                let request: WireRequest = serde_json::from_str(&text).unwrap();
+                reached.push((
+                    request.method.clone(),
+                    request.path.clone(),
+                    B64.decode(&request.body).unwrap(),
+                ));
+                let reply = WireReply {
+                    id: request.id,
+                    status: 200,
+                    body: B64.encode(b"{\"type\":\"frame\",\"opaque\":true}"),
+                    content_type: "application/json".into(),
+                };
+                let text = serde_json::to_string(&reply).unwrap();
+                if socket.send(ClientMessage::Text(text.into())).await.is_err()
+                    || reached.len() == 1
+                {
+                    return reached;
+                }
+            }
+            reached
+        });
+        let answered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = e2e(&token, b"{\"type\":\"frame\",\"x\":1}")
+                    .send()
+                    .await
+                    .unwrap();
+                if response.status() == 200 {
+                    return response.bytes().await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(&answered[..], b"{\"type\":\"frame\",\"opaque\":true}");
+        let reached = daemon.await.unwrap();
+        assert_eq!(
+            reached,
+            [(
+                "POST".to_string(),
+                "/e2e".to_string(),
+                b"{\"type\":\"frame\",\"x\":1}".to_vec()
+            )]
+        );
+        let controller = login(&client, &base, &machine, "controller").await;
+        assert_eq!(e2e(&controller, b"{}").send().await.unwrap().status(), 401);
+        task.abort();
     }
 
     #[tokio::test]
