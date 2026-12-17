@@ -1,46 +1,72 @@
 # remote control
 
-how a phone reaches bhai sessions on a laptop, what each part can see and do today, and what is planned. the setup itself is in the README under "relay remote control".
+how a phone reaches bhai sessions on a laptop, what each part can see and do, and the exact wire format a phone app implements. the setup itself is in the README under "relay remote control".
 
 ## the parts
 
-- **the machine key**, `~/.bhai/control-key.pem`: one ECDSA P-256 key per user per machine, mode 600. the relay knows a machine only by this key's public half; whoever holds the private half is that machine to the relay, and so is any phone it was paired to.
-- **the relay**, `bhai relay`, behind an HTTPS proxy: the meeting point. machines dial out to it over WebSocket, phones call its `/api` routes, and it carries requests between them. it never needs model credentials or the private key.
-- **the machine daemon**, `bhai daemon`: one per user, started at login or by the first `--rc`. it holds one link to the relay, lists every live session on the machine, starts new ones in allowed folders, stops them, and forwards each session's control routes.
-- **a session's own link**: a `--rc` session links to the relay itself only when no daemon carries it there, for relays and machines without a daemon. a session on the same relay as a linked daemon leaves it to the daemon.
+- **the machine key**, `~/.bhai/control-key.pem`: one ECDSA P-256 key per user per machine, mode 600. the relay knows a machine only by this key's public half (the machine id is its SHA-256). it signs the machine's relay logins, pairing answers, device certificates and handshakes, and it never leaves the machine on the paired-device path.
+- **a device key**: each phone makes its own P-256 signing key (the iOS app keeps it in the Secure Enclave) and is paired with a machine by a yes typed on that machine. the machine lists its devices in `~/.bhai/devices.json`, mode 600.
+- **the relay**, `bhai relay`, behind an HTTPS proxy: the meeting point. machines dial out to it over WebSocket, phones call its `/api` routes, and it carries requests between them. it never needs model credentials or a private key.
+- **the machine daemon**, `bhai daemon`: one per user, started at login or by the first `--rc` or `bhai pair`. it holds one link to the relay, lists every live session on the machine, starts new ones in allowed folders, stops them, forwards each session's control routes, answers pairing, and opens the end-to-end channels.
+- **a session's own link**: a `--rc` session links to the relay itself only when no daemon carries it there. it carries only the legacy machine-key path, never a paired device.
+
+## pairing a phone
+
+run `bhai pair` on the machine. it prints a QR and a `bhai://pair?...` link with the relay the daemon is linked to, the machine id, the machine's public key and its name. none of that is secret. the phone scans it, makes its key, and sends a pairing request through the relay. the machine answers with a fresh nonce of its own, and both screens show the same six digits, hashed from both public keys and both nonces. `bhai pair` prints the phone's name, its device id and the code, and asks `y/N`. answer `y` only when the codes match: a relay that put its own key in the middle would show a different code. on yes the machine records the device and hands the phone a certificate, the machine key's signature over the device's key, id and pairing time.
+
+pairing is open only while `bhai pair` runs; a request otherwise gets `pairing_closed`. requests expire after 5 minutes, at most 4 wait at once and 20 are taken per run, and the relay allows 20 pairing calls a minute from one address.
+
+`bhai devices` lists the paired devices; `bhai devices revoke <id or name>` revokes one. the machine reads the list at every handshake and on every frame, so a revoked phone is refused from its next request, on channels it already has open too.
 
 ## logging in
 
-the relay hands out a single-use nonce (`GET /api/challenge`, 60s), and the caller signs `bhai-rc-v1`, its role and the nonce with the key (`POST /api/auth`). the relay checks the signature as ECDSA P-256 with SHA-256 only and grants a token for that role, scoped to the key's machine: `laptop` for the machine's links, `controller` for a phone. a laptop token is spent by the link it opens. grants expire, and are capped per address and per machine, as are challenges, links and requests in flight.
+the relay hands out a single-use nonce (`GET /api/challenge`, 60s), and the caller signs it with its role and the relay's origin (`POST /api/auth`). the relay checks the origin against the one it was reached at, so a login signed for one relay is no good at another. roles:
 
-## what the relay sees today
+- `laptop`, the machine's links: signed with the machine key. a laptop token is spent by the link it opens.
+- `device`, a paired phone: signed with the device key, with its certificate. the relay checks the certificate against the machine key named in it, whose hash is the machine id, so it scopes the grant to that machine and rate-limits it without keeping any list of devices. a device grant opens `POST /api/e2e` and nothing else: it is refused (403) on the plain controller routes and (401) on the machine's link routes, and a certificate on any other role is refused, so a phone's key can never stand in for its machine.
+- `controller`, the legacy phone: signed with the machine key copied from the old QR. see "the legacy path".
 
-everything. TLS ends at the relay's proxy, and the relay reads every request and reply in the clear: prompts, transcripts, tool output, files moved with `/file` and `/upload`, session titles, project paths, the machine's hostname and name, and the folders under `[remote] roots`. it keeps none of it on disk and holds no session inventory beyond the live links, but a relay operator, or anyone who takes over the relay, can read all of it as it passes and can send requests of their own down a machine's link as if a phone had. it also serves the web page that holds the phone's copy of the key, so a changed relay can take that key.
+grants expire after 12 hours, and are capped per address and per machine, as are challenges, links and requests in flight.
 
-so today the relay must be one you trust as much as the machine. run your own.
+## what the relay sees
 
-## what a key holder can do
+on the paired-device path: which machine, which device (its certificate travels in the clear at login and in each hello: device id, name, public keys and pairing time), how large each request and reply is, and when. not the routes, not prompts, transcripts, tool output, files, titles, project paths or folders. every request is sealed on the phone and opened on the machine, under keys agreed through the relay that the relay cannot work out, and a relay that changes, replays or invents a frame is refused. it can still drop or delay traffic. during pairing it sees the phone's name and public key and both nonces, which is fine: the code binds the phone to the request the machine shows, and it is not a secret.
 
-a phone grant is full control of the machine's remote-control surface:
+on the legacy path: everything. TLS ends at the relay's proxy, and the relay reads every request and reply in the clear, and can act as the phone, because the phone holds the machine key and the relay serves the page that holds it in a browser.
 
-- list every live session, read its state, snapshot and transcript index, and follow it;
-- send prompts and steers, answer approvals, interrupt, retry, set goals and schedules, change model and effort, switch between `ask` and `auto`, run a shell command in the project, read files in the project and write ordinary ones;
+## what a paired phone can do
+
+full control of the machine's remote-control surface, the same on either path:
+
+- list every live session, read its state, snapshot and transcript index, and follow it by polling;
+- send prompts and steers, answer approvals (each pending one carries a `risk` of low, medium or high with a reason), interrupt, retry, set goals and schedules, change model and effort, switch between `ask` and `auto`, run a shell command in the project, read files in the project and write ordinary ones;
 - start a session in a folder under `[remote] roots`, optionally resuming a saved one of that folder and in `ask` or `auto`, and stop any session.
 
-and what it cannot, whoever holds the key, enforced on the machine rather than the relay:
+and what it cannot, enforced on the machine rather than the relay:
 
 - start anything outside `[remote] roots`, or anywhere with no roots configured;
-- switch a session to `bypass`, `/trust` a project or add `/allow` rules, by route or as a typed command (403). each of these makes later tool calls run without anyone being asked;
+- switch a session to `bypass`, `/trust` a project, add `/allow` rules, or approve with a remembered prefix rule, by route or as a typed command (403). each of these makes later tool calls run without anyone being asked;
 - upload a file that tools run or read as commands on their own: build and package files (`Makefile`, `build.rs`, `Cargo.toml`, `package.json`, `pyproject.toml` and the like), `.envrc` and `.env`, git and CI config, editor task config, and the agent's own instructions and config (`AGENTS.md`, `CLAUDE.md`, `.bhai`, `.claude`);
 - get past the permission rules and protected paths, which apply to remote work as they do to the terminal.
 
-the machine marks every request it carries from the relay (`x-bhai-remote`), and the session checks that mark; a terminal or a local client never sends it. a shell command from the phone is still a shell command: these limits stop remote control from silently widening what runs without approval, they do not sandbox a key holder.
+the machine marks every request it carries from the relay (`x-bhai-remote`), and the session checks that mark; a terminal or a local client never sends it. requests inside frames go through the very function the daemon answers plain requests with, so the mark, the limits and request-id deduplication are the same on both paths. a shell command from the phone is still a shell command: these limits stop remote control from silently widening what runs without approval, they do not sandbox the phone.
 
-to cut off every copy of a key, stop the machine's remote sessions and its daemon, move `~/.bhai/control-key.pem` aside, start again so a new key is made, and pair again. a rotated key takes effect on each link's next reconnect. forgetting the key in one browser does not revoke the others.
+## the legacy path
+
+phones paired before device keys hold the machine key, from the QR `--rc` and `/rc` show. they still work, behind `[remote] legacy_controller` in the global config, `true` by default so the installed app keeps working. it is meant to be turned off once every phone is paired with `bhai pair`:
+
+```toml
+[remote]
+legacy_controller = false
+```
+
+off, the daemon refuses every plain request (403, naming `bhai pair`), a session's own link stays down, and the TUI stops showing the QR with the machine key. the relay still grants such logins; the machine refuses what they ask. the config is read per request, so no restart is needed. these logins may still sign the older challenge without the origin (`bhai-rc-v1`); device logins never can.
+
+to cut off every copy of the machine key, stop the machine's remote sessions and its daemon, move `~/.bhai/control-key.pem` aside, start again so a new key is made, and pair again. that also voids every device certificate, since they are signatures by the old key.
 
 ## the daemon
 
-`bhai daemon run` takes `~/.bhai/daemon.lock`, listens on loopback behind a token written with its port to `~/.bhai/daemon.json` (mode 600), and records there which relay its link is up to, which is how a `--rc` session knows to leave remote control to it. it reads the config and the key again on every reconnect, backs off up to a minute when the relay is away, and when another daemon with the same key takes the link it logs that loudly and waits 30s, doubling to 15 minutes, before taking it back. sessions it starts run on a terminal host with nothing attached, as `/minimise` leaves one, get the `PATH` the user's shell sets up, and keep running when the daemon stops; `bhai attach ID` takes one over.
+`bhai daemon run` takes `~/.bhai/daemon.lock`, listens on loopback behind a token written with its port to `~/.bhai/daemon.json` (mode 600), and records there which relay its link is up to, which is how a `--rc` session knows to leave remote control to it and how `bhai pair` knows which relay to put in the link. it reads the config and the key again on every reconnect, backs off up to a minute when the relay is away, and when another daemon with the same key takes the link it logs that loudly and waits 30s, doubling to 15 minutes, before taking it back. sessions it starts run on a terminal host with nothing attached, as `/minimise` leaves one, get the `PATH` the user's shell sets up, and keep running when the daemon stops; `bhai attach ID` takes one over. its end-to-end channels live in memory: when it restarts, phones say hello again.
 
 ## folder roots
 
@@ -51,13 +77,219 @@ roots = ["~/workspace"]
 
 only the global config sets them; a project's `[remote]` is ignored. a requested folder is resolved with `~` and a trailing slash allowed, and refused for `..`, a path outside every root, a symlink that leads out, or something that is not a directory. saved sessions are listed and resumed only for folders that pass the same check.
 
-## planned: end-to-end
+## not yet
 
-the relay is meant to become a blind forwarder that a phone and a machine need not trust. not built yet:
+- **following a session live.** the session `events` stream is not carried through the relay on either path. a phone polls `GET .../state` (its `seq` says whether anything changed) and `GET .../transcript/index?since=<turn>`, about once a second while a session is open.
+- **end to end through a session's own link.** only the daemon link carries frames; a machine without a daemon is reachable only on the legacy path.
+- **hiding the certificate from the relay.** the device's name and keys travel in the clear at login and in the hello.
+- **push.** no notifications reach a phone yet.
 
-- **device keys.** each phone makes its own key and is paired to a machine by an explicit approval on that machine, instead of sharing the machine key. the machine keeps the list of devices, so one can be revoked alone.
-- **signed requests.** every request carries the device's signature over its method, route, body, request id and a counter or timestamp; the machine verifies it and refuses replays, so a relay cannot forge or replay an action, only drop it.
-- **encryption.** phone and machine agree on session keys through the relay and encrypt bodies end to end; the relay sees which machine and roughly how much, not what.
-- **a page the relay cannot change.** the phone side moves into an app (or a pinned page), so a changed relay cannot take the key from the browser.
+## wire spec
 
-until those land, the limits above are what stand between a key holder and the machine, and the relay operator counts as one.
+everything a phone needs to pair and talk end to end, byte for byte. `tests/vectors/e2e.json` has a worked example of every step with fixed keys, nonces, times and counters, and `swift tests/vectors/check.swift tests/vectors/e2e.json` recomputes all of it with CryptoKit.
+
+### encodings
+
+- **b64**: base64url without padding (RFC 4648 section 5). every binary value in JSON is b64.
+- **public key**: an uncompressed P-256 point, 65 bytes `0x04 || X || Y`. CryptoKit: `x963Representation`.
+- **signature**: ECDSA P-256 over SHA-256 of the message, 64 bytes `r || s`. CryptoKit: `signature(for: message).rawRepresentation` (it hashes the message itself), checked with `isValidSignature(_:for:)`.
+- **machine id**: lowercase hex of SHA-256 of the machine's public key, 64 characters.
+- **device id**: lowercase hex of the first 16 bytes of SHA-256 of the device's public key, 32 characters.
+- **fields(a, b, ...)**: each field as a 4-byte big-endian length, then its bytes, concatenated. every signed or hashed message below is built this way. strings are their UTF-8 bytes, labels are ASCII, and a number is its own 8-byte big-endian field, written `u64be(n)`.
+- **origin**: the relay as `scheme://host[:port]`, lowercase, no trailing slash, exactly as in the pair link, for example `https://bhai.zemse.in`.
+- **times** are Unix seconds.
+
+### the pair link
+
+```
+bhai://pair?v=2&relay=<origin>&machine=<machine id>&key=<b64 machine public key>&name=<machine name>
+```
+
+`relay` and `name` are form-urlencoded (a space is `+`). check that SHA-256 of `key` is `machine` before using it. the phone keeps `relay`, `machine` and `key`: they are all it needs to trust about the machine.
+
+### pairing
+
+`POST <origin>/api/pair/<machine id>`, no authorization, a JSON body of at most 4096 bytes:
+
+```json
+{"v": 1, "key": "<b64 device public key>", "name": "<1 to 64 characters, no control characters>", "nonce": "<b64, 32 random bytes>", "signature": "<b64>"}
+```
+
+no other fields are accepted. `signature` is the device key's over
+
+```
+fields("bhai-pair-request-v1", origin, machine id, device public key, name, phone nonce)
+```
+
+200 answers
+
+```json
+{"pairing": "<uuid>", "nonce": "<b64, the machine's 32 bytes>", "signature": "<b64>", "expires": <unix seconds>}
+```
+
+where `signature` is the machine key's over
+
+```
+fields("bhai-pair-offer-v1", origin, machine id, device public key, phone nonce, machine nonce, pairing id)
+```
+
+verify it with the key from the pair link; if it fails, stop, since someone else answered. the code is
+
+```
+d = SHA-256(fields("bhai-pair-code-v1", machine public key, device public key, phone nonce, machine nonce))
+code = (d[0..4] as a big-endian u32) mod 1000000, as 6 digits with leading zeros
+```
+
+show it, then poll `GET <origin>/api/pair/<machine id>/<pairing id>`, which waits up to 20s for the answer:
+
+| status | body |
+|---|---|
+| 202 | `{"status": "waiting"}`: ask again |
+| 200 | `{"status": "approved", "certificate": {...}}` |
+| 403 | `{"status": "refused"}` |
+| 404 | `{"error": ..., "code": "unknown_pairing"}`: expired or unknown |
+
+the pairing request is refused by the machine with `{"error", "code"}`: 400 `bad_request`, 401 `bad_signature`, 409 `pairing_closed` (no `bhai pair` running), 429 `busy`, 503 `not_linked`; and by the relay with `{"error"}` only: 400 (a malformed machine or pairing id), 429 (too many pairing calls from this address), 503 (the machine's daemon is offline) and 504.
+
+### the certificate
+
+```json
+{"v": 1, "machine": "<machine id>", "machine_key": "<b64>", "device": "<device id>", "key": "<b64 device public key>", "name": "<name>", "created": <unix seconds>, "signature": "<b64>"}
+```
+
+no other fields are accepted. `signature` is the machine key's over
+
+```
+fields("bhai-device-cert-v1", machine id, device id, device public key, u64be(created))
+```
+
+`name` is not signed. check that `machine_key` is the pair link's key and the signature verifies, then keep the certificate as it is: it is sent, unchanged, at every login and hello.
+
+### device login
+
+1. `GET <origin>/api/challenge` answers `{"nonce": "<string>"}`, good once, for 60s.
+2. `POST <origin>/api/auth`, at most 4096 bytes:
+
+```json
+{"nonce": "<nonce>", "role": "device", "origin": "<origin>", "public_key": "<b64 device public key>", "signature": "<b64>", "certificate": {...}}
+```
+
+`signature` is the device key's over the UTF-8 bytes of `"bhai-rc-v2\n" + origin + "\n" + "device" + "\n" + nonce`, where `\n` is the one byte 0x0a. 200 answers `{"token": "<string>", "machine": "<machine id>"}`; send `Authorization: Bearer <token>` on `/api/e2e`. the token lasts 12 hours; a 401 from the relay means log in again. a login is refused 401 for an unknown or reused nonce, an origin other than the relay's, a missing or invalid certificate, or a `public_key` other than the certified one.
+
+### the handshake
+
+every e2e message is `POST <origin>/api/e2e` with the bearer token, `Content-Type: application/json`, and a JSON envelope of at most 16 MiB. the relay passes the body and the answer through unread.
+
+the phone makes a fresh P-256 key-agreement key (CryptoKit: `P256.KeyAgreement.PrivateKey()`; a software key is fine) and sends
+
+```json
+{"type": "hello", "v": 1, "certificate": {...}, "ephemeral": "<b64 its public key>", "time": <now>, "signature": "<b64>"}
+```
+
+with `signature` the device key's over
+
+```
+H = fields("bhai-e2e-hello-v1", origin, machine id, device id, phone ephemeral public key, u64be(time))
+```
+
+200 answers
+
+```json
+{"type": "accept", "v": 1, "channel": "<b64, 16 bytes>", "ephemeral": "<b64 the machine's public key>", "time": <the machine's now>, "signature": "<b64>"}
+```
+
+with `signature` the machine key's over
+
+```
+A = fields("bhai-e2e-accept-v1", origin, machine id, device id, phone ephemeral public key, machine ephemeral public key, channel, u64be(machine time))
+```
+
+verify it with the machine key; if it fails, drop the channel. the machine refuses a hello whose time is more than 300s from its clock, or one it has seen before.
+
+### keys
+
+```
+shared = ECDH(phone ephemeral private key, machine ephemeral public key), the 32-byte X coordinate
+salt = SHA-256(H || A), the two signed messages above, one after the other
+phone-to-machine key = HKDF-SHA256(ikm: shared, salt: salt, info: "bhai-e2e-v1 phone to machine", 32 bytes)
+machine-to-phone key = HKDF-SHA256(ikm: shared, salt: salt, info: "bhai-e2e-v1 machine to phone", 32 bytes)
+```
+
+CryptoKit: `sharedSecretFromKeyAgreement(with:)`, then `hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: info, outputByteCount: 32)` once for each key. throw the ephemeral private key away once both are derived.
+
+### frames
+
+a request:
+
+```json
+{"type": "frame", "v": 1, "channel": "<b64 channel id>", "counter": <n>, "ciphertext": "<b64>"}
+```
+
+`ciphertext` is AES-256-GCM under the phone-to-machine key, with its 16-byte tag after it:
+
+```
+nonce = 4 zero bytes, then u64be(counter): 12 bytes
+aad = fields("bhai-e2e-frame-v1", channel, "phone", u64be(counter))
+ciphertext = AES-GCM-seal(key, nonce, aad, plaintext), then the tag
+```
+
+CryptoKit: `AES.GCM.seal(plaintext, using: key, nonce: AES.GCM.Nonce(data: nonce), authenticating: aad)`, then `sealedBox.ciphertext + sealedBox.tag` (not `combined`, which puts the nonce in front).
+
+`counter` starts at 1 on each channel and goes up by one for each request. the machine takes each counter once, and refuses one that is 64 or more below the highest it has taken (409 `replay`), so requests may be in flight together and arrive in any order (the relay allows 8 in flight per device).
+
+200 answers a frame of the same shape, for the same channel and the same counter, sealed under the machine-to-phone key with `"machine"` in the AAD. check both before opening it.
+
+### requests inside frames
+
+the plaintext of a request:
+
+```json
+{"id": "<uuid>", "method": "GET or POST", "path": "<daemon route>", "body": "<b64, empty for none>", "content_type": "application/json"}
+```
+
+and of its reply:
+
+```json
+{"id": "<the request's id>", "status": <http status>, "body": "<b64>", "content_type": "<type>"}
+```
+
+`id` works as the plain path's `x-bhai-request-id`: a POST sent again with the same id and the same request gets the first answer (with a different request, 409), so retry a start or a prompt under the same id, in a new frame with a new counter. `POST /sessions/new` starts once per id.
+
+the routes are the daemon's, which are the relay's `/api` routes without the prefix:
+
+| route | what it is |
+|---|---|
+| `GET /info` | the machine's `{"hostname", "name", "version"}` |
+| `GET /sessions` | as `GET /api/sessions`, the daemon's list only: `{"sessions": [{"id", "title", "project", "working", "attached"}]}` |
+| `POST /sessions/new` | as `POST /api/sessions`: body `{"folder", "prompt"?, "model"?, "effort"?, "mode"?, "resume"?}`, answers `{"id", "prompt_error"?}` |
+| `POST /sessions/<id>/stop` | as `POST /api/sessions/<id>/stop`: `{"stopped": true}` |
+| `GET` or `POST /sessions/<id>/<route>[?query]` | as `/api/sessions/<id>/<route>`: the same session routes (`state`, `snapshot`, `transcript/index`, `transcript/item`, `prompt`, `approve`, `upload` and the rest) |
+| `GET /folders` | as `GET /api/folders` |
+| `GET /saved?folder=<urlencoded>` | as `GET /api/saved?folder=` |
+
+anything else is a sealed 400. the pending approval in `state` carries `"risk": {"level": "low" | "medium" | "high", "reason": "..."}`. a reply is sealed into a relay message after two more base64 layers, so a reply over 12 MiB of plaintext comes back as a sealed 413, and an upload body should stay under about 9 MiB.
+
+### errors
+
+refusals outside a channel come in the clear, as the HTTP status and `{"error": "<message>", "code": "<code>"}`:
+
+| status | code | meaning, and what to do |
+|---|---|---|
+| 400 | `bad_request` | a malformed envelope or field |
+| 400 | `bad_frame` | the frame did not decrypt; its counter is not used up |
+| 401 | `bad_signature` | a hello or certificate signature failed |
+| 401 | `wrong_machine` | the certificate is for another machine |
+| 401 | `stale` | the hello's time is more than 300s off: fix the clock |
+| 403 | `unknown_device` | not paired with this machine: pair again |
+| 403 | `revoked` | revoked on the machine: stop, and pair again only if the user wants |
+| 404 | `unknown_channel` | the channel lapsed (30 minutes idle, 12 hours old, more than 8 for this device, or the daemon restarted): say hello again, then resend under the new channel |
+| 409 | `replay` | that counter, or that hello, was already taken |
+| 429 | `busy` | too many at once: wait |
+| 503 | `not_linked` | the machine is between relay links: retry |
+| 500 | `machine_key` | the machine cannot read its key |
+
+the relay's own refusals have `{"error"}` and no code: 401 (log in again), 409 (too many requests waiting on the machine), 413 (over 16 MiB), 429 (busy), 503 (the machine's daemon is offline), 504 (no answer in 90s: check state before retrying).
+
+### test vectors
+
+`tests/vectors/e2e.json`: the machine and device keys as private scalars, their public keys and ids, a pair link, the pairing nonces, messages, signatures and code, a certificate's message and JSON, a device login string and signature, the handshake's ephemeral scalars and public keys, channel, hello and accept messages and signatures, the ECDH secret, the salt and both keys, and one frame each way with its nonce, AAD, plaintext, sealed bytes and envelope. byte strings are hex. ECDSA signatures are randomised, so check that each stored signature verifies over its message, and that yours verify, rather than comparing bytes; everything else must match exactly. `cargo test e2e::tests::test_vectors` checks the file against the Rust implementation, and `BHAI_WRITE_VECTORS=1` rewrites it.
