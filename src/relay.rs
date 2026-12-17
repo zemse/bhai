@@ -290,7 +290,24 @@ fn client(peer: Option<std::net::SocketAddr>, headers: &HeaderMap) -> IpAddr {
 struct Daemon {
     link: Arc<Link>,
     hello: Hello,
+    /// Where it logged in from.
+    address: IpAddr,
 }
+
+/// The close code a link gets when a newer one for the same machine takes its place.
+pub(crate) const REPLACED: u16 = 4001;
+
+/// A daemon link closed because another daemon of the same machine linked after it.
+#[derive(Debug)]
+pub(crate) struct Replaced(pub String);
+
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "replaced by another daemon for this machine: {}", self.0)
+    }
+}
+
+impl std::error::Error for Replaced {}
 
 /// The first frame a daemon sends on its link.
 #[derive(Clone, Serialize, Deserialize)]
@@ -343,6 +360,8 @@ struct Link {
     pending: Mutex<HashMap<String, oneshot::Sender<WireReply>>>,
     /// Told when a newer link for the same key takes this one's place.
     closed: tokio::sync::Notify,
+    /// Why it was closed, sent to the far end in the close frame.
+    replaced: Mutex<Option<String>>,
 }
 
 impl Link {
@@ -354,6 +373,7 @@ impl Link {
             sender,
             pending: Mutex::new(HashMap::new()),
             closed: tokio::sync::Notify::new(),
+            replaced: Mutex::new(None),
         }
     }
 
@@ -946,8 +966,18 @@ async fn daemon_connected(hub: Arc<Hub>, grant: Grant, mut socket: WebSocket) {
         let daemon = Arc::new(Daemon {
             link: Arc::clone(&link),
             hello,
+            address: grant.address,
         });
+        let (host, address) = (daemon.hello.hostname.clone(), daemon.address);
         if let Some(old) = daemons.insert(grant.machine.clone(), daemon) {
+            // Two daemons on one machine key fight over the link; say so on both sides.
+            eprintln!(
+                "bhai relay: machine {}: daemon link from {} ({}) replaced by a newer one from {address} ({host})",
+                grant.machine.chars().take(12).collect::<String>(),
+                old.address,
+                old.hello.hostname,
+            );
+            *lock(&old.link.replaced) = Some(format!("a newer link from {address} ({host})"));
             old.link.closed.notify_one();
         }
     }
@@ -998,7 +1028,12 @@ async fn pump(
             }
         }
     }
-    let _ = socket.send(Message::Close(None)).await;
+    let why = lock(&link.replaced).take();
+    let frame = why.map(|reason| axum::extract::ws::CloseFrame {
+        code: REPLACED,
+        reason: reason.into(),
+    });
+    let _ = socket.send(Message::Close(frame)).await;
 }
 
 async fn proxy(
@@ -1568,6 +1603,9 @@ pub(crate) async fn carry_daemon(
                     let _ = out.send(ClientMessage::Pong(data)).await;
                 }
                 ClientMessage::Pong(_) => {}
+                ClientMessage::Close(Some(frame)) if u16::from(frame.code) == REPLACED => {
+                    return Err(Replaced(frame.reason.to_string()).into());
+                }
                 ClientMessage::Close(_) => break,
                 _ => bail!("unexpected relay frame"),
             }
@@ -2251,11 +2289,12 @@ mod tests {
         assert_eq!(stop.status(), 503);
 
         let relay = base.clone();
+        let (told, mut replaced) = mpsc::unbounded_channel();
         let laptop = tokio::spawn(async move {
             let client = reqwest::Client::builder().http1_only().build().unwrap();
             let seen = Arc::default();
             loop {
-                let _ = carry_daemon(
+                let result = carry_daemon(
                     &client,
                     &relay,
                     &key,
@@ -2265,6 +2304,12 @@ mod tests {
                     &seen,
                 )
                 .await;
+                if let Err(error) = result
+                    && let Some(replaced) = error.downcast_ref::<Replaced>()
+                {
+                    let _ = told.send(replaced.0.clone());
+                    return;
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
@@ -2433,6 +2478,12 @@ mod tests {
         })
         .await
         .unwrap();
+        // The first is told why it was closed.
+        let why = tokio::time::timeout(Duration::from_secs(5), replaced.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(why.contains("a newer link from 127.0.0.1"), "{why}");
         laptop.abort();
         second.abort();
         relay_task.abort();

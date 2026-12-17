@@ -29,6 +29,10 @@ use crate::{peers, sessions, shutdown, terminal_host};
 const START: Duration = Duration::from_secs(60);
 /// How long a stopped session gets past its own wind-down before it is killed.
 const GRACE: Duration = Duration::from_secs(5);
+/// The wait after another daemon of this machine took the relay link, doubled for each
+/// time in a row, up to `REPLACED_MAX`.
+const REPLACED_WAIT: Duration = Duration::from_secs(30);
+const REPLACED_MAX: Duration = Duration::from_secs(15 * 60);
 /// Session starts remembered by request id, so a retried start opens one session.
 const STARTS: usize = 256;
 /// How many recently used project folders `/folders` lists.
@@ -674,6 +678,8 @@ async fn link(machine: Arc<Machine>, given: Option<String>, local: String, token
     };
     let seen = Arc::default();
     let mut backoff = Duration::from_secs(1);
+    // Times in a row another daemon of this machine took the link.
+    let mut replacements: u32 = 0;
     let mut said = String::new();
     let mut say = |text: String| {
         if text != said {
@@ -713,11 +719,36 @@ async fn link(machine: Arc<Machine>, given: Option<String>, local: String, token
             }
             Err(e) => Err(e),
         };
+        let replaced = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<crate::relay::Replaced>());
+        if let Some(replaced) = replaced {
+            // Not through `say`: every time, since each one is another daemon taking over.
+            if began.elapsed() > Duration::from_secs(10 * 60) {
+                replacements = 0;
+            }
+            replacements += 1;
+            let wait = REPLACED_WAIT
+                .saturating_mul(1 << (replacements - 1).min(5))
+                .min(REPLACED_MAX);
+            eprintln!(
+                "bhai: daemon: link to {relay} {replaced}; is another bhai daemon running with this machine's key ({})? retrying in {}s",
+                key.display(),
+                wait.as_secs()
+            );
+            tokio::time::sleep(wait).await;
+            continue;
+        }
         match result {
             Ok(()) => say(format!("link to {relay} closed")),
             Err(e) => say(format!("link to {relay}: {e:#}")),
         }
-        backoff = match began.elapsed() > Duration::from_secs(60) {
+        let lasted = began.elapsed() > Duration::from_secs(60);
+        if lasted {
+            replacements = 0;
+        }
+        backoff = match lasted {
             true => Duration::from_secs(1),
             false => (backoff * 2).min(Duration::from_secs(60)),
         };
