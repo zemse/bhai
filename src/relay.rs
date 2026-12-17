@@ -530,6 +530,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/sessions", get(list).post(create))
         .route("/api/sessions/{session}/{*path}", get(proxy).post(proxy))
         .route("/api/folders", get(folders))
+        .route("/api/saved", get(saved))
         .route("/connect", get(connect))
         .route("/daemon", get(attach_daemon))
         // Uploads are read by the handler after the grant is checked, not by this limit.
@@ -871,6 +872,36 @@ async fn folders(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
         Err(why) => return refused(why),
     };
     let request = wire(None, "GET", "/folders".into(), b"", "application/json");
+    match daemon.link.ask(request, Duration::from_secs(15)).await {
+        Ok(reply) => relayed(reply),
+        Err(why) => refused(why),
+    }
+}
+
+/// `GET /api/saved?folder=...`: the daemon's saved sessions of one folder under its
+/// roots.
+async fn saved(State(hub): State<Arc<Hub>>, request: axum::extract::Request) -> Response {
+    let Some(grant) = authorized(&hub, request.headers(), "controller") else {
+        return failure(StatusCode::UNAUTHORIZED, "authenticate again");
+    };
+    let Some(folder) = url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+        .find(|(key, _)| key == "folder")
+        .map(|(_, value)| value.into_owned())
+        .filter(|folder| !folder.is_empty() && folder.len() <= 4096)
+    else {
+        return failure(StatusCode::BAD_REQUEST, "folder is required");
+    };
+    let daemon = match daemon_of(&hub, &grant.machine) {
+        Ok(daemon) => daemon,
+        Err(why) => return refused(why),
+    };
+    let _permit = match permit(&hub, &grant.machine) {
+        Ok(permit) => permit,
+        Err(why) => return refused(why),
+    };
+    // Encoded again here, so only the folder reaches the daemon.
+    let path = format!("/saved?folder={}", encoded(&folder));
+    let request = wire(None, "GET", path, b"", "application/json");
     match daemon.link.ask(request, Duration::from_secs(15)).await {
         Ok(reply) => relayed(reply),
         Err(why) => refused(why),
@@ -1633,7 +1664,7 @@ fn daemon_path(path: &str) -> bool {
         && route
             .strip_prefix('/')
             .is_some_and(|route| !route.split('/').any(|part| matches!(part, "" | "." | "..")))
-        && ["/info", "/sessions", "/folders"]
+        && ["/info", "/sessions", "/folders", "/saved"]
             .iter()
             .any(|root| route == *root || route.starts_with(&format!("{root}/")))
 }

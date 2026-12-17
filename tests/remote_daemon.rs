@@ -505,5 +505,40 @@ async fn phones_start_prompt_and_stop_sessions_on_their_own_machine_only() {
     }
     let (status, _) = phone_a.get(&format!("/api/sessions/{id}/state")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The stopped session is saved in its folder, and a phone resumes it from there.
+    let (status, saved) = phone_a.get("/api/saved?folder=~%2Fwork%2Fproj").await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let first = &saved["sessions"][0];
+    assert_eq!(first["id"], id.as_str(), "{saved}");
+    assert!(first["items"].as_u64().unwrap() >= 2, "{saved}");
+    let (status, _) = phone_a.get("/api/saved?folder=%2Ftmp").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = phone_a.get("/api/saved").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, refused) = phone_a
+        .post(
+            "/api/sessions",
+            Some(&uuid::Uuid::new_v4().to_string()),
+            json!({"folder": "~/work/proj", "resume": id, "mode": "bypass"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, resumed) = phone_a
+        .post(
+            "/api/sessions",
+            Some(&uuid::Uuid::new_v4().to_string()),
+            json!({"folder": "~/work/proj", "resume": id, "mode": "auto"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["id"], id.as_str(), "{resumed}");
+    let (status, snapshot) = phone_a.get(&format!("/api/sessions/{id}/snapshot")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(snapshot.to_string().contains("hello from the fake"), "{snapshot}");
+    let (status, _) = phone_a
+        .post(&format!("/api/sessions/{id}/stop"), None, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
     drop(scratch);
 }

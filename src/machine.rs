@@ -171,8 +171,9 @@ pub struct Machine {
     path: Option<String>,
 }
 
-/// `POST /sessions/new`. No mode or trust: a session the phone starts runs as the
-/// config says one does.
+/// `POST /sessions/new`. No trust, and of the modes only `ask` or `auto`; without one
+/// a session the phone starts runs as the config says. `resume` is a saved session of
+/// `folder` to continue.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct New {
@@ -180,7 +181,14 @@ pub struct New {
     pub prompt: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
 }
+
+/// How many saved sessions `GET /saved` lists.
+const SAVED: usize = 50;
 
 /// A model or effort name, kept to what one can be, so it can only ever be one argument.
 fn plain(value: &str) -> bool {
@@ -301,6 +309,32 @@ impl Machine {
             Err(why) => return failure(StatusCode::FORBIDDEN, &why),
         };
         let mut args = vec!["-C".to_string(), folder.display().to_string()];
+        match new.mode.as_deref() {
+            None => {}
+            Some(mode @ ("ask" | "auto")) => args.push(format!("--mode={mode}")),
+            Some(_) => {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "mode must be ask or auto; bypass is only for the terminal",
+                );
+            }
+        }
+        if let Some(id) = &new.resume {
+            if !peers::valid_id(id) {
+                return failure(StatusCode::BAD_REQUEST, "invalid session id to resume");
+            }
+            let saved = sessions::list(&folder.join(sessions::DIR));
+            if !saved.iter().any(|s| s.id == *id && s.details.is_ok()) {
+                return failure(
+                    StatusCode::NOT_FOUND,
+                    "no such saved session in that folder",
+                );
+            }
+            if peers::held(&self.active, id) {
+                return failure(StatusCode::CONFLICT, "that session is already running");
+            }
+            args.push(format!("--resume={id}"));
+        }
         for (flag, value) in [("--model", &new.model), ("--effort", &new.effort)] {
             if let Some(value) = value {
                 if !plain(value) {
@@ -414,6 +448,35 @@ impl Machine {
         peers::clear_dead(&self.active, &target.id);
         eprintln!("bhai: daemon stopped session {}", target.id);
         (StatusCode::OK, json!({ "stopped": true }))
+    }
+
+    /// The saved sessions of `folder`, a folder under the roots, newest first.
+    fn saved(&self, requested: &str) -> (StatusCode, Value) {
+        let roots = roots(&self.config().remote.roots, &self.home);
+        let folder = match folder(requested, &roots, &self.home) {
+            Ok(folder) => folder,
+            Err(why) => return failure(StatusCode::FORBIDDEN, &why),
+        };
+        let dir = folder.join(sessions::DIR);
+        let rows: Vec<Value> = sessions::list(&dir)
+            .into_iter()
+            .filter_map(|summary| {
+                let details = summary.details.ok()?;
+                let name = sessions::read_name(&dir.join(&summary.id).join("name.json"))
+                    .ok()
+                    .flatten();
+                let updated: chrono::DateTime<chrono::Utc> = summary.modified.into();
+                Some(json!({
+                    "id": summary.id,
+                    "title": name.or(details.first).unwrap_or_default(),
+                    "project": folder.display().to_string(),
+                    "updated": updated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "items": details.items,
+                }))
+            })
+            .take(SAVED)
+            .collect();
+        (StatusCode::OK, json!({ "sessions": rows }))
     }
 
     /// `[remote] roots`, and project folders under them with saved sessions, newest
@@ -561,6 +624,7 @@ fn routes(machine: Arc<Machine>) -> Router {
             "/folders",
             get(|State(m): State<Arc<Machine>>| async move { Json(m.folders()) }),
         )
+        .route("/saved", get(saved))
         .with_state(machine)
 }
 
@@ -598,6 +662,20 @@ async fn start(State(machine): State<Arc<Machine>>, headers: HeaderMap, body: By
         Err(e) => return reply(failure(StatusCode::BAD_REQUEST, &e.to_string())),
     };
     reply(machine.start(request, new).await)
+}
+
+#[derive(Deserialize)]
+struct SavedQuery {
+    folder: String,
+}
+
+async fn saved(
+    State(machine): State<Arc<Machine>>,
+    axum::extract::Query(query): axum::extract::Query<SavedQuery>,
+) -> Response {
+    // Reading and loading every transcript is file work; keep it off the reactor.
+    let answer = tokio::task::spawn_blocking(move || machine.saved(&query.folder)).await;
+    reply(answer.unwrap_or_else(|_| failure(StatusCode::INTERNAL_SERVER_ERROR, "listing failed")))
 }
 
 async fn stop(State(machine): State<Arc<Machine>>, Route(id): Route<String>) -> Response {
@@ -1254,6 +1332,8 @@ mod tests {
             json!({ "folder": "~/work/app", "trust": true }),
             json!({ "folder": "~/work/app", "model": "--trust" }),
             json!({ "prompt": "hi" }),
+            json!({ "folder": "~/work/app", "mode": "yolo" }),
+            json!({ "folder": "~/work/app", "resume": "../x" }),
         ] {
             let status = post("/sessions/new", body.clone())
                 .send()
@@ -1288,6 +1368,50 @@ mod tests {
             .collect();
         // deep/a/b/c is four levels down, past where the scan stops.
         assert_eq!(recent, ["app"], "{folders}");
+
+        let missing = post(
+            "/sessions/new",
+            json!({ "folder": "~/work/app", "resume": "no-such-session" }),
+        );
+        assert_eq!(missing.send().await.unwrap().status(), 404);
+    }
+
+    #[tokio::test]
+    async fn saved_sessions_of_a_folder_under_the_roots_newest_first() {
+        let (_tree, home, base, token) = daemon("[remote]\nroots = [\"~/work\"]\n").await;
+        let dir = home.join("work/app/.bhai/sessions");
+        let app = home.join("work/app");
+        for (id, text) in [("older", "first ask"), ("newer", "second ask")] {
+            let header = sessions::Header::new(id, "general", "m", "medium", &app);
+            let mut writer = sessions::Writer::create(&dir, header);
+            writer
+                .append(&json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sessions::write_name(&dir.join("newer/name.json"), "named one").unwrap();
+        let http = reqwest::Client::new();
+        let get = |folder: &str| {
+            let url = url::Url::parse_with_params(&format!("{base}/saved"), [("folder", folder)]);
+            http.get(url.unwrap()).header(TOKEN_HEADER, &token).send()
+        };
+        let listed: Value = get("~/work/app").await.unwrap().json().await.unwrap();
+        let rows = listed["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{listed}");
+        assert_eq!(rows[0]["id"], "newer");
+        assert_eq!(rows[0]["title"], "named one");
+        assert_eq!(rows[1]["title"], "first ask");
+        assert_eq!(rows[1]["items"], 1);
+        assert_eq!(rows[1]["project"], app.display().to_string());
+        let updated = rows[0]["updated"].as_str().unwrap();
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(updated).is_ok(),
+            "{updated}"
+        );
+        assert_eq!(get("/etc").await.unwrap().status(), 403);
+        assert_eq!(get("~/work/../..").await.unwrap().status(), 403);
+        let none: Value = get("~/work").await.unwrap().json().await.unwrap();
+        assert_eq!(none, json!({ "sessions": [] }));
     }
 
     #[tokio::test]
