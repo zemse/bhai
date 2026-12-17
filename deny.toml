@@ -3,7 +3,9 @@
 [advisories]
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2025-0141", reason = "bincode 1.x is unmaintained; syntect 5 pulls it in and no release drops it" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no successor release; used for timestamps only, and rmcp, oauth2 and others pull it in too" },
+    { id = "RUSTSEC-2026-0457", reason = "fixed in rmcp 3.7, a major version from the 2.2 in use; the OAuth client only runs on /mcp login for a server the user configured. Upgrade tracked in TASKS.local.md" },
+    { id = "RUSTSEC-2026-0462", reason = "fixed in rmcp 3.9, a major version from the 2.2 in use; only a configured Streamable HTTP MCP server can send the unbounded body. Upgrade tracked in TASKS.local.md" },
 ]
 
 [bans]
