@@ -1303,7 +1303,7 @@ impl Replies {
 }
 
 /// Sign the relay's challenge as `role` and answer its bearer token.
-pub(crate) async fn login(
+pub async fn login(
     client: &reqwest::Client,
     relay: &str,
     identity: &Identity,
@@ -2568,17 +2568,34 @@ mod tests {
         let client = reqwest::Client::new();
         let big = vec![b'x'; SMALL + 1];
         let route = format!("{base}/api/sessions/abc-1/prompt");
-        let anonymous = client.post(&route).body(big.clone()).send().await.unwrap();
-        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        // Refused unread, so the connection may close under the body still being sent.
+        match client.post(&route).body(big.clone()).send().await {
+            Ok(anonymous) => assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED),
+            Err(error) => assert!(error.is_request(), "{error}"),
+        }
         let token = login(&client, &base, &identity(), "controller").await;
-        let large = client
+        let fits = client
+            .post(&route)
+            .bearer_auth(&token)
+            .body(vec![b'x'; SMALL])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            fits.status(),
+            StatusCode::NOT_FOUND,
+            "read, then no session"
+        );
+        match client
             .post(&route)
             .bearer_auth(&token)
             .body(big.clone())
             .send()
             .await
-            .unwrap();
-        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        {
+            Ok(large) => assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE),
+            Err(error) => assert!(error.is_request(), "{error}"),
+        }
         let start = client
             .post(format!("{base}/api/sessions"))
             .bearer_auth(&token)
