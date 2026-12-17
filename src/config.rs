@@ -111,7 +111,7 @@ pub struct Config {
 }
 
 /// `[remote]`, from the global file only.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Remote {
     /// `roots`: folders a phone may start sessions under, `~` for home. None, none.
@@ -121,6 +121,26 @@ pub struct Remote {
     pub relay: Option<String>,
     /// `name`: what the phone calls this machine; the hostname when unset.
     pub name: Option<String>,
+    /// `legacy_controller`: whether a phone holding the machine key (the pairing QR of
+    /// `--rc` and `/rc`) may still control the machine. True by default for the phones
+    /// paired that way; to be turned off once every phone is paired with `bhai pair`.
+    #[serde(default = "legacy_default")]
+    pub legacy_controller: bool,
+}
+
+fn legacy_default() -> bool {
+    true
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            relay: None,
+            name: None,
+            legacy_controller: true,
+        }
+    }
 }
 
 impl Default for Config {
@@ -1105,6 +1125,14 @@ mod tests {
         assert_eq!(remote.roots, ["~/work"]);
         assert_eq!(remote.relay.as_deref(), Some("https://r.example.com"));
         assert_eq!(remote.name.as_deref(), Some("mini"));
+        assert!(remote.legacy_controller, "on unless turned off");
+        write(&global_path(&home), "[remote]\nlegacy_controller = false\n");
+        assert!(
+            !Config::load(Some(&home), &cwd)
+                .unwrap()
+                .remote
+                .legacy_controller
+        );
         write(&global_path(&home), "[remote]\nroot = [\"~\"]\n");
         assert!(Config::load(Some(&home), &cwd).is_err(), "a misspelt key");
         std::fs::remove_dir_all(dir).unwrap();

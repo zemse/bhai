@@ -638,10 +638,15 @@ allow it.",
         remote_control
             .enable(relay, Arc::clone(&session), session_id.clone())
             .await?;
-        notices.push(format!(
-            "remote control: {relay}; machine key in ~/.bhai/control-key.pem; /rc reopens pairing"
-        ));
-        interactive
+        let legacy = std::env::var_os("HOME")
+            .is_some_and(|home| crate::relay::legacy_controller(std::path::Path::new(&home)));
+        notices.push(match legacy {
+            true => format!(
+                "remote control: {relay}; machine key in ~/.bhai/control-key.pem; /rc reopens pairing"
+            ),
+            false => format!("remote control: {relay}; pair a phone with `bhai pair`"),
+        });
+        (interactive && legacy)
             .then(|| {
                 crate::relay::Identity::machine()?
                     .qr(relay)

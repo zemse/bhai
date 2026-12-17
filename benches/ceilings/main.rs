@@ -47,10 +47,10 @@ mod debug;
 mod dictation;
 #[path = "../../src/diff.rs"]
 mod diff;
-#[path = "../../src/egress.rs"]
-mod egress;
 #[path = "../../src/e2e.rs"]
 mod e2e;
+#[path = "../../src/egress.rs"]
+mod egress;
 #[path = "../../src/entries.rs"]
 mod entries;
 #[path = "../../src/environment.rs"]

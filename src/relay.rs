@@ -181,10 +181,32 @@ impl Identity {
         json!({"v":1,"relay":relay,"key":B64.encode(self.key.serialized_der())}).to_string()
     }
 
+    /// The legacy pairing QR, which carries this private key; refused once
+    /// `[remote] legacy_controller` is off.
     pub fn qr(&self, relay: &str) -> Result<Vec<String>> {
+        let home = machine_path()?
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .context("remote control needs HOME")?;
+        if !legacy_controller(&home) {
+            bail!(
+                "pairing by machine key is off ([remote] legacy_controller = false); pair a phone with `bhai pair`"
+            );
+        }
         qr(&self.pairing(relay))
     }
 }
+
+/// Whether a phone holding the machine key may still control this machine:
+/// `[remote] legacy_controller`, on unless the global config turns it off. A config that
+/// cannot be read leaves it at that default.
+pub fn legacy_controller(home: &Path) -> bool {
+    crate::config::Config::load_global(Some(home)).map_or(true, |c| c.remote.legacy_controller)
+}
+
+/// What a machine answers a plain controller request with once the legacy path is off.
+const LEGACY_OFF: &str = "controlling this machine with its key is off ([remote] legacy_controller = false): pair this phone with `bhai pair`";
 
 /// `text` as a terminal QR code, two modules to a character, with a four-module quiet
 /// zone.
@@ -1699,6 +1721,12 @@ impl Control {
                     }
                 }
                 first = false;
+                // Its own link carries only the machine key's controllers.
+                let home = key.as_deref().and_then(Path::parent).and_then(Path::parent);
+                if home.is_some_and(|home| !legacy_controller(home)) {
+                    tokio::time::sleep(DAEMON_CHECK).await;
+                    continue;
+                }
                 let reloaded = key.as_deref().and_then(|key| Identity::load(key).ok());
                 let _ = carry(
                     &client,
@@ -2178,6 +2206,9 @@ pub(crate) async fn carry_daemon(
                                     body: B64.encode(bytes),
                                     content_type: "application/json".into(),
                                 }
+                            }
+                            None if !legacy_controller(host.home()) => {
+                                WireReply::error(request.id.clone(), 403, LEGACY_OFF)
                             }
                             None => answer(&client, &local, &token, &seen, request).await,
                         };

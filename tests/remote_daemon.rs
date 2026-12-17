@@ -969,6 +969,22 @@ async fn a_paired_phone_drives_sessions_end_to_end_and_the_relay_reads_none_of_i
         .until("gone", "/sessions", |l| !l.to_string().contains(&id))
         .await;
 
+    // With the legacy path off, a phone holding the machine key is refused on the
+    // machine, while the paired device carries on.
+    let config = a.home.join(".config/bhai/config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{before}legacy_controller = false\n")).unwrap();
+    let legacy = Phone::new(&relay, &key).await;
+    let (status, why) = legacy.get("/api/folders").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+    assert!(
+        why["error"].as_str().unwrap().contains("bhai pair"),
+        "{why}"
+    );
+    let (status, _) = device.call("GET", "/folders", Value::Null).await;
+    assert_eq!(status, 200);
+    std::fs::write(&config, before).unwrap();
+
     // A device grant is no controller.
     let status = http
         .get(format!("{relay}/api/sessions"))
@@ -1017,7 +1033,6 @@ async fn a_paired_phone_drives_sessions_end_to_end_and_the_relay_reads_none_of_i
         assert!(!seen(&end_to_end, secret), "the relay read {secret:?}");
     }
     // A legacy controller's request, by contrast, it reads: the tap is not blind.
-    let legacy = Phone::new(&relay, &key).await;
     let (status, _) = legacy.get("/api/folders").await;
     assert_eq!(status, StatusCode::OK);
     assert!(seen(&carried.lock().unwrap(), "work/proj"));
