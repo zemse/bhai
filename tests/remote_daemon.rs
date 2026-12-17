@@ -362,6 +362,18 @@ async fn phones_start_prompt_and_stop_sessions_on_their_own_machine_only() {
     })
     .await;
     assert!(replied.is_ok(), "no reply reached the session");
+    let (status, index) = phone_a
+        .get(&format!("/api/sessions/{id}/transcript/index"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{index}");
+    let last = index["turns"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["final"], "hello from the fake", "{index}");
+    let n = last["items"].as_array().unwrap().last().unwrap()["n"].clone();
+    let (status, item) = phone_a
+        .get(&format!("/api/sessions/{id}/transcript/item?n={n}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{item}");
+    assert_eq!(item["n"], n);
     assert!(
         String::from_utf8(
             std::process::Command::new(env!("CARGO_BIN_EXE_bhai"))
@@ -535,7 +547,10 @@ async fn phones_start_prompt_and_stop_sessions_on_their_own_machine_only() {
     assert_eq!(resumed["id"], id.as_str(), "{resumed}");
     let (status, snapshot) = phone_a.get(&format!("/api/sessions/{id}/snapshot")).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(snapshot.to_string().contains("hello from the fake"), "{snapshot}");
+    assert!(
+        snapshot.to_string().contains("hello from the fake"),
+        "{snapshot}"
+    );
     let (status, _) = phone_a
         .post(&format!("/api/sessions/{id}/stop"), None, json!({}))
         .await;

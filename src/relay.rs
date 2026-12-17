@@ -1218,6 +1218,8 @@ pub(crate) fn allowed(path: &str, method: &str) -> bool {
                 | "monitors"
                 | "background"
                 | "file"
+                | "transcript/index"
+                | "transcript/item"
         ),
         "POST" => {
             matches!(

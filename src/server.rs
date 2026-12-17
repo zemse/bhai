@@ -189,6 +189,8 @@ pub(crate) fn router(session: Arc<Session>, token: String) -> Router {
         .route("/background", get(background))
         .route("/background/kill", post(kill_background))
         .route("/file", get(read_file))
+        .route("/transcript/index", get(transcript_index))
+        .route("/transcript/item", get(transcript_item))
         .route(
             "/upload",
             post(upload).layer(DefaultBodyLimit::max(FILE_LIMIT as usize)),
@@ -348,6 +350,143 @@ fn runs_on_its_own(path: &str) -> bool {
         || directories
             .iter()
             .any(|part| DIRECTORIES.contains(&part.as_str()))
+}
+
+/// How much of a turn's prompt, its final answer and an item's label the index carries,
+/// and how much of one item `/transcript/item` gives, in characters.
+const INDEX_PROMPT: usize = 500;
+const INDEX_FINAL: usize = 2000;
+const INDEX_LABEL: usize = 120;
+const ITEM_TEXT: usize = 20_000;
+
+/// An entry's kind for the index, and its full text.
+fn entry_text(entry: &crate::entries::Entry) -> (&'static str, String) {
+    use crate::entries::Entry;
+    match entry {
+        Entry::User(text) => ("user", text.clone()),
+        Entry::Automatic(text) => ("automatic", text.clone()),
+        Entry::Assistant(text) => ("message", text.clone()),
+        Entry::Commentary(text) => ("commentary", text.clone()),
+        Entry::Reasoning(text) => ("reasoning", text.clone()),
+        Entry::Command { tool, summary } => ("tool_call", format!("{tool}: {summary}")),
+        Entry::Running { tail, .. } => ("running", tail.clone()),
+        Entry::Output(text) => ("tool_output", text.clone()),
+        Entry::Diff(text) => ("diff", text.clone()),
+        Entry::Rejected { by, reason } => ("rejected", format!("rejected by {by:?}: {reason}")),
+        Entry::Error(text) => ("error", text.clone()),
+        Entry::Failed(text) => ("failed", text.clone()),
+        Entry::Info(text) => ("info", text.clone()),
+        Entry::Done(text) => ("done", text.clone()),
+        Entry::Summary(text) => ("summary", text.clone()),
+    }
+}
+
+/// The first `max` characters of `text`, and whether that was all of it.
+fn clipped(text: &str, max: usize) -> (String, bool) {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => (text[..at].to_string(), true),
+        None => (text.to_string(), false),
+    }
+}
+
+/// The transcript as turns: each starts at a user or automatic prompt, entries before
+/// the first are turn 0. Turns from `since` on, each with its prompt, the last thing the
+/// model said in it, and a line for every entry, which `/transcript/item` expands by `n`.
+fn transcript_turns(entries: &[crate::entries::Entry], since: usize, working: bool) -> Vec<Value> {
+    use crate::entries::Entry;
+    let mut turns: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (n, entry) in entries.iter().enumerate() {
+        let starts = matches!(entry, Entry::User(_) | Entry::Automatic(_));
+        match turns.last_mut() {
+            Some((_, items)) if !starts => items.push(n),
+            _ => {
+                let number = match (turns.last(), starts) {
+                    (None, false) => 0,
+                    (None, true) => 1,
+                    (Some((last, _)), _) => last + 1,
+                };
+                turns.push((number, vec![n]));
+            }
+        }
+    }
+    let last = turns.len().saturating_sub(1);
+    turns
+        .iter()
+        .enumerate()
+        .filter(|(_, (number, _))| *number >= since)
+        .map(|(at, (number, items))| {
+            let prompt = match entries.get(items[0]) {
+                Some(Entry::User(text) | Entry::Automatic(text)) => clipped(text, INDEX_PROMPT).0,
+                _ => String::new(),
+            };
+            let last_said = items.iter().rev().find_map(|n| match &entries[*n] {
+                Entry::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            });
+            let rows: Vec<Value> = items
+                .iter()
+                .map(|n| {
+                    let (kind, text) = entry_text(&entries[*n]);
+                    let line = text
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or("");
+                    json!({
+                        "n": n,
+                        "kind": kind,
+                        "label": clipped(line.trim(), INDEX_LABEL).0,
+                        "chars": text.chars().count(),
+                    })
+                })
+                .collect();
+            json!({
+                "turn": number,
+                "prompt": prompt,
+                "final": clipped(last_said.unwrap_or(""), INDEX_FINAL).0,
+                "working": working && at == last,
+                "items": rows,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct IndexQuery {
+    #[serde(default)]
+    since: usize,
+}
+
+async fn transcript_index(
+    State(session): State<Arc<Session>>,
+    Query(query): Query<IndexQuery>,
+) -> Response {
+    let seq = session.seq();
+    let working = session.state().working;
+    let entries = session.entries().list.clone();
+    Json(json!({
+        "turns": transcript_turns(&entries, query.since, working),
+        "seq": seq,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ItemQuery {
+    n: usize,
+}
+
+async fn transcript_item(
+    State(session): State<Arc<Session>>,
+    Query(query): Query<ItemQuery>,
+) -> Response {
+    let entry = session.entries().list.get(query.n).cloned();
+    let Some(entry) = entry else {
+        return error(StatusCode::NOT_FOUND, "no such transcript item");
+    };
+    let (kind, text) = entry_text(&entry);
+    let (text, truncated) = clipped(&text, ITEM_TEXT);
+    Json(json!({ "n": query.n, "kind": kind, "text": text, "truncated": truncated }))
+        .into_response()
 }
 
 /// Compare without stopping at the first wrong byte.
@@ -2136,6 +2275,75 @@ mod tests {
                 .await
                 .is_client_error()
         );
+    }
+
+    #[tokio::test]
+    async fn the_transcript_index_gives_turns_finals_and_expandable_items() {
+        use crate::entries::Entry;
+        let (base, _, session) = start_session().await;
+        let long = format!("line one\n{}", "x".repeat(25_000));
+        session.entries().list.extend([
+            Entry::Info("notice".into()),
+            Entry::User("first ask".into()),
+            Entry::Reasoning("thinking\nmore".into()),
+            Entry::Command {
+                tool: "bash".into(),
+                summary: "cargo test --lib".into(),
+            },
+            Entry::Output(long.clone()),
+            Entry::Assistant("an interim note".into()),
+            Entry::Assistant("the answer".into()),
+            Entry::Done("1s".into()),
+            Entry::User("p".repeat(600)),
+        ]);
+        let http = reqwest::Client::new();
+        let index = get_json(&http, format!("{base}/transcript/index")).await;
+        let turns = index["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 3, "{index}");
+        assert!(index["seq"].is_u64());
+        assert_eq!(turns[0]["turn"], 0);
+        assert_eq!(turns[0]["prompt"], "");
+        let first = &turns[1];
+        assert_eq!(first["turn"], 1);
+        assert_eq!(first["prompt"], "first ask");
+        assert_eq!(first["final"], "the answer");
+        assert_eq!(first["working"], false);
+        let items = first["items"].as_array().unwrap();
+        assert_eq!(items.len(), 7);
+        assert_eq!(
+            items[2],
+            json!({"n": 3, "kind": "tool_call", "label": "bash: cargo test --lib", "chars": 22})
+        );
+        assert_eq!(items[3]["kind"], "tool_output");
+        assert_eq!(items[3]["label"], "line one");
+        assert_eq!(items[3]["chars"], 25_009);
+        assert_eq!(turns[2]["prompt"].as_str().unwrap().len(), 500);
+        assert_eq!(turns[2]["final"], "");
+
+        let since = get_json(&http, format!("{base}/transcript/index?since=2")).await;
+        assert_eq!(since["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(since["turns"][0]["turn"], 2);
+
+        let item = get_json(&http, format!("{base}/transcript/item?n=4")).await;
+        assert_eq!(item["n"], 4);
+        assert_eq!(item["kind"], "tool_output");
+        assert_eq!(item["truncated"], true);
+        assert_eq!(item["text"].as_str().unwrap().chars().count(), 20_000);
+        assert!(long.starts_with(item["text"].as_str().unwrap()));
+        let whole = get_json(&http, format!("{base}/transcript/item?n=6")).await;
+        assert_eq!(
+            whole,
+            json!({"n": 6, "kind": "message", "text": "the answer", "truncated": false})
+        );
+        let missing = http
+            .get(format!("{base}/transcript/item?n=99"))
+            .header(TOKEN_HEADER, TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+        assert!(crate::relay::allowed("transcript/index", "GET"));
+        assert!(crate::relay::allowed("transcript/item", "GET"));
     }
 
     #[tokio::test]
