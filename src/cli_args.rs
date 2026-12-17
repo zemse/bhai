@@ -450,6 +450,9 @@ pub(super) enum DaemonCommand {
         /// The port on 127.0.0.1 for local clients (default: any free one).
         #[arg(long)]
         port: Option<u16>,
+        /// Dial this relay rather than the configured one.
+        #[arg(long, value_name = "URL")]
+        relay: Option<String>,
     },
     /// Install it as a login service (launchd on macOS, a systemd user unit on Linux).
     Install,

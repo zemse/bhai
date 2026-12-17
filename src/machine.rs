@@ -610,8 +610,11 @@ fn lock(home: &Path) -> Result<std::fs::File> {
 
 /// `bhai daemon run`: hold the lock, serve the routes on loopback, and stay up until a
 /// signal. Sessions it started keep running when it stops.
-pub async fn run(port: Option<u16>) -> Result<()> {
+pub async fn run(port: Option<u16>, relay: Option<String>) -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").context("bhai daemon needs HOME")?);
+    let relay = relay
+        .map(|given| crate::relay::address(&given))
+        .transpose()?;
     let _lock = lock(&home)?;
     let listener = server::bind(port.unwrap_or(0)).await?;
     let token = server::mint();
@@ -627,7 +630,7 @@ pub async fn run(port: Option<u16>) -> Result<()> {
     std::fs::rename(&staging, &path)?;
     let machine = Machine::new(home.clone());
     let local = format!("http://{}", listener.local_addr()?);
-    let linked = tokio::spawn(link(Arc::clone(&machine), local, token.clone()));
+    let linked = tokio::spawn(link(Arc::clone(&machine), relay, local, token.clone()));
     eprintln!(
         "bhai: daemon on http://{} (token in {})",
         listener.local_addr()?,
@@ -659,7 +662,7 @@ fn relay_of(config: &Config) -> Option<Result<String>> {
 /// Keep one link to the relay up, dialled again with backoff whenever it drops. The
 /// config and the machine key are read again for each attempt, so a changed relay or a
 /// rotated key takes effect on the next connection.
-async fn link(machine: Arc<Machine>, local: String, token: String) {
+async fn link(machine: Arc<Machine>, given: Option<String>, local: String, token: String) {
     let client = reqwest::Client::builder()
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
@@ -679,7 +682,7 @@ async fn link(machine: Arc<Machine>, local: String, token: String) {
     };
     loop {
         let config = machine.config();
-        let relay = match relay_of(&config) {
+        let relay = match given.clone().map(Ok).or_else(|| relay_of(&config)) {
             None => {
                 say("no relay configured ([remote] relay); waiting".into());
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -721,9 +724,172 @@ async fn link(machine: Arc<Machine>, local: String, token: String) {
     }
 }
 
+/// The launchd label, and the systemd unit's name.
+const LABEL: &str = "bhai.daemon";
+const UNIT: &str = "bhai-daemon.service";
+
+fn home() -> Result<PathBuf> {
+    Ok(PathBuf::from(
+        std::env::var_os("HOME").context("bhai daemon needs HOME")?,
+    ))
+}
+
+/// Where the login service's definition goes on this platform.
+fn service_path(home: &Path) -> PathBuf {
+    match cfg!(target_os = "macos") {
+        true => home.join(format!("Library/LaunchAgents/{LABEL}.plist")),
+        false => home.join(format!(".config/systemd/user/{UNIT}")),
+    }
+}
+
+fn log_path(home: &Path) -> PathBuf {
+    match cfg!(target_os = "macos") {
+        true => home.join("Library/Logs/bhai-daemon.log"),
+        false => state_dir(home).join("daemon.log"),
+    }
+}
+
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// A LaunchAgent that keeps `program daemon run` up from login. The sessions it starts
+/// are their own process groups and outlive it; launchd is told to leave them be.
+fn launchd(program: &Path, log: &Path, path: &str) -> String {
+    let (program, log, path) = (
+        xml(&program.display().to_string()),
+        xml(&log.display().to_string()),
+        xml(path),
+    );
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>{program}</string><string>daemon</string><string>run</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>AbandonProcessGroup</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>{path}</string></dict>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// A systemd user unit for the same. `KillMode=process`, so a restart of the daemon
+/// leaves the sessions it started running.
+fn systemd(program: &Path, path: &str) -> String {
+    let quote = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+    format!(
+        "[Unit]\nDescription=bhai machine daemon\n\n[Service]\nExecStart={} daemon run\nRestart=always\nRestartSec=5\nKillMode=process\nEnvironment={}\n\n[Install]\nWantedBy=default.target\n",
+        quote(&program.display().to_string()),
+        quote(&format!("PATH={path}")),
+    )
+}
+
+fn run_quietly(program: &str, args: &[&str]) -> Result<std::process::Output> {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .with_context(|| format!("cannot run {program}"))
+}
+
+fn checked(program: &str, args: &[&str]) -> Result<()> {
+    let output = run_quietly(program, args)?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{program} {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+fn uid() -> u32 {
+    #[allow(unsafe_code)]
+    // SAFETY: getuid has no preconditions.
+    unsafe {
+        libc::getuid()
+    }
+}
+
+/// `bhai daemon install`: write the login service for this binary and start it.
+pub fn install() -> Result<()> {
+    let home = home()?;
+    let program = std::env::current_exe()?.canonicalize()?;
+    // Sessions it starts get the PATH of the shell that installed it, not launchd's.
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let service = service_path(&home);
+    std::fs::create_dir_all(service.parent().context("service path has no parent")?)?;
+    let log = log_path(&home);
+    std::fs::create_dir_all(log.parent().context("log path has no parent")?)?;
+    if cfg!(target_os = "macos") {
+        let domain = format!("gui/{}", uid());
+        let target = format!("{domain}/{LABEL}");
+        let _ = run_quietly("launchctl", &["bootout", &target]);
+        std::fs::write(&service, launchd(&program, &log, &path))?;
+        checked(
+            "launchctl",
+            &["bootstrap", &domain, &service.display().to_string()],
+        )?;
+    } else {
+        std::fs::write(&service, systemd(&program, &path))?;
+        checked("systemctl", &["--user", "daemon-reload"])?;
+        checked("systemctl", &["--user", "enable", "--now", UNIT])?;
+        checked("systemctl", &["--user", "restart", UNIT])?;
+    }
+    println!(
+        "installed {} for {}; it logs to {}",
+        service.display(),
+        program.display(),
+        log.display()
+    );
+    let config = Config::load_global(Some(&home)).unwrap_or_default();
+    if config.remote.roots.is_empty() {
+        println!("set [remote] roots in ~/.config/bhai/config.toml to let a phone start sessions");
+    }
+    if relay_of(&config).is_none() {
+        println!("set [remote] relay in ~/.config/bhai/config.toml for it to reach the relay");
+    }
+    Ok(())
+}
+
+/// `bhai daemon uninstall`: stop the login service and remove it. Sessions keep running.
+pub fn uninstall() -> Result<()> {
+    let home = home()?;
+    let service = service_path(&home);
+    if cfg!(target_os = "macos") {
+        let _ = run_quietly("launchctl", &["bootout", &format!("gui/{}/{LABEL}", uid())]);
+    } else {
+        let _ = run_quietly("systemctl", &["--user", "disable", "--now", UNIT]);
+    }
+    match std::fs::remove_file(&service) {
+        Ok(()) => println!("removed {}", service.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("no login service was installed")
+        }
+        Err(e) => return Err(e.into()),
+    }
+    if !cfg!(target_os = "macos") {
+        let _ = run_quietly("systemctl", &["--user", "daemon-reload"]);
+    }
+    Ok(())
+}
+
 /// `bhai daemon status`.
 pub fn status() -> Result<()> {
-    let home = PathBuf::from(std::env::var_os("HOME").context("bhai daemon needs HOME")?);
+    let home = home()?;
     match running(&home) {
         Some(running) => println!(
             "bhai daemon runs (pid {}) on http://127.0.0.1:{}",
@@ -731,15 +897,75 @@ pub fn status() -> Result<()> {
         ),
         None => println!("bhai daemon is not running"),
     }
+    let service = service_path(&home);
+    match service.exists() {
+        true => println!("login service: {}", service.display()),
+        false => println!("login service: not installed (bhai daemon install)"),
+    }
+    let config = Config::load_global(Some(&home)).unwrap_or_default();
+    match relay_of(&config) {
+        Some(Ok(relay)) => println!("relay: {relay}"),
+        Some(Err(e)) => println!("relay: {e:#}"),
+        None => println!("relay: none ([remote] relay)"),
+    }
+    match config.remote.roots.is_empty() {
+        true => println!("roots: none, so a phone cannot start sessions ([remote] roots)"),
+        false => println!("roots: {}", config.remote.roots.join(", ")),
+    }
     Ok(())
 }
 
-pub fn install() -> Result<()> {
-    anyhow::bail!("not yet")
-}
-
-pub fn uninstall() -> Result<()> {
-    anyhow::bail!("not yet")
+/// Make sure a daemon runs, for `--rc`: nothing when one does, the login service when
+/// it is installed, else a detached `bhai daemon run` dialling `relay`. Best effort, and
+/// skipped when `BHAI_NO_DAEMON` is set.
+pub fn ensure(relay: &str) {
+    if std::env::var_os("BHAI_NO_DAEMON").is_some() {
+        return;
+    }
+    let Ok(home) = home() else {
+        return;
+    };
+    if running(&home).is_some() {
+        return;
+    }
+    if service_path(&home).exists() {
+        let _ = match cfg!(target_os = "macos") {
+            true => run_quietly(
+                "launchctl",
+                &["kickstart", &format!("gui/{}/{LABEL}", uid())],
+            ),
+            false => run_quietly("systemctl", &["--user", "start", UNIT]),
+        };
+        return;
+    }
+    let spawned = (|| -> Result<()> {
+        sessions::private_dir(&state_dir(&home))?;
+        let log = sessions::private_append(&state_dir(&home).join("daemon.log"))?;
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args(["daemon", "run", "--relay", relay])
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        use std::os::unix::process::CommandExt as _;
+        #[allow(unsafe_code)]
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        // Reaped apart, so it is never left a zombie of this session.
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    })();
+    if let Err(e) = spawned {
+        eprintln!("bhai: could not start the machine daemon: {e:#}");
+    }
 }
 
 #[cfg(test)]
@@ -915,5 +1141,42 @@ mod tests {
         for bad in ["", "--trust", "a b", "x;y", &"m".repeat(101)] {
             assert!(!plain(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn service_files_run_this_binary_and_leave_sessions_running() {
+        let plist = launchd(
+            Path::new("/opt/b&b/bhai"),
+            Path::new("/Users/u/Library/Logs/bhai-daemon.log"),
+            "/usr/bin:/opt/<x>",
+        );
+        assert!(plist.contains(
+            "<string>/opt/b&amp;b/bhai</string><string>daemon</string><string>run</string>"
+        ));
+        for key in ["RunAtLoad", "KeepAlive", "AbandonProcessGroup"] {
+            assert!(plist.contains(&format!("<key>{key}</key><true/>")), "{key}");
+        }
+        assert!(plist.contains("<string>/usr/bin:/opt/&lt;x&gt;</string>"));
+        if Path::new("/usr/bin/plutil").exists() {
+            let dir = crate::tools::temp_dir();
+            let file = dir.join("bhai.daemon.plist");
+            std::fs::write(&file, &plist).unwrap();
+            let lint = std::process::Command::new("/usr/bin/plutil")
+                .arg("-lint")
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(
+                lint.status.success(),
+                "{}",
+                String::from_utf8_lossy(&lint.stdout)
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let unit = systemd(Path::new("/home/u/.cargo/bin/bhai"), "/usr/bin:/a b");
+        assert!(unit.contains("ExecStart=\"/home/u/.cargo/bin/bhai\" daemon run\n"));
+        assert!(unit.contains("KillMode=process\n"));
+        assert!(unit.contains("Restart=always\n"));
+        assert!(unit.contains("Environment=\"PATH=/usr/bin:/a b\"\n"));
     }
 }

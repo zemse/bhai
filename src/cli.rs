@@ -221,7 +221,9 @@ async fn command(
         Some(arguments::Command::Serve { port, open }) => return serve(port, open, args).await,
         Some(arguments::Command::Daemon { command }) => {
             return match command {
-                arguments::DaemonCommand::Run { port } => crate::machine::run(port).await,
+                arguments::DaemonCommand::Run { port, relay } => {
+                    crate::machine::run(port, relay).await
+                }
                 arguments::DaemonCommand::Install => crate::machine::install(),
                 arguments::DaemonCommand::Uninstall => crate::machine::uninstall(),
                 arguments::DaemonCommand::Status => crate::machine::status(),
@@ -626,6 +628,7 @@ allow it.",
         remote_control
             .enable(relay, Arc::clone(&session), session_id.clone())
             .await?;
+        crate::machine::ensure(relay);
         notices.push(format!(
             "remote control: {relay}; machine key in ~/.bhai/control-key.pem; /rc reopens pairing"
         ));
@@ -2539,6 +2542,7 @@ async fn run(
                         .await
                     {
                         Ok(()) => {
+                            crate::machine::ensure(&relay);
                             app.rc_relay = control.address().map(str::to_string);
                             app.rc_running = true;
                             match crate::relay::Identity::machine().and_then(|key| key.qr(&relay)) {
