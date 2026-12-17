@@ -180,7 +180,9 @@ impl Identity {
         Ok(rows)
     }
 
-    fn auth(&self, nonce: String, role: &str) -> Result<Auth> {
+    /// Sign the relay's challenge as `role`; with `origin`, the relay's origin too, as
+    /// `bhai-rc-v2`, else as the older `bhai-rc-v1` a relay from before it checks.
+    fn auth(&self, nonce: String, role: &str, origin: Option<&str>) -> Result<Auth> {
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         let key = provider.key_provider.load_private_key(
             rustls::pki_types::PrivatePkcs8KeyDer::from(self.key.serialize_der()).into(),
@@ -188,10 +190,15 @@ impl Identity {
         let signer = key
             .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
             .context("control key cannot sign ECDSA P-256")?;
-        let signature = signer.sign(challenge(role, &nonce).as_bytes())?;
+        let message = match origin {
+            Some(origin) => challenge_v2(origin, role, &nonce),
+            None => challenge(role, &nonce),
+        };
+        let signature = signer.sign(message.as_bytes())?;
         Ok(Auth {
             nonce,
             role: role.to_string(),
+            origin: origin.map(str::to_string),
             public_key: B64.encode(self.key.public_key_raw()),
             signature: B64.encode(signature),
         })
@@ -231,12 +238,40 @@ fn challenge(role: &str, nonce: &str) -> String {
     format!("bhai-rc-v1\n{role}\n{nonce}")
 }
 
+/// The challenge with the relay's origin in it, so a login signed for one relay is no
+/// good at another that passes the challenge along.
+fn challenge_v2(origin: &str, role: &str, nonce: &str) -> String {
+    format!("bhai-rc-v2\n{origin}\n{role}\n{nonce}")
+}
+
 #[derive(Serialize, Deserialize)]
 struct Auth {
     nonce: String,
     role: String,
+    /// The relay's origin the caller signed, for `bhai-rc-v2`; absent for `bhai-rc-v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     public_key: String,
     signature: String,
+}
+
+/// The origin this relay is reached at: `Host`, under the scheme a loopback proxy says
+/// in `X-Forwarded-Proto`, else `http`.
+#[derive(Clone, Debug, PartialEq)]
+struct Reached(Option<String>);
+
+fn reached(peer: Option<std::net::SocketAddr>, headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    if host.is_empty() || host.contains(['/', '@', ' ']) {
+        return None;
+    }
+    let proxied = peer.is_none_or(|peer| peer.ip().is_loopback());
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .filter(|scheme| proxied && matches!(*scheme, "http" | "https"))
+        .unwrap_or("http");
+    Some(format!("{scheme}://{}", host.to_ascii_lowercase()))
 }
 
 #[derive(Clone)]
@@ -549,7 +584,9 @@ async fn security(mut request: axum::extract::Request, next: axum::middleware::N
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0);
     let address = client(peer, request.headers());
+    let origin = reached(peer, request.headers());
     request.extensions_mut().insert(Client(address));
+    request.extensions_mut().insert(Reached(origin));
     // Browser requests are same-origin. Native laptop requests have no Origin.
     if let Some(origin) = request.headers().get(header::ORIGIN) {
         let valid = origin
@@ -601,6 +638,7 @@ async fn nonce(
 async fn authenticate(
     State(hub): State<Arc<Hub>>,
     Extension(Client(address)): Extension<Client>,
+    Extension(Reached(origin)): Extension<Reached>,
     Json(auth): Json<Auth>,
 ) -> Response {
     let now = Instant::now();
@@ -609,6 +647,9 @@ async fn authenticate(
         || !matches!(auth.role.as_str(), "laptop" | "controller")
     {
         return failure(StatusCode::UNAUTHORIZED, "expired or invalid challenge");
+    }
+    if auth.origin.is_some() && auth.origin != origin {
+        return failure(StatusCode::UNAUTHORIZED, "signed for another relay");
     }
     let Some(machine) = verified(&auth) else {
         return failure(StatusCode::UNAUTHORIZED, "invalid signature");
@@ -662,7 +703,10 @@ fn verified(auth: &Auth) -> Option<String> {
         return None;
     }
     let provider = rustls::crypto::aws_lc_rs::default_provider();
-    let message = challenge(&auth.role, &auth.nonce);
+    let message = match &auth.origin {
+        Some(origin) => challenge_v2(origin, &auth.role, &auth.nonce),
+        None => challenge(&auth.role, &auth.nonce),
+    };
     // Only ECDSA P-256 with SHA-256, what `Identity::auth` signs with, not whatever else
     // the provider can verify.
     use rustls::pki_types::alg_id;
@@ -1486,12 +1530,32 @@ impl Replies {
     }
 }
 
-/// Sign the relay's challenge as `role` and answer its bearer token.
+/// Sign the relay's challenge as `role` and answer its bearer token. The relay's origin
+/// is signed in; a relay from before that refuses it, and is asked again the older way.
 pub async fn login(
     client: &reqwest::Client,
     relay: &str,
     identity: &Identity,
     role: &str,
+) -> Result<String> {
+    match login_as(client, relay, identity, role, Some(relay)).await {
+        Err(e)
+            if e.downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                == Some(StatusCode::UNAUTHORIZED) =>
+        {
+            login_as(client, relay, identity, role, None).await
+        }
+        result => result,
+    }
+}
+
+async fn login_as(
+    client: &reqwest::Client,
+    relay: &str,
+    identity: &Identity,
+    role: &str,
+    origin: Option<&str>,
 ) -> Result<String> {
     let nonce: Value = client
         .get(format!("{relay}/api/challenge"))
@@ -1507,6 +1571,7 @@ pub async fn login(
             .context("relay returned no challenge")?
             .to_string(),
         role,
+        origin,
     )?;
     let grant: Value = client
         .post(format!("{relay}/api/auth"))
@@ -1845,12 +1910,66 @@ mod tests {
         task.abort();
     }
 
+    #[tokio::test]
+    async fn a_login_signed_for_one_relay_is_refused_by_another() {
+        let hub = Arc::new(Hub::default());
+        let here = Extension(Client(IpAddr::from([127, 0, 0, 1])));
+        let at = |origin: &str| Extension(Reached(Some(origin.to_string())));
+        let identity = identity();
+        let mut statuses = Vec::new();
+        for (signed, reached) in [
+            (Some("https://evil.example"), "https://relay.example"),
+            (Some("https://relay.example"), "https://relay.example"),
+            (None, "https://relay.example"),
+        ] {
+            let nonce = server::mint();
+            lock(&hub.nonces).insert(nonce.clone(), (Instant::now() + NONCE_TTL, here.0.0));
+            let auth = identity.auth(nonce, "laptop", signed).unwrap();
+            let response =
+                authenticate(State(Arc::clone(&hub)), here, at(reached), Json(auth)).await;
+            statuses.push(response.status());
+        }
+        // v2 for another origin is refused; v2 for this one, and the older v1, pass.
+        assert_eq!(
+            statuses,
+            [StatusCode::UNAUTHORIZED, StatusCode::OK, StatusCode::OK]
+        );
+        // The origin is inside the signature: changing it after signing breaks it.
+        let mut auth = identity
+            .auth("n".into(), "laptop", Some("https://evil.example"))
+            .unwrap();
+        assert!(verified(&auth).is_some());
+        auth.origin = Some("https://relay.example".into());
+        assert!(verified(&auth).is_none());
+        auth.origin = None;
+        assert!(verified(&auth).is_none());
+    }
+
+    #[test]
+    fn the_reached_origin_trusts_only_a_loopback_proxy_for_its_scheme() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "Relay.Example".parse().unwrap());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        let loopback = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+        let outside = Some(std::net::SocketAddr::from(([203, 0, 113, 7], 9)));
+        assert_eq!(
+            reached(loopback, &headers).as_deref(),
+            Some("https://relay.example")
+        );
+        assert_eq!(
+            reached(outside, &headers).as_deref(),
+            Some("http://relay.example")
+        );
+        headers.insert(header::HOST, "a/b".parse().unwrap());
+        assert_eq!(reached(loopback, &headers), None);
+    }
+
     #[test]
     fn signature_binds_role_nonce_and_machine() {
         let first = identity();
-        let mut auth = first.auth("nonce".into(), "controller").unwrap();
+        let mut auth = first.auth("nonce".into(), "controller", None).unwrap();
         assert!(verified(&auth).is_some());
-        let other = identity().auth("nonce".into(), "controller").unwrap();
+        let other = identity().auth("nonce".into(), "controller", None).unwrap();
         assert_ne!(verified(&auth), verified(&other));
         auth.role = "laptop".into();
         assert!(verified(&auth).is_none());
@@ -2009,7 +2128,7 @@ mod tests {
             .await
             .unwrap();
         let auth = key
-            .auth(nonce["nonce"].as_str().unwrap().into(), role)
+            .auth(nonce["nonce"].as_str().unwrap().into(), role, Some(base))
             .unwrap();
         let response: Value = client
             .post(format!("{base}/api/auth"))
@@ -2689,15 +2808,17 @@ mod tests {
         let hub = Arc::new(Hub::default());
         let nonce = "test-nonce".to_string();
         let here = Extension(Client(IpAddr::from([127, 0, 0, 1])));
+        let origin = || Extension(Reached(Some("https://relay.example".into())));
         lock(&hub.nonces).insert(nonce.clone(), (Instant::now() + NONCE_TTL, here.0.0));
         let identity = identity();
-        let auth = identity.auth(nonce.clone(), "controller").unwrap();
-        let response = authenticate(State(Arc::clone(&hub)), here, Json(auth)).await;
+        let auth = identity.auth(nonce.clone(), "controller", None).unwrap();
+        let response = authenticate(State(Arc::clone(&hub)), here, origin(), Json(auth)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let again = authenticate(
             State(Arc::clone(&hub)),
             here,
-            Json(identity.auth(nonce, "controller").unwrap()),
+            origin(),
+            Json(identity.auth(nonce, "controller", None).unwrap()),
         )
         .await;
         assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
