@@ -1082,6 +1082,7 @@ fn say(text: &str) {
 
 /// After `signal`: interrupt the turn so the history records it, and say what is lost.
 async fn stopped(session: &Session, signal: i32) {
+    crate::peers::withdraw(false);
     let queued = session.wind_down(shutdown::SETTLE).await;
     say(&format!(
         "bhai: {} stopped the session\n",

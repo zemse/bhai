@@ -1595,6 +1595,7 @@ pub fn kill_all_on_signal() -> io::Result<()> {
                 #[cfg(feature = "dictation")]
                 crate::dictation::kill_all();
                 crate::worktrees::settle();
+                crate::peers::withdraw(true);
                 die_of(kind.as_raw_value());
             }
         });

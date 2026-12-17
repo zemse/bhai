@@ -91,6 +91,28 @@ impl Drop for Registration {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.path);
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.path.with_extension("lock"));
+    }
+}
+
+/// Remove this process's registry records, as a session going down does before its
+/// wind-down, which a second signal or a SIGKILL may cut short. With `locks`, the lock
+/// files too, for a process about to die; without, `held` still sees it until exit.
+pub fn withdraw(locks: bool) {
+    for path in LOCAL.lock().unwrap_or_else(|e| e.into_inner()).keys() {
+        let _ = std::fs::remove_file(path);
+        if locks {
+            let _ = std::fs::remove_file(path.with_extension("lock"));
+        }
+    }
+}
+
+/// Remove session `id`'s record and lock once no process holds them, as a SIGKILLed
+/// session leaves them.
+pub fn clear_dead(dir: &Path, id: &str) {
+    if valid_id(id) && !held(dir, id) {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+        let _ = std::fs::remove_file(dir.join(format!("{id}.lock")));
     }
 }
 
@@ -549,6 +571,25 @@ mod tests {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         dir
+    }
+
+    #[tokio::test]
+    async fn an_ended_session_leaves_no_record_or_lock() {
+        let dir = directory();
+        let (session, _rx) = quiet();
+        let registration = register(&dir, "session-gone", Path::new("/a"), &session)
+            .await
+            .unwrap();
+        let (record, lock) = (dir.join("session-gone.json"), dir.join("session-gone.lock"));
+        clear_dead(&dir, "session-gone");
+        assert!(record.exists() && lock.exists(), "a live session is kept");
+        drop(registration);
+        assert!(!record.exists() && !lock.exists());
+        // As a SIGKILLed session leaves them.
+        std::fs::write(&record, "{}").unwrap();
+        std::fs::write(&lock, "").unwrap();
+        clear_dead(&dir, "session-gone");
+        assert!(!record.exists() && !lock.exists());
     }
 
     #[tokio::test]

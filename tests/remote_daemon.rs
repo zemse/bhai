@@ -470,7 +470,7 @@ async fn phones_start_prompt_and_stop_sessions_on_their_own_machine_only() {
     drop(rc);
 
     // Stop both, and they are gone.
-    for (phone, session) in [(&phone_a, &id), (&phone_b, &other)] {
+    for (phone, session, machine) in [(&phone_a, &id, &a), (&phone_b, &other, &b)] {
         let (status, stopped) = phone
             .post(&format!("/api/sessions/{session}/stop"), None, json!({}))
             .await;
@@ -479,6 +479,10 @@ async fn phones_start_prompt_and_stop_sessions_on_their_own_machine_only() {
         phone
             .until("stopped and gone", |l| !Phone::ids(l).contains(session))
             .await;
+        let active = machine.home.join(".config/bhai/active");
+        for file in [format!("{session}.json"), format!("{session}.lock")] {
+            assert!(!active.join(&file).exists(), "{file} left behind");
+        }
     }
     let (status, _) = phone_a.get(&format!("/api/sessions/{id}/state")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);

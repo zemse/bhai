@@ -372,6 +372,7 @@ impl Machine {
                 );
             }
         }
+        peers::clear_dead(&self.active, &target.id);
         eprintln!("bhai: daemon stopped session {}", target.id);
         (StatusCode::OK, json!({ "stopped": true }))
     }
