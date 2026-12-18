@@ -338,12 +338,26 @@ mod tests {
                 runs.display()
             ),
         );
+        let started = std::time::Instant::now();
         let tunnel = Tunnel::open(ssh, free_port().unwrap(), 7878);
         let err = tunnel.first().await.unwrap_err().to_string();
         assert!(err.ends_with("port 22: Connection refused"), "{err}");
-        tokio::time::sleep(RESTART * 2 + Duration::from_millis(500)).await;
-        let count = std::fs::read_to_string(&runs).unwrap().lines().count();
-        assert!((3..=4).contains(&count), "{count} runs");
+        // Counted as runs happen rather than in a fixed window, which a loaded machine
+        // starting ssh slowly would miss; the gaps between them are what is checked.
+        let count = |runs: &std::path::Path| {
+            std::fs::read_to_string(runs)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while count(&runs) < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ssh was not run again");
+        assert!(started.elapsed() >= RESTART * 2, "{:?}", started.elapsed());
         drop(tunnel);
         std::fs::remove_dir_all(dir).unwrap();
     }

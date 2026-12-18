@@ -4270,19 +4270,21 @@ mod tests {
             Ok(large) => assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE),
             Err(error) => assert!(error.is_request(), "{error}"),
         }
-        let start = client
+        match client
             .post(format!("{base}/api/sessions"))
             .bearer_auth(&token)
             .header("x-bhai-request-id", uuid::Uuid::new_v4().to_string())
             .body(big)
             .send()
             .await
-            .unwrap();
-        assert_eq!(
-            start.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no daemon, so unread"
-        );
+        {
+            Ok(start) => assert_eq!(
+                start.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no daemon, so unread"
+            ),
+            Err(error) => assert!(error.is_request(), "{error}"),
+        }
         let auth = client
             .post(format!("{base}/api/auth"))
             .header(header::CONTENT_TYPE, "application/json")

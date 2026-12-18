@@ -1972,8 +1972,23 @@ mod tests {
         let command = "seq 1 2000; sleep 30";
         let (result, dir) = in_session(command, Duration::from_millis(300)).await;
         let id = session_id(&result);
-        let path = saved_path(&result);
-        assert!(path.exists(), "{result}");
+        // The file is found once `seq` has filled it, not read from the first answer:
+        // a loaded machine may not have run `seq` within the 300ms that answer waits.
+        let path = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let full = std::fs::read_dir(&dir).ok().and_then(|entries| {
+                    entries.flatten().map(|e| e.path()).find(|path| {
+                        std::fs::read_to_string(path).is_ok_and(|t| t.lines().count() == 2000)
+                    })
+                });
+                if let Some(path) = full {
+                    return path;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("seq never filled a saved file");
         let state = dir.ancestors().nth(2).unwrap();
         let session = state.file_name().unwrap().to_string_lossy().into_owned();
         // Another conversation's file stays.

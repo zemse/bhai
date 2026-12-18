@@ -4352,7 +4352,10 @@ mod tests {
         app.entries().push(call("bash", "git status"));
         app.entries()
             .push(call("register_skills", "register_skills chrome"));
-        app.entries().push(call("read", "read /tmp/x.rs"));
+        // A path that exists is drawn as a link, so this one is under a directory that
+        // cannot, rather than a fixed one like /tmp/x.rs that anything may create.
+        let read = format!("read /{}/x.rs", uuid::Uuid::new_v4().simple());
+        app.entries().push(call("read", &read));
         app.entries().push(call("agent", "agent worker: check it"));
         let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
@@ -4361,7 +4364,7 @@ mod tests {
         // Only the shell gets the shell's prompt.
         assert!(!text.contains("$ register_skills"), "{text}");
         assert!(text.contains("✦ register_skills chrome\n"), "{text}");
-        assert!(text.contains("▸ read /tmp/x.rs\n"), "{text}");
+        assert!(text.contains(&format!("▸ {read}\n")), "{text}");
         assert!(text.contains("⇢ agent worker: check it\n"), "{text}");
     }
 

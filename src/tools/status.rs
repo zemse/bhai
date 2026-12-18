@@ -134,44 +134,50 @@ impl Tool for Status {
     }
 
     fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, (String, bool)> {
-        Box::pin(async move {
-            let children = self
-                .children
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .filter(|child| {
-                    self.cancel.running(&child.id) || self.cancel.awaiting_result(&child.id)
-                })
-                .map(|child| {
-                    let state = if self.cancel.running(&child.id) {
-                        "running"
-                    } else {
-                        "report_queued"
-                    };
-                    json!({"id": child.id, "task": brief(&child.description), "state": state})
-                })
-                .collect();
-            let monitors = self.monitors.as_ref().map_or_else(Vec::new, |m| m.views());
-            let mut out = snapshot(bash::kept(), children, monitors);
-            if let Some(context) = self
-                .context
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
-                out["context"] = context;
-            }
-            if let Some(quota) = self.quota.snapshot(chrono::Utc::now().timestamp()) {
-                out["rate_limits"] = quota;
-            }
-            let reading = reading(&self.context);
-            let step = reading.map_or(u64::MAX, |(_, window)| window / CONTEXT_STEP);
-            match self.seen.repeat(key(&out), reading.map(|r| r.0), step) {
-                Some(secs) => (unchanged(secs, reading), true),
-                None => (out.to_string(), true),
-            }
-        })
+        Box::pin(async move { self.read(bash::kept()) })
+    }
+}
+
+impl Status {
+    /// The answer, with `kept` as the background commands, which live in one list for
+    /// the whole process.
+    fn read(&self, kept: Vec<bash::Running>) -> (String, bool) {
+        let children = self
+            .children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|child| {
+                self.cancel.running(&child.id) || self.cancel.awaiting_result(&child.id)
+            })
+            .map(|child| {
+                let state = if self.cancel.running(&child.id) {
+                    "running"
+                } else {
+                    "report_queued"
+                };
+                json!({"id": child.id, "task": brief(&child.description), "state": state})
+            })
+            .collect();
+        let monitors = self.monitors.as_ref().map_or_else(Vec::new, |m| m.views());
+        let mut out = snapshot(kept, children, monitors);
+        if let Some(context) = self
+            .context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            out["context"] = context;
+        }
+        if let Some(quota) = self.quota.snapshot(chrono::Utc::now().timestamp()) {
+            out["rate_limits"] = quota;
+        }
+        let reading = reading(&self.context);
+        let step = reading.map_or(u64::MAX, |(_, window)| window / CONTEXT_STEP);
+        match self.seen.repeat(key(&out), reading.map(|r| r.0), step) {
+            Some(secs) => (unchanged(secs, reading), true),
+            None => (out.to_string(), true),
+        }
     }
 }
 
@@ -282,7 +288,7 @@ mod tests {
                 ..crate::compact::Limits::default()
             };
             *status.context.lock().unwrap() = Some(context(input, limits, "any", estimated));
-            let (text, ok) = status.execute(&json!({})).await;
+            let (text, ok) = status.read(Vec::new());
             assert!(ok);
             let value: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(value["context"]["percent"], json!(percent));
@@ -305,7 +311,7 @@ mod tests {
             quota: Arc::default(),
             seen: Seen::default(),
         };
-        let (text, ok) = status.execute(&json!({})).await;
+        let (text, ok) = status.read(Vec::new());
         assert!(ok);
         assert!(
             serde_json::from_str::<Value>(&text)
@@ -325,7 +331,7 @@ mod tests {
             }),
             ..RateLimits::default()
         });
-        let (text, ok) = status.execute(&json!({})).await;
+        let (text, ok) = status.read(Vec::new());
         assert!(ok);
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["rate_limits"]["primary"]["used_percent"], 98.5);
@@ -397,10 +403,10 @@ mod tests {
             window: Some(200_000),
             ..crate::compact::Limits::default()
         };
-        let args = json!({});
         let read = |input| {
             *status.context.lock().unwrap() = Some(context(input, limits, "any", false));
-            status.execute(&args)
+            // Not the process's own commands: other tests keep theirs running meanwhile.
+            std::future::ready(status.read(Vec::new()))
         };
         let full = |text: &str| serde_json::from_str::<Value>(text).is_ok();
         let child = status.cancel.child("c1");
@@ -524,7 +530,7 @@ tokens. Child reports and monitor hooks arrive as messages without polling."
                 ..ChildUsage::default()
             },
         ]);
-        let (text, success) = status.execute(&json!({})).await;
+        let (text, success) = status.read(Vec::new());
         assert!(success);
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
@@ -533,7 +539,7 @@ tokens. Child reports and monitor hooks arrive as messages without polling."
                 {"id": "active", "task": "review changes", "state": "running"}
             ])
         );
-        let (text, success) = status.execute(&json!({})).await;
+        let (text, success) = status.read(Vec::new());
         assert!(success);
         assert!(
             text.starts_with("Unchanged since the status read"),
@@ -542,7 +548,7 @@ tokens. Child reports and monitor hooks arrive as messages without polling."
         assert_eq!(status.children.lock().unwrap().len(), 2);
         assert!(status.cancel.running("active"));
         drop(active);
-        let (text, _) = status.execute(&json!({})).await;
+        let (text, _) = status.read(Vec::new());
         let value: Value = serde_json::from_str(&text).unwrap();
         assert!(value.get("children").is_none());
     }
@@ -563,13 +569,13 @@ tokens. Child reports and monitor hooks arrive as messages without polling."
             ..ChildUsage::default()
         });
         status.cancel.expect_result("abcdef");
-        let (text, ok) = status.execute(&json!({})).await;
+        let (text, ok) = status.read(Vec::new());
         assert!(ok);
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["children"][0]["state"], "report_queued");
         assert!(status.cancel.has_children());
         status.cancel.acknowledge_result("abcdef");
-        let (text, _) = status.execute(&json!({})).await;
+        let (text, _) = status.read(Vec::new());
         assert!(
             serde_json::from_str::<Value>(&text)
                 .unwrap()
