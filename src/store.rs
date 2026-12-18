@@ -1,12 +1,14 @@
 //! What the relay keeps across restarts: one JSON file per record under `--data`, and
 //! memory only without it. Nothing here is session content: a device's push tokens, its
-//! mode and its quiet hours.
+//! mode and its quiet hours, and the notes it sealed before sending them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::{Deserialize, Serialize};
 
 /// Device records in all, and for one machine. Past either a new device is refused
@@ -18,6 +20,13 @@ const MACHINE_LEN: usize = 64;
 const DEVICE_LEN: usize = 32;
 /// A device token is hex: 64 characters today, longer for a Live Activity.
 const TOKEN_MAX: usize = 512;
+/// The sealed bytes of one note, the notes one device keeps and their sealed bytes in
+/// all, and the devices that keep any. Past the last a device with none is refused
+/// rather than another's dropped.
+pub(crate) const NOTE_BYTES: usize = 4096;
+const NOTES_PER_DEVICE: usize = 200;
+const NOTE_BYTES_PER_DEVICE: usize = 128 * 1024;
+const NOTE_OWNERS: usize = 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
@@ -116,11 +125,40 @@ impl Device {
     }
 }
 
+/// One note as its device sealed it. The relay has no key that opens it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Note {
+    /// The sealed bytes, base64url without padding.
+    pub ciphertext: String,
+    /// When the relay took it, in Unix seconds.
+    pub updated: u64,
+}
+
+impl Note {
+    /// How many sealed bytes `ciphertext` is, if it is base64url of at least one.
+    pub fn sealed(ciphertext: &str) -> Option<usize> {
+        let bytes = B64.decode(ciphertext).ok()?;
+        (!bytes.is_empty()).then_some(bytes.len())
+    }
+
+    pub fn size(&self) -> usize {
+        self.ciphertext.len() * 3 / 4
+    }
+
+    /// `id` as notes are named, if it is a UUID: lowercase, with hyphens.
+    pub fn id(id: &str) -> Option<String> {
+        let id = uuid::Uuid::parse_str(id).ok()?;
+        Some(id.hyphenated().to_string())
+    }
+}
+
 /// Why a record was not changed.
 #[derive(Debug)]
 pub(crate) enum Refusal {
     /// No room for another device.
     Full,
+    /// The device's own notes are at their cap.
+    Crowded,
     Disk(anyhow::Error),
 }
 
@@ -130,6 +168,9 @@ pub(crate) struct Store {
     dir: Option<PathBuf>,
     /// By machine id and device id.
     devices: Mutex<HashMap<(String, String), Device>>,
+    /// By device id, then note id. A device is its key, whichever machine it logged in
+    /// for, so its notes are not one machine's.
+    notes: Mutex<HashMap<String, BTreeMap<String, Note>>>,
     /// Held across a change and its file, so files land in the order memory changed.
     writing: Mutex<()>,
 }
@@ -185,6 +226,53 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+/// The folders of `root` whose names `named` takes.
+fn folders(root: &Path, named: impl Fn(&str) -> bool) -> Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    for folder in std::fs::read_dir(root)? {
+        let folder = folder?;
+        let Some(name) = folder.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if named(&name) && folder.file_type()?.is_dir() {
+            found.push((name, folder.path()));
+        }
+    }
+    Ok(found)
+}
+
+/// The records in `dir`, each a file `<id>.json` whose id `named` takes. A file that
+/// does not read as a record is said and left alone; a write that never finished is
+/// removed.
+fn records<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    named: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, T)>> {
+    let mut found = Vec::new();
+    for file in std::fs::read_dir(dir)? {
+        let path = file?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name.starts_with('.') && name.ends_with(".tmp")) {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let Some(id) = name
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| named(id))
+        else {
+            continue;
+        };
+        let record = std::fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| Ok(serde_json::from_slice::<T>(&bytes)?));
+        match record {
+            Ok(record) => found.push((id.to_string(), record)),
+            Err(error) => eprintln!("bhai: relay skips {}: {error}", path.display()),
+        }
+    }
+    Ok(found)
+}
+
 impl Store {
     /// The records under `dir`, which is made if missing. A file that does not read as
     /// a record is said and left alone; a write that never finished is removed.
@@ -193,43 +281,28 @@ impl Store {
         let root = dir.join("devices");
         private_dir(&root)?;
         let mut devices = HashMap::new();
-        for machine in std::fs::read_dir(&root)? {
-            let machine = machine?;
-            let Some(machine_id) = machine.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if !named(&machine_id, MACHINE_LEN) || !machine.file_type()?.is_dir() {
-                continue;
+        for (machine, folder) in folders(&root, |name| named(name, MACHINE_LEN))? {
+            for (device, record) in records::<Device>(&folder, |id| named(id, DEVICE_LEN))? {
+                devices.insert((machine.clone(), device), record);
             }
-            for file in std::fs::read_dir(machine.path())? {
-                let path = file?.path();
-                let name = path.file_name().and_then(|name| name.to_str());
-                if name.is_some_and(|name| name.starts_with('.') && name.ends_with(".tmp")) {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
-                let Some(device_id) = name
-                    .and_then(|name| name.strip_suffix(".json"))
-                    .filter(|id| named(id, DEVICE_LEN))
-                else {
-                    continue;
-                };
-                let record = std::fs::read(&path)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|bytes| Ok(serde_json::from_slice::<Device>(&bytes)?));
-                match record {
-                    Ok(record) => {
-                        devices.insert((machine_id.clone(), device_id.to_string()), record);
-                    }
-                    Err(error) => {
-                        eprintln!("bhai: relay skips {}: {error}", path.display());
-                    }
-                }
+        }
+        let root = dir.join("notes");
+        private_dir(&root)?;
+        let mut notes = HashMap::new();
+        for (device, folder) in folders(&root, |name| named(name, DEVICE_LEN))? {
+            let kept: BTreeMap<String, Note> =
+                records::<Note>(&folder, |id| Note::id(id).as_deref() == Some(id))?
+                    .into_iter()
+                    .filter(|(_, note)| Note::sealed(&note.ciphertext).is_some())
+                    .collect();
+            if !kept.is_empty() {
+                notes.insert(device, kept);
             }
         }
         Ok(Self {
             dir: Some(dir.to_path_buf()),
             devices: Mutex::new(devices),
+            notes: Mutex::new(notes),
             writing: Mutex::default(),
         })
     }
@@ -303,6 +376,107 @@ impl Store {
         }
         lock(&self.devices).insert(key, new.clone());
         Ok(new)
+    }
+
+    /// How many devices keep notes.
+    pub fn noted(&self) -> usize {
+        lock(&self.notes).len()
+    }
+
+    /// A device's notes, by id.
+    pub fn notes(&self, device: &str) -> Vec<(String, Note)> {
+        lock(&self.notes)
+            .get(device)
+            .map(|notes| {
+                notes
+                    .iter()
+                    .map(|(id, note)| (id.clone(), note.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn note_path(&self, device: &str, id: &str) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        Some(dir.join("notes").join(device).join(format!("{id}.json")))
+    }
+
+    /// Keep `ciphertext` as a device's note `id`, in place of the one it had under that
+    /// id, and answer the note. The same bytes again change nothing. The file is
+    /// written before memory changes. This writes to disk: call it off the async
+    /// threads.
+    pub fn keep_note(&self, device: &str, id: &str, ciphertext: String) -> Result<Note, Refusal> {
+        let size = Note::sealed(&ciphertext).filter(|size| *size <= NOTE_BYTES);
+        let (true, true, Some(size)) = (
+            named(device, DEVICE_LEN),
+            Note::id(id).as_deref() == Some(id),
+            size,
+        ) else {
+            return Err(Refusal::Disk(anyhow::anyhow!("not a device's note")));
+        };
+        let _writing = lock(&self.writing);
+        {
+            let notes = lock(&self.notes);
+            let mine = notes.get(device);
+            let old = mine.and_then(|mine| mine.get(id));
+            if let Some(old) = old.filter(|old| old.ciphertext == ciphertext) {
+                return Ok(old.clone());
+            }
+            if mine.is_none() && notes.len() >= NOTE_OWNERS {
+                return Err(Refusal::Full);
+            }
+            let count = mine.map_or(0, BTreeMap::len);
+            let bytes: usize = mine.map_or(0, |mine| mine.values().map(Note::size).sum());
+            if (old.is_none() && count >= NOTES_PER_DEVICE)
+                || bytes - old.map_or(0, Note::size) + size > NOTE_BYTES_PER_DEVICE
+            {
+                return Err(Refusal::Crowded);
+            }
+        }
+        let note = Note {
+            ciphertext,
+            updated: crate::e2e::now(),
+        };
+        if let Some(path) = self.note_path(device, id) {
+            let bytes = serde_json::to_vec(&note).map_err(|error| Refusal::Disk(error.into()))?;
+            write(&path, &bytes).map_err(Refusal::Disk)?;
+        }
+        lock(&self.notes)
+            .entry(device.to_string())
+            .or_default()
+            .insert(id.to_string(), note.clone());
+        Ok(note)
+    }
+
+    /// Forget a device's note `id`, and answer whether it had one. This writes to
+    /// disk: call it off the async threads.
+    pub fn drop_note(&self, device: &str, id: &str) -> Result<bool, Refusal> {
+        let _writing = lock(&self.writing);
+        let has = |notes: &HashMap<String, BTreeMap<String, Note>>| {
+            notes.get(device).is_some_and(|mine| mine.contains_key(id))
+        };
+        if !has(&lock(&self.notes)) {
+            return Ok(false);
+        }
+        if let Some(path) = self.note_path(device, id) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Refusal::Disk(error.into())),
+            }
+        }
+        let mut notes = lock(&self.notes);
+        if let Some(mine) = notes.get_mut(device) {
+            mine.remove(id);
+            if mine.is_empty() {
+                notes.remove(device);
+                // The folder goes with its last note; one that will not go is harmless.
+                if let Some(folder) = self.note_path(device, id).as_deref().and_then(Path::parent) {
+                    let _ = std::fs::remove_dir(folder);
+                }
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -491,5 +665,91 @@ mod tests {
         for bad in ["", "abc", &"g".repeat(64), &"a".repeat(513), "ab/../cd"] {
             assert!(!Token::shaped(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn notes_are_kept_by_device_capped_and_gone_when_dropped() {
+        let dir = crate::tools::temp_dir().join("data");
+        let store = Store::open(&dir).unwrap();
+        let d = device(2);
+        let id = |n: usize| format!("00000000-0000-4000-8000-{n:012x}");
+        let sealed = |byte: u8, len: usize| B64.encode(vec![byte; len]);
+        let first = store.keep_note(&d, &id(1), sealed(1, 30)).unwrap();
+        assert_eq!(first.size(), 30);
+        let file = dir.join("notes").join(&d).join(format!("{}.json", id(1)));
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(file.parent().unwrap()), 0o700);
+        // The same bytes again write nothing; other bytes take the note's place.
+        let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(store.keep_note(&d, &id(1), sealed(1, 30)).unwrap(), first);
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            before
+        );
+        assert_eq!(
+            store.keep_note(&d, &id(1), sealed(2, 31)).unwrap().size(),
+            31
+        );
+        assert_eq!(store.notes(&d).len(), 1);
+
+        // A device keeps so many, whatever their size, and another has its own room.
+        for n in 2..=NOTES_PER_DEVICE {
+            store.keep_note(&d, &id(n), sealed(3, 1)).unwrap();
+        }
+        let one_more = store.keep_note(&d, &id(NOTES_PER_DEVICE + 1), sealed(3, 1));
+        assert!(matches!(one_more, Err(Refusal::Crowded)));
+        assert!(store.keep_note(&d, &id(2), sealed(4, 2)).is_ok());
+        assert!(store.keep_note(&device(3), &id(1), sealed(5, 5)).is_ok());
+        assert_eq!(store.noted(), 2);
+
+        // What is no note never becomes a path.
+        for (device, id, ciphertext) in [
+            ("../x".to_string(), id(1), sealed(1, 1)),
+            (d.clone(), "../x".to_string(), sealed(1, 1)),
+            (d.clone(), id(0xab).to_uppercase(), sealed(1, 1)),
+            (d.clone(), id(1), String::new()),
+            (d.clone(), id(1), "a/b+".to_string()),
+            (d.clone(), id(1), sealed(1, NOTE_BYTES + 1)),
+        ] {
+            assert!(matches!(
+                store.keep_note(&device, &id, ciphertext),
+                Err(Refusal::Disk(_))
+            ));
+        }
+
+        // A restart reads them, stepping over what is no note; dropped ones are gone,
+        // and the folder with the last.
+        let folder = file.parent().unwrap();
+        std::fs::write(folder.join(".abc.tmp"), b"{").unwrap();
+        std::fs::write(folder.join(format!("{}.json", id(999))), b"not json").unwrap();
+        std::fs::write(folder.join("note.json"), b"{}").unwrap();
+        let again = Store::open(&dir).unwrap();
+        assert_eq!(again.notes(&d), store.notes(&d));
+        assert_eq!(again.notes(&d).len(), NOTES_PER_DEVICE);
+        assert!(!folder.join(".abc.tmp").exists());
+        assert!(again.drop_note(&device(3), &id(1)).unwrap());
+        assert!(!again.drop_note(&device(3), &id(1)).unwrap());
+        assert!(!dir.join("notes").join(device(3)).exists());
+        assert_eq!(Store::open(&dir).unwrap().noted(), 1);
+    }
+
+    #[test]
+    fn only_so_many_devices_keep_notes() {
+        let store = Store::default();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let device = |n: usize| format!("{n:032x}");
+        for n in 0..NOTE_OWNERS {
+            store.keep_note(&device(n), id, "AA".to_string()).unwrap();
+        }
+        let full = store.keep_note(&device(NOTE_OWNERS), id, "AA".to_string());
+        assert!(matches!(full, Err(Refusal::Full)));
+        // One that keeps notes already still does, and one that drops its last makes room.
+        assert!(store.keep_note(&device(0), id, "AQ".to_string()).is_ok());
+        assert!(store.drop_note(&device(1), id).unwrap());
+        assert!(
+            store
+                .keep_note(&device(NOTE_OWNERS), id, "AA".to_string())
+                .is_ok()
+        );
     }
 }

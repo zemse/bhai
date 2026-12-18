@@ -6,7 +6,7 @@ how a phone reaches bhai sessions on a laptop, what each part can see and do, an
 
 - **the machine key**, `~/.bhai/control-key.pem`: one ECDSA P-256 key per user per machine, mode 600. the relay knows a machine only by this key's public half (the machine id is its SHA-256). it signs the machine's relay logins, pairing answers, device certificates and handshakes, and it never leaves the machine on the paired-device path.
 - **a device key**: each phone makes its own P-256 signing key (the iOS app keeps it in the Secure Enclave) and is paired with a machine by a yes typed on that machine. the machine lists its devices in `~/.bhai/devices.json`, mode 600.
-- **the relay**, `bhai relay`, behind an HTTPS proxy: the meeting point. machines dial out to it over WebSocket, phones call its `/api` routes, and it carries requests between them. it never needs model credentials or a machine's or a phone's private key. it keeps what a phone registers for pushes, and sends them when it is given an APNs key; see "pushes".
+- **the relay**, `bhai relay`, behind an HTTPS proxy: the meeting point. machines dial out to it over WebSocket, phones call its `/api` routes, and it carries requests between them. it never needs model credentials or a machine's or a phone's private key. it keeps what a phone registers for pushes, and sends them when it is given an APNs key; see "pushes". it also keeps a phone's notes, sealed by the phone; see "notes".
 - **the machine daemon**, `bhai daemon`: one per user, started at login or by the first `--rc` or `bhai pair`. it holds one link to the relay, lists every live session on the machine, starts new ones in allowed folders, stops them, forwards each session's control routes, answers pairing, and opens the end-to-end channels.
 - **a session's own link**: a `--rc` session links to the relay itself only when no daemon carries it there. it carries only the legacy machine-key path, never a paired device.
 
@@ -30,7 +30,7 @@ grants expire after 12 hours, and are capped per address and per machine, as are
 
 ## what the relay sees
 
-on the paired-device path: which machine, which device (its certificate travels in the clear at login and in each hello: device id, name, public keys and pairing time), how large each request and reply is, and when. not the routes, not prompts, transcripts, tool output, files, titles, project paths or folders. every request is sealed on the phone and opened on the machine, under keys agreed through the relay that the relay cannot work out, and a relay that changes, replays or invents a frame is refused. it can still drop or delay traffic. it also holds what the phone registers with it in the clear: its push tokens, its mode and its quiet hours. and the machine's daemon tells it, so it can push: how many sessions wait on an answer and how many work, an opaque key for each one waiting with how risky its approval looks (low, medium or high), and the ids of the devices still paired. during pairing it sees the phone's name and public key and both nonces, which is fine: the code binds the phone to the request the machine shows, and it is not a secret.
+on the paired-device path: which machine, which device (its certificate travels in the clear at login and in each hello: device id, name, public keys and pairing time), how large each request and reply is, and when. not the routes, not prompts, transcripts, tool output, files, titles, project paths or folders. every request is sealed on the phone and opened on the machine, under keys agreed through the relay that the relay cannot work out, and a relay that changes, replays or invents a frame is refused. it can still drop or delay traffic. it also holds what the phone registers with it in the clear: its push tokens, its mode and its quiet hours. of a phone's notes it holds the sealed bytes, and so how many there are, how large each is and when it changed, never what one says. and the machine's daemon tells it, so it can push: how many sessions wait on an answer and how many work, an opaque key for each one waiting with how risky its approval looks (low, medium or high), and the ids of the devices still paired. during pairing it sees the phone's name and public key and both nonces, which is fine: the code binds the phone to the request the machine shows, and it is not a secret.
 
 on the legacy path: everything. TLS ends at the relay's proxy, and the relay reads every request and reply in the clear, and can act as the phone, because the phone holds the machine key and the relay serves the page that holds it in a browser.
 
@@ -83,6 +83,18 @@ a push says nothing about a session: an alert is the title `bhai`, a count (`2 s
 the machine's daemon says when to. it follows its own list of cards, and whenever what it would say changes (after a second for changes to settle), and every 25s regardless, it sends the relay a frame on its link: how many sessions wait on an approval, how many work, a key and a risk level for each one waiting, and the ids of the devices `~/.bhai/devices.json` lists as not revoked. it sends them only to a relay that answered its link's upgrade with `x-bhai-relay: attention`, so a relay from before, which would drop the link at a frame it cannot read, gets none.
 
 the relay tells only the devices the frame lists, which is how a revoked phone, whose certificate still logs in, is told nothing. each is told of what newly waits by one alert, however many are new, as its mode allows: `desk`, `away` and `drive` get the alert; `sleep`, and any mode inside its quiet hours, gets one only when one of the new approvals is `high` risk. a phone is not told later of what it slept through. the counts go to each listed device's Live Activity when the number waiting changes, and at most every 10s when only the number working does.
+
+## notes
+
+a phone keeps its notes (what its owner decided, what to follow up) on the relay so they outlive the app, as bytes it sealed itself under a key the relay never gets: `GET`, `POST` and `DELETE /api/device/notes`, see [device state](#device-state). the relay holds each note's bytes, a size and the time it took them, in memory or with `--data` as `DIR/notes/<device id>/<note id>.json`, private as the device records are.
+
+notes belong to the device key, not to a machine: they are kept under the device id, the hash of the phone's public key, and the grant only has to be that key's, whichever machine it logged in for. so a phone that pairs several machines under one key reads the same notes through any of them, and they stay when one machine is unpaired. a phone that makes a key per machine has one set of notes per key, and picks the one it keeps them under. revoking a device on a machine does not take its notes from it: they are its own, and the relay cannot tell a revoked device by its certificate anyway.
+
+a note is at most 4096 sealed bytes, a device keeps at most 200 of them and 128 KiB in all (429 past either: delete some), and at most 1024 devices keep notes on one relay, past which a device with none is refused (429) rather than another's dropped.
+
+## panic
+
+freezing every machine at once is the phone's to do, not the relay's: it sends `POST /freeze` end to end to each machine it is paired with, all at the same time, and shows each one's answer. the relay has no panic route, because it has nothing a machine would take one from: a paired machine acts only on frames a device sealed, the device id it records (`x-bhai-device`) is the one its own channel proved, and a relay that could order a freeze by itself could also interrupt every session of every machine whenever it liked. so the relay sees a panic as it sees any request, as frames it cannot read, and keeps no log of one. what was frozen and by which device is in each machine's own audit log, as a `POST /freeze`. a machine that is offline cannot be frozen and answers 503 `machine daemon is offline` from the relay; its sessions go on until the phone reaches it.
 
 ## the daemon
 
@@ -336,7 +348,7 @@ the daemon records every remote POST, after it is answered, as a line of `~/.bha
 
 ### device state
 
-what a phone tells the relay itself, outside any channel, with the device login's bearer token. each body is JSON of at most 4096 bytes. the record is per machine: a phone paired with two machines registers with each, under each one's token.
+what a phone tells the relay itself, outside any channel, with the device login's bearer token. each body is JSON of at most 4096 bytes (8192 for a note). the push tokens, mode and quiet hours are a record per machine: a phone paired with two machines registers with each, under each one's token. the notes are the device key's, the same under any of its tokens.
 
 `POST <origin>/api/device/push` registers APNs tokens:
 
@@ -382,7 +394,23 @@ a Live Activity update goes to the `liveactivity` token with `apns-push-type: li
 
 either field may be left out to keep what is there, and `"quiet": null` ends quiet hours. `start` and `end` are minutes of the day (0 to 1439) on the phone's clock, quiet from `start` up to `end`, past midnight when `end` is the smaller; `offset` is the phone's minutes east of UTC (-720 to 840), so send it again when the time zone or daylight saving changes. 200 answers `{"mode", "quiet"}`, as does `GET <origin>/api/device/mode`; a phone that never said is `away` with `"quiet": null`.
 
-refusals are `{"error"}`: 400 (a malformed body, token, mode or quiet hours), 401 (log in again), 403 (a grant that is not a paired device's), 413, 429 (too many devices registered), 500 (the relay could not write the record).
+`POST <origin>/api/device/notes` keeps one note:
+
+```json
+{"id": "<uuid>", "ciphertext": "<b64, 1 to 4096 bytes>"}
+```
+
+`id` is the phone's own name for the note, a UUID in any case, answered and listed in lowercase; a note sent under an id it has replaces that one, and the same bytes again change nothing. `ciphertext` is whatever the phone sealed: the relay never opens it, so the scope, the text and the phone's own times go inside. seal it under a key that outlives the app (CryptoKit: a 32-byte `SymmetricKey` kept in the keychain, `AES.GCM.seal(note, using: key).combined`, which is a fresh nonce, the ciphertext and the tag), not under a channel's keys, which last a session. 200 answers `{"id", "updated", "size"}`, `updated` being the relay's clock in unix seconds when it took the bytes and `size` their length.
+
+`GET <origin>/api/device/notes` answers all of them, ordered by id:
+
+```json
+{"notes": [{"id": "<uuid>", "updated": <unix seconds>, "size": <bytes>, "ciphertext": "<b64>"}]}
+```
+
+`DELETE <origin>/api/device/notes?id=<uuid>` forgets one and answers `{"deleted": true}`, or `false` when there was no such note.
+
+refusals are `{"error"}`: 400 (a malformed body, token, mode, quiet hours or note), 401 (log in again), 403 (a grant that is not a paired device's), 413 (a body or a note too large), 429 (too many devices registered, or this device's notes at their cap of 200 notes or 128 KiB: delete some), 500 (the relay could not write the record).
 
 ### attention frames
 

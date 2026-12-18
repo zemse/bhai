@@ -45,6 +45,8 @@ const LINKS_PER_MACHINE: usize = 64;
 /// Requests waiting on laptops, in all and for one machine.
 const REQUESTS: usize = 256;
 const REQUESTS_PER_MACHINE: usize = 16;
+/// The body of one note: its sealed bytes in base64, and the JSON around them.
+const NOTE_BODY: usize = 8192;
 /// End-to-end requests one paired device may have in flight.
 const REQUESTS_PER_DEVICE: usize = 8;
 const AUTH_TTL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -625,8 +627,9 @@ pub async fn serve(options: Options) -> Result<()> {
     );
     match &options.data {
         Some(dir) => eprintln!(
-            "bhai: relay keeps {} device records in {}",
+            "bhai: relay keeps {} device records and the notes of {} devices in {}",
             store.len(),
+            store.noted(),
             dir.display()
         ),
         None => eprintln!("bhai: relay keeps device records in memory only (no --data)"),
@@ -730,6 +733,13 @@ fn router(hub: Arc<Hub>) -> Router {
             get(device_mode)
                 .post(set_mode)
                 .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/device/notes",
+            get(device_notes)
+                .post(keep_note)
+                .delete(drop_note)
+                .layer(DefaultBodyLimit::max(NOTE_BODY)),
         )
         .route("/connect", get(connect))
         .route("/daemon", get(attach_daemon))
@@ -1300,21 +1310,20 @@ fn device_of(hub: &Hub, headers: &HeaderMap) -> Result<(String, String), Refused
     Err((StatusCode::UNAUTHORIZED, "authenticate again"))
 }
 
-/// Change a device's record off the async threads, since it is written to disk.
-async fn update_device(
-    hub: &Arc<Hub>,
-    machine: String,
-    device: String,
-    change: impl FnOnce(&mut crate::store::Device) + Send + 'static,
-) -> Result<crate::store::Device, Refused> {
-    let store = Arc::clone(&hub.push.store);
-    let updated =
-        tokio::task::spawn_blocking(move || store.update(&machine, &device, change)).await;
-    match updated {
+/// What the store answered a change made off the async threads, or why the relay
+/// could not keep it.
+fn kept<T>(
+    changed: Result<Result<T, crate::store::Refusal>, tokio::task::JoinError>,
+) -> Result<T, Refused> {
+    match changed {
         Ok(Ok(record)) => Ok(record),
         Ok(Err(crate::store::Refusal::Full)) => Err((
             StatusCode::TOO_MANY_REQUESTS,
             "too many devices are registered",
+        )),
+        Ok(Err(crate::store::Refusal::Crowded)) => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "this device keeps too many notes: delete some",
         )),
         Ok(Err(crate::store::Refusal::Disk(error))) => {
             eprintln!("bhai: relay could not keep a device record: {error:#}");
@@ -1328,6 +1337,17 @@ async fn update_device(
             "the relay could not keep that",
         )),
     }
+}
+
+/// Change a device's record off the async threads, since it is written to disk.
+async fn update_device(
+    hub: &Arc<Hub>,
+    machine: String,
+    device: String,
+    change: impl FnOnce(&mut crate::store::Device) + Send + 'static,
+) -> Result<crate::store::Device, Refused> {
+    let store = Arc::clone(&hub.push.store);
+    kept(tokio::task::spawn_blocking(move || store.update(&machine, &device, change)).await)
 }
 
 /// What a device may read back of its push registration: which kinds it has a token
@@ -1490,6 +1510,101 @@ async fn set_mode(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
     .await;
     match updated {
         Ok(record) => mode_state(Some(&record)),
+        Err(why) => refused(why),
+    }
+}
+
+fn note_state(id: &str, note: &crate::store::Note) -> Value {
+    json!({"id": id, "updated": note.updated, "size": note.size()})
+}
+
+/// `GET /api/device/notes`: the calling device's notes, as it sealed them. They are
+/// kept by device id, so whichever machine the grant is for, a device reads its own.
+async fn device_notes(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
+    let (_, device) = match device_of(&hub, &headers) {
+        Ok(found) => found,
+        Err(why) => return refused(why),
+    };
+    let notes: Vec<Value> = hub
+        .push
+        .store
+        .notes(&device)
+        .iter()
+        .map(|(id, note)| {
+            let mut state = note_state(id, note);
+            state["ciphertext"] = json!(note.ciphertext);
+            state
+        })
+        .collect();
+    Json(json!({"notes": notes})).into_response()
+}
+
+/// `POST /api/device/notes`: keep a note under the id the device gives it, in place of
+/// the one it had there.
+#[derive(Deserialize)]
+struct SealedNote {
+    id: String,
+    ciphertext: String,
+}
+
+async fn keep_note(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) -> Response {
+    let (_, device) = match device_of(&hub, &headers) {
+        Ok(found) => found,
+        Err(why) => return refused(why),
+    };
+    let sealed = serde_json::from_slice(&body)
+        .ok()
+        .and_then(|SealedNote { id, ciphertext }| {
+            let size = crate::store::Note::sealed(&ciphertext)?;
+            Some((crate::store::Note::id(&id)?, ciphertext, size))
+        });
+    let Some((id, ciphertext, size)) = sealed else {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "expected {\"id\": a UUID, \"ciphertext\": base64url without padding}",
+        );
+    };
+    if size > crate::store::NOTE_BYTES {
+        return failure(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a note is at most 4096 bytes",
+        );
+    }
+    let store = Arc::clone(&hub.push.store);
+    let named = id.clone();
+    let saved =
+        tokio::task::spawn_blocking(move || store.keep_note(&device, &named, ciphertext)).await;
+    match kept(saved) {
+        Ok(note) => Json(note_state(&id, &note)).into_response(),
+        Err(why) => refused(why),
+    }
+}
+
+#[derive(Deserialize)]
+struct NoteId {
+    id: String,
+}
+
+/// `DELETE /api/device/notes?id=<id>`: forget one note.
+async fn drop_note(
+    State(hub): State<Arc<Hub>>,
+    headers: HeaderMap,
+    query: Result<Query<NoteId>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let (_, device) = match device_of(&hub, &headers) {
+        Ok(found) => found,
+        Err(why) => return refused(why),
+    };
+    let id = query
+        .ok()
+        .and_then(|Query(NoteId { id })| crate::store::Note::id(&id));
+    let Some(id) = id else {
+        return failure(StatusCode::BAD_REQUEST, "expected ?id=<the note's UUID>");
+    };
+    let store = Arc::clone(&hub.push.store);
+    let dropped = tokio::task::spawn_blocking(move || store.drop_note(&device, &id)).await;
+    match kept(dropped) {
+        Ok(deleted) => Json(json!({"deleted": deleted})).into_response(),
         Err(why) => refused(why),
     }
 }
@@ -4977,5 +5092,250 @@ mod tests {
         for daemon in daemons {
             daemon.abort();
         }
+    }
+
+    /// A grant at `base` for the phone holding `device`, paired with `machine`.
+    async fn paired_as(
+        client: &reqwest::Client,
+        base: &str,
+        machine: &Identity,
+        device: &crate::e2e::SigningKey,
+    ) -> String {
+        let certificate = crate::e2e::Certificate::issue(
+            &machine.signing_key().unwrap(),
+            &device.public(),
+            "phone",
+            crate::e2e::now(),
+        )
+        .unwrap();
+        login_device(client, base, device, &certificate)
+            .await
+            .unwrap()
+    }
+
+    /// What `method` on `path` at `base` answers `token`, with `body` if there is one.
+    async fn ask(
+        client: &reqwest::Client,
+        method: Method,
+        base: &str,
+        token: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut request = client
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(token);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn a_device_keeps_sealed_notes_that_are_its_keys_and_survive_a_restart() {
+        let dir = crate::tools::temp_dir().join("data");
+        let hub = |dir: &Path| Hub {
+            push: crate::push::Sender::new(Arc::new(crate::store::Store::open(dir).unwrap()), None),
+            ..Hub::default()
+        };
+        let (base, _) = relay_over(hub(&dir)).await;
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let (machine, other_machine) = (identity(), identity());
+        let phone = crate::e2e::SigningKey::generate().unwrap();
+        let device = crate::e2e::device_id(&phone.public());
+        let token = paired_as(&client, &base, &machine, &phone).await;
+        let notes = "/api/device/notes";
+        let get = async |base: &str, token: &str| {
+            ask(&client, Method::GET, base, token, notes, None).await
+        };
+        let post = async |token: &str, body: Value| {
+            ask(&client, Method::POST, &base, token, notes, Some(body)).await
+        };
+        let delete = async |token: &str, query: &str| {
+            let path = format!("{notes}{query}");
+            ask(&client, Method::DELETE, &base, token, &path, None).await
+        };
+        let sealed = |byte: u8, len: usize| B64.encode(vec![byte; len]);
+        let (first, second) = (
+            "0b0e6c1e-58b5-4d0f-9a4f-0d2b8a6f3c11",
+            "7f3d2a90-1c44-4e8b-b1de-5a6c7d8e9f00",
+        );
+
+        assert_eq!(get(&base, &token).await, (200, json!({"notes": []})));
+        // A note is kept under the id the phone gives it, as the bytes it sealed.
+        let (status, kept) = post(&token, json!({"id": first, "ciphertext": sealed(1, 40)})).await;
+        assert_eq!(status, 200);
+        assert_eq!((&kept["id"], &kept["size"]), (&json!(first), &json!(40)));
+        assert!(kept["updated"].as_u64().unwrap() > 0 && kept["ciphertext"].is_null());
+        // The id again replaces it, and an id in capitals is the same id.
+        let (status, kept) = post(
+            &token,
+            json!({"id": first.to_uppercase(), "ciphertext": sealed(2, 41)}),
+        )
+        .await;
+        assert_eq!(
+            (status, &kept["id"], &kept["size"]),
+            (200, &json!(first), &json!(41))
+        );
+        assert_eq!(
+            post(&token, json!({"id": second, "ciphertext": sealed(3, 1)}))
+                .await
+                .0,
+            200
+        );
+        let (_, listed) = get(&base, &token).await;
+        assert_eq!(
+            listed["notes"],
+            json!([
+                {"id": first, "updated": kept["updated"], "size": 41, "ciphertext": sealed(2, 41)},
+                {"id": second, "updated": listed["notes"][1]["updated"], "size": 1,
+                 "ciphertext": sealed(3, 1)},
+            ])
+        );
+
+        // What is no note is refused and changes nothing.
+        for body in [
+            json!({"id": "notes", "ciphertext": sealed(1, 8)}),
+            json!({"id": "../../devices/x", "ciphertext": sealed(1, 8)}),
+            json!({"id": first, "ciphertext": ""}),
+            json!({"id": first, "ciphertext": "not base64!"}),
+            json!({"id": first, "ciphertext": format!("{}=", sealed(1, 8))}),
+            json!({"id": first}),
+            json!({"ciphertext": sealed(1, 8)}),
+            json!("note"),
+        ] {
+            let (status, answer) = post(&token, body.clone()).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(answer["error"].is_string(), "{body}");
+        }
+        assert_eq!(
+            post(&token, json!({"id": first, "ciphertext": sealed(1, 4097)}))
+                .await
+                .0,
+            413
+        );
+        let large = client
+            .post(format!("{base}{notes}"))
+            .bearer_auth(&token)
+            .body(vec![b' '; 16384])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        for query in ["", "?id=notes", "?id=..%2F..%2Fdevices"] {
+            assert_eq!(delete(&token, query).await.0, 400, "{query}");
+        }
+        assert_eq!(get(&base, &token).await.1, listed);
+
+        // Only a paired device keeps notes, and each its own.
+        let controller = login(&client, &base, &machine, "controller").await;
+        let laptop = login(&client, &base, &machine, "laptop").await;
+        let note = json!({"id": second, "ciphertext": sealed(9, 9)});
+        assert_eq!(get(&base, &controller).await.0, 403);
+        assert_eq!(post(&controller, note.clone()).await.0, 403);
+        assert_eq!(delete(&controller, &format!("?id={second}")).await.0, 403);
+        for token in [laptop.as_str(), "nobody"] {
+            assert_eq!(get(&base, token).await.0, 401);
+            assert_eq!(post(token, note.clone()).await.0, 401);
+            assert_eq!(delete(token, &format!("?id={second}")).await.0, 401);
+        }
+        let (stranger_id, stranger) = paired(&client, &base, &machine).await;
+        assert_eq!(get(&base, &stranger).await.1, json!({"notes": []}));
+        assert_eq!(
+            delete(&stranger, &format!("?id={second}")).await,
+            (200, json!({"deleted": false}))
+        );
+        assert_eq!(post(&stranger, note).await.0, 200);
+        // The notes are the key's, not one machine's: the same phone logged in for
+        // another machine it is paired with reads and changes the same ones.
+        let elsewhere = paired_as(&client, &base, &other_machine, &phone).await;
+        assert_eq!(get(&base, &elsewhere).await.1, listed);
+        assert_eq!(
+            delete(&elsewhere, &format!("?id={second}")).await,
+            (200, json!({"deleted": true}))
+        );
+        assert_eq!(
+            delete(&token, &format!("?id={second}")).await,
+            (200, json!({"deleted": false}))
+        );
+        assert_eq!(
+            get(&base, &token).await.1["notes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A device's notes are capped in bytes: a new one is refused, one it has may
+        // still change, and deleting makes room.
+        let full = (128 * 1024 - 41) / 4096;
+        let mut ids = Vec::new();
+        for _ in 0..full {
+            let id = uuid::Uuid::new_v4().to_string();
+            let (status, _) = post(&token, json!({"id": id, "ciphertext": sealed(4, 4096)})).await;
+            assert_eq!(status, 200);
+            ids.push(id);
+        }
+        let more = json!({"id": uuid::Uuid::new_v4().to_string(), "ciphertext": sealed(4, 4096)});
+        let (status, answer) = post(&token, more.clone()).await;
+        assert_eq!(status, 429);
+        assert!(answer["error"].as_str().unwrap().contains("delete some"));
+        assert_eq!(
+            post(&token, json!({"id": ids[0], "ciphertext": sealed(5, 4096)}))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            delete(&token, &format!("?id={}", ids[1])).await.1["deleted"],
+            true
+        );
+        assert_eq!(post(&token, more).await.0, 200);
+        // It is that device's cap, not another's.
+        assert_eq!(
+            post(
+                &stranger,
+                json!({"id": first, "ciphertext": sealed(6, 4096)})
+            )
+            .await
+            .0,
+            200
+        );
+
+        // The files hold only what was sealed, each its owner's alone, and a new relay
+        // reads them.
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = dir
+            .join("notes")
+            .join(&device)
+            .join(format!("{first}.json"));
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(file.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(on_disk["ciphertext"], sealed(2, 41));
+        assert!(
+            !dir.join("notes")
+                .join(&device)
+                .join(format!("{second}.json"))
+                .exists()
+        );
+        assert!(dir.join("notes").join(&stranger_id).is_dir());
+        let before = get(&base, &token).await.1;
+        let (restarted, _) = relay_over(hub(&dir)).await;
+        assert_eq!(get(&restarted, &token).await.0, 401);
+        let again = paired_as(&client, &restarted, &machine, &phone).await;
+        assert_eq!(get(&restarted, &again).await.1, before);
     }
 }
