@@ -968,6 +968,16 @@ async fn a_paired_phone_drives_sessions_end_to_end_and_the_relay_reads_none_of_i
         )
         .await;
     assert_eq!((status, &lost["code"]), (409, &json!("resync")), "{lost}");
+    // The session's card, as a phone's list shows it.
+    let (status, card) = device
+        .call("GET", &format!("/sessions/{id}/card"), Value::Null)
+        .await;
+    assert_eq!(status, 200, "{card}");
+    assert_eq!(
+        (&card["status"], &card["seq"]),
+        (&json!("idle"), &json!(seq)),
+        "{card}"
+    );
 
     // The remote limits hold end to end as on the plain path.
     for (route, body) in [

@@ -158,6 +158,7 @@ pub(crate) fn router(session: Arc<Session>, token: String) -> Router {
         .route("/snapshot", get(snapshot))
         .route("/events", get(events))
         .route("/events/poll", get(poll))
+        .route("/card", get(card))
         .route("/prompt", post(prompt))
         .route("/shell", post(shell))
         .route("/shell/background", post(background_shell))
@@ -770,6 +771,113 @@ async fn poll(State(session): State<Arc<Session>>, Query(query): Query<PollQuery
             return Json(json!({ "cursor": query.since, "events": [] })).into_response();
         }
     }
+}
+
+#[derive(Deserialize)]
+struct CardQuery {
+    since: Option<u64>,
+    #[serde(default)]
+    wait: u64,
+}
+
+/// The session in a few fields, as the machine daemon lists it to a phone. With
+/// `since`, waits up to `wait` seconds while the session's `seq` is still `since`, so a
+/// watcher hears of a change as it happens; any other `since`, as from another run,
+/// answers at once.
+async fn card(State(session): State<Arc<Session>>, Query(query): Query<CardQuery>) -> Response {
+    if let Some(since) = query.since {
+        let mut wake = session.watch_seq();
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(query.wait.min(POLL_WAIT));
+        while session.seq() == since {
+            if tokio::time::timeout_at(deadline, wake.changed())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+    let state = session.state();
+    let title = session.title();
+    let (root, _) = session.roots();
+    Json(session_card(&state, title, root)).into_response()
+}
+
+/// What a phone's list shows of a session: where it is, what it is doing and what it
+/// waits on. `status` is `approval`, `working`, `blocked` or `idle`, in that order of
+/// precedence.
+pub fn session_card(
+    state: &session::State,
+    title: Option<String>,
+    root: &std::path::Path,
+) -> Value {
+    let status = if state.pending.is_some() {
+        "approval"
+    } else if state.working {
+        "working"
+    } else if state
+        .goal
+        .as_ref()
+        .is_some_and(|g| g.state == crate::goal::State::Blocked)
+    {
+        "blocked"
+    } else {
+        "idle"
+    };
+    let plan = state
+        .plan
+        .as_ref()
+        .or_else(|| state.goal.as_ref().and_then(|g| g.plan.as_ref()))
+        .map(|plan| {
+            json!({
+                "done": plan.completed(),
+                "total": plan.steps.len(),
+                "current": plan.current().map(|at| plan.steps[at].step.clone()),
+            })
+        });
+    let goal = state.goal.as_ref().map(|goal| {
+        json!({
+            "objective": goal.objective,
+            "state": goal.state,
+            "note": goal.note,
+        })
+    });
+    let pending = state.pending.as_ref().map(|pending| {
+        // The answers a phone may give: a remembered prefix rule is only for the terminal.
+        let mut options = vec!["approve", "reject"];
+        if pending.offers.exact.is_some() {
+            options.insert(1, "approve_exact");
+        }
+        json!({
+            "id": pending.id,
+            "tool": pending.tool,
+            "command": pending.command,
+            "options": options,
+            "rule": pending.offers.exact,
+            "risk": pending.risk,
+        })
+    });
+    let folder = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string());
+    json!({
+        "title": state.name.clone().or(title),
+        "project": root,
+        "folder": folder,
+        "branch": crate::branch::head(root),
+        "status": status,
+        "working": state.working,
+        "mode": state.mode,
+        "model": state.model,
+        "goal": goal,
+        "plan": plan,
+        "quota": state.quota,
+        "pending": pending,
+        "queued": state.queued.len(),
+        "seq": state.seq,
+    })
 }
 
 /// One thing `/events` sends.
@@ -1723,6 +1831,77 @@ mod tests {
             session.publish(text("x"));
         }
         assert_eq!(poll(1, 0).await.unwrap().status().as_u16(), 409);
+    }
+
+    /// `/card` says what a session waits on, approval first, and with `since` holds its
+    /// answer until the session moves on from that `seq`.
+    #[tokio::test]
+    async fn card_shows_the_pending_approval_and_waits_for_a_change() {
+        let (base, rx_decision, session) = start_session().await;
+        let http = reqwest::Client::new();
+        let card = |query: String| {
+            http.get(format!("{base}/card{query}"))
+                .header(TOKEN_HEADER, TOKEN)
+                .send()
+        };
+        let idle: Value = card(String::new()).await.unwrap().json().await.unwrap();
+        assert_eq!(
+            (&idle["status"], &idle["working"], &idle["model"]),
+            (&json!("idle"), &json!(false), &json!("test-model"))
+        );
+        assert!(idle["pending"].is_null() && idle["plan"].is_null());
+        assert_eq!(idle["seq"], session.seq());
+        assert!(idle["folder"].is_string() && idle["project"].is_string());
+
+        assert_eq!(
+            post(&http, format!("{base}/prompt"), json!({"text": "go"})).await,
+            StatusCode::OK
+        );
+        wait_state(&http, &base, |s| s["pending"]["command"] == "ls").await;
+        let asking: Value = card(String::new()).await.unwrap().json().await.unwrap();
+        assert_eq!(
+            (&asking["status"], &asking["working"]),
+            (&json!("approval"), &json!(true))
+        );
+        let pending = &asking["pending"];
+        assert_eq!(
+            (&pending["id"], &pending["tool"], &pending["command"]),
+            (&json!(1), &json!("bash"), &json!("ls"))
+        );
+        assert_eq!(
+            pending["options"],
+            json!(["approve", "approve_exact", "reject"])
+        );
+        assert_eq!(pending["rule"], "Bash(ls)");
+        assert!(pending["risk"]["level"].is_string(), "{pending}");
+
+        // A seq from elsewhere answers at once; the current one waits for the next change.
+        let seq = asking["seq"].as_u64().unwrap();
+        let other = timeout(WAIT, card(format!("?since={}&wait=20", seq + 100)))
+            .await
+            .expect("a foreign seq waited");
+        assert_eq!(other.unwrap().json::<Value>().await.unwrap()["seq"], seq);
+        let waiting = tokio::spawn(card(format!("?since={seq}&wait=20")));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(
+            post(&http, format!("{base}/reject"), json!({"id": 1})).await,
+            StatusCode::OK
+        );
+        let moved: Value = timeout(WAIT, waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(moved["seq"].as_u64().unwrap() > seq);
+        assert!(moved["pending"].is_null(), "{moved}");
+        assert_eq!(
+            timeout(WAIT, rx_decision).await.unwrap().unwrap(),
+            Answer::Reject
+        );
     }
 
     /// A client that dropped reconnects with the last id it saw and gets what it missed,

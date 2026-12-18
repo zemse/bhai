@@ -6,6 +6,7 @@ carries the shape of what is there.
 
 ## 2026-12-18
 
+- A session has a card, what a phone's list shows of it: `GET card` (also allowed through the daemon and the relay) answers `{"title", "project", "folder", "branch", "status", "working", "mode", "model", "goal", "plan": {"done", "total", "current"}, "quota", "pending": {"id", "tool", "command", "options", "rule", "risk"}, "queued", "seq"}`. `status` is `approval`, `working`, `blocked` or `idle`, the first that holds; `options` are `approve`, `approve_exact` when an exact rule is offered, and `reject`. `?since=<seq>&wait=<s>` holds the answer up to `wait` seconds (25 at most) while the session's `seq` is still `since`.
 - A session follows live by long-poll, for a phone that can only make requests through the relay: `GET events/poll?since=<seq>&wait=<s>` (also allowed through the daemon, end to end, and on the legacy path once the relay is redeployed) answers `{"cursor", "events": [{"seq", "event"}]}` with the events after `since`, at most 500, waiting up to `wait` seconds (25 at most) for the first, and `{"cursor": since, "events": []}` when none came. A `since` past the newest event (another run) or older than the 4096-event log answers 409 `{"error", "code": "resync", "seq"}`: refetch `snapshot` and poll from its `state.seq`. The daemon gives a forwarded request 35s instead of 25s so a full wait fits.
 
 ## 2026-12-17

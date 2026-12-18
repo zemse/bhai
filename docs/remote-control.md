@@ -262,7 +262,7 @@ the routes are the daemon's, which are the relay's `/api` routes without the pre
 | `GET /sessions` | as `GET /api/sessions`, the daemon's list only: `{"sessions": [{"id", "title", "project", "working", "attached"}]}` |
 | `POST /sessions/new` | as `POST /api/sessions`: body `{"folder", "prompt"?, "model"?, "effort"?, "mode"?, "resume"?}`, answers `{"id", "prompt_error"?}` |
 | `POST /sessions/<id>/stop` | as `POST /api/sessions/<id>/stop`: `{"stopped": true}` |
-| `GET` or `POST /sessions/<id>/<route>[?query]` | as `/api/sessions/<id>/<route>`: the same session routes (`state`, `snapshot`, `events/poll`, `transcript/index`, `transcript/item`, `prompt`, `approve`, `upload` and the rest) |
+| `GET` or `POST /sessions/<id>/<route>[?query]` | as `/api/sessions/<id>/<route>`: the same session routes (`state`, `snapshot`, `card`, `events/poll`, `transcript/index`, `transcript/item`, `prompt`, `approve`, `upload` and the rest) |
 | `GET /folders` | as `GET /api/folders` |
 | `GET /saved?folder=<urlencoded>` | as `GET /api/saved?folder=` |
 
@@ -279,6 +279,18 @@ the session's SSE `events` stream is not carried; `GET /sessions/<id>/events/pol
 | 409 | `{"error", "code": "resync", "seq": <newest>}`: `since` is older than the 4096 events the session keeps, or newer than its newest, so it is from another run of it. refetch `snapshot` and go on from its `state.seq` |
 
 `event` is what the SSE stream sends as `data`. a reply comes back as soon as one event is there, so while the model streams text a phone asks about as often as its round trip allows; a long-poll takes one of the 8 requests a device may have in flight. the relay waits 90s, so `wait` stays well inside it.
+
+for a list, `GET /sessions/<id>/card?since=<seq>&wait=<seconds>` is the session in a few fields:
+
+```
+{"title", "project", "folder", "branch", "status", "working", "mode", "model",
+ "goal": {"objective", "state", "note"} | null,
+ "plan": {"done", "total", "current"} | null,
+ "quota", "queued": <count>, "seq",
+ "pending": {"id", "tool", "command", "options", "rule", "risk"} | null}
+```
+
+`status` is the first that holds of `approval` (something waits on an answer), `working`, `blocked` (the goal is blocked) and `idle`. `plan` is the session's plan, or else its goal's. `options` are the answers a phone may give, in order: `approve`, `approve_exact` (only when `rule`, the exact rule it would remember, is there) and `reject`. with `since`, the answer waits up to `wait` seconds (at most 25, default 0) while the card's `seq` is still `since`, so a watcher asks again with each answer's `seq`; any other `since` answers at once.
 
 ### errors
 
