@@ -70,8 +70,8 @@ otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", 
 
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
-# The fake backend's WebSocket endpoint.
-axum = { version = "0.8.9", features = ["ws"] }
+# The fake backend's WebSocket endpoint, and HTTP/2 for the stand-in for Apple's push service.
+axum = { version = "0.8.9", features = ["ws", "http2"] }
 # Paused time, for the timers that fire after the cache would have lapsed.
 tokio = { version = "1.54.1", features = ["test-util"] }
 

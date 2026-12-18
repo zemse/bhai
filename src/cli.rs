@@ -116,8 +116,8 @@ async fn command(
     if args.tart {
         return crate::tart::launch(forwarded).await;
     }
-    if let Some(bind) = args.relay {
-        return crate::relay::serve(bind).await;
+    if let Some(options) = args.relay {
+        return crate::relay::serve(options).await;
     }
     if let Some(address) = &args.rc {
         args.rc = Some(crate::relay::address(address)?);
@@ -1261,7 +1261,7 @@ struct Args {
     /// Port for the debug server, when `--serve` is given.
     serve: Option<u16>,
     rc: Option<String>,
-    relay: Option<std::net::SocketAddr>,
+    relay: Option<crate::relay::Options>,
     headless: bool,
     /// `--token-file`: where the debug server's token is kept across runs.
     token_file: Option<PathBuf>,

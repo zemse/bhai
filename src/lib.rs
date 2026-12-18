@@ -35,6 +35,7 @@
 //! ```
 
 pub mod agent;
+pub mod apns;
 mod app;
 mod askpass;
 mod auth;
@@ -93,6 +94,7 @@ pub mod plan;
 pub mod privacy;
 pub mod profile;
 pub mod prompt;
+mod push;
 mod reader;
 mod redact;
 pub mod relay;
@@ -111,6 +113,7 @@ pub mod skills;
 mod speed;
 mod startup;
 mod statusline;
+mod store;
 mod syntax;
 pub mod tart;
 mod terminal_host;

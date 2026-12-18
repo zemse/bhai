@@ -10,6 +10,8 @@ mod check;
 // main.rs declares them; none of them reaches into main.rs.
 #[path = "../../src/agent.rs"]
 mod agent;
+#[path = "../../src/apns.rs"]
+mod apns;
 #[path = "../../src/app.rs"]
 mod app;
 #[path = "../../src/askpass.rs"]
@@ -119,6 +121,8 @@ mod privacy;
 mod profile;
 #[path = "../../src/prompt.rs"]
 mod prompt;
+#[path = "../../src/push.rs"]
+mod push;
 #[path = "../../src/reader.rs"]
 mod reader;
 #[path = "../../src/redact.rs"]
@@ -153,6 +157,8 @@ mod speed;
 mod startup;
 #[path = "../../src/statusline.rs"]
 mod statusline;
+#[path = "../../src/store.rs"]
+mod store;
 #[path = "../../src/syntax.rs"]
 mod syntax;
 #[path = "../../src/tart.rs"]

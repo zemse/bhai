@@ -346,6 +346,22 @@ enum Cmd {
         /// The address to listen on.
         #[arg(default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
+        /// Keep what devices register (push tokens, mode) in this directory, so it
+        /// survives a restart.
+        #[arg(long, value_name = "DIR")]
+        data: Option<PathBuf>,
+        /// Send pushes to phones, signed with this APNs key (a .p8 file, mode 600).
+        #[arg(long, value_name = "P8", requires_all = ["apns_key_id", "apns_team", "apns_topic"])]
+        apns_key: Option<PathBuf>,
+        /// The APNs key's id.
+        #[arg(long, value_name = "ID", requires = "apns_key")]
+        apns_key_id: Option<String>,
+        /// The Apple developer team the key belongs to.
+        #[arg(long, value_name = "ID", requires = "apns_key")]
+        apns_team: Option<String>,
+        /// The phone app's bundle id.
+        #[arg(long, value_name = "BUNDLE", requires = "apns_key")]
+        apns_topic: Option<String>,
     },
     /// Print a shell completion script.
     #[command(after_help = COMPLETIONS_HELP)]
@@ -614,7 +630,7 @@ impl Cli {
             judge_eval,
             serve: serving.serve,
             rc: serving.rc,
-            relay,
+            relay: relay.map(crate::relay::Options::at),
             headless,
             token_file: serving.token_file,
             profile: false,
@@ -744,7 +760,27 @@ impl Cli {
                     Cmd::Daemon { command } => args.command = Some(Command::Daemon { command }),
                     Cmd::Pair => args.command = Some(Command::Pair),
                     Cmd::Devices { command } => args.command = Some(Command::Devices { command }),
-                    Cmd::Relay { bind } => args.relay = Some(bind),
+                    Cmd::Relay {
+                        bind,
+                        data,
+                        apns_key,
+                        apns_key_id,
+                        apns_team,
+                        apns_topic,
+                    } => {
+                        let apns = match (apns_key, apns_key_id, apns_team, apns_topic) {
+                            (Some(key), Some(key_id), Some(team), Some(topic)) => {
+                                Some(crate::apns::Config {
+                                    key,
+                                    key_id,
+                                    team,
+                                    topic,
+                                })
+                            }
+                            _ => None,
+                        };
+                        args.relay = Some(crate::relay::Options { bind, data, apns });
+                    }
                     Cmd::Completions { shell } => {
                         args.command = Some(Command::Completions { shell })
                     }
@@ -821,7 +857,7 @@ mod tests {
     #[test]
     fn relay_and_remote_control_have_distinct_run_modes() {
         let relay = parse(&["--relay"]).unwrap();
-        assert_eq!(relay.relay.unwrap().to_string(), "127.0.0.1:8787");
+        assert_eq!(relay.relay.unwrap().bind.to_string(), "127.0.0.1:8787");
         assert!(relay.rc.is_none());
         let remote = parse(&["--rc", "relay.example", "--headless"]).unwrap();
         assert_eq!(remote.rc.as_deref(), Some("relay.example"));
@@ -1085,6 +1121,56 @@ mod tests {
                 command: Some(SessionsCommand::Minimised)
             })
         );
+    }
+
+    #[test]
+    fn the_relay_takes_a_data_directory_and_an_apns_key_whole_or_not_at_all() {
+        let plain = parse(&["relay"]).unwrap().relay.unwrap();
+        assert_eq!((plain.data, plain.apns), (None, None));
+        let full = parse(&[
+            "relay",
+            "0.0.0.0:9000",
+            "--data",
+            "/var/lib/bhai-relay",
+            "--apns-key",
+            "AuthKey.p8",
+            "--apns-key-id",
+            "KEY1234567",
+            "--apns-team",
+            "TEAM123456",
+            "--apns-topic",
+            "in.example.app",
+        ])
+        .unwrap()
+        .relay
+        .unwrap();
+        assert_eq!(full.bind.to_string(), "0.0.0.0:9000");
+        assert_eq!(full.data, Some(PathBuf::from("/var/lib/bhai-relay")));
+        assert_eq!(
+            full.apns,
+            Some(crate::apns::Config {
+                key: PathBuf::from("AuthKey.p8"),
+                key_id: "KEY1234567".into(),
+                team: "TEAM123456".into(),
+                topic: "in.example.app".into(),
+            })
+        );
+        for partial in [
+            vec!["relay", "--apns-key", "AuthKey.p8"],
+            vec![
+                "relay",
+                "--apns-key",
+                "k.p8",
+                "--apns-key-id",
+                "K",
+                "--apns-team",
+                "T",
+            ],
+            vec!["relay", "--apns-team", "TEAM123456"],
+            vec!["relay", "--apns-topic", "in.example.app"],
+        ] {
+            assert!(parse(&partial).is_err(), "{partial:?}");
+        }
     }
 
     #[test]

@@ -348,6 +348,8 @@ struct Hub {
     requests: Mutex<Requests>,
     /// Pairing calls by address, in the minute since each one's first.
     pairs: Mutex<HashMap<IpAddr, (Instant, usize)>>,
+    /// What devices registered, and the way to tell them.
+    push: crate::push::Sender,
     /// Shown everything carried between phones and machines, for a test.
     tap: Option<Tap>,
 }
@@ -585,14 +587,64 @@ impl WireReply {
     }
 }
 
+/// `bhai relay`: where it listens, what it keeps and how it sends pushes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub bind: std::net::SocketAddr,
+    /// `--data`: where device records are kept. Without it they live in memory.
+    pub data: Option<PathBuf>,
+    /// The `--apns-*` flags. Without them no pushes are sent.
+    pub apns: Option<crate::apns::Config>,
+}
+
+impl Options {
+    pub fn at(bind: std::net::SocketAddr) -> Self {
+        Self {
+            bind,
+            data: None,
+            apns: None,
+        }
+    }
+}
+
 /// The public listener should sit behind a TLS-terminating reverse proxy.
-pub async fn serve(bind: std::net::SocketAddr) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(bind).await?;
+pub async fn serve(options: Options) -> Result<()> {
+    let store = match &options.data {
+        Some(dir) => crate::store::Store::open(dir)?,
+        None => crate::store::Store::default(),
+    };
+    let apns = options
+        .apns
+        .as_ref()
+        .map(crate::apns::Client::load)
+        .transpose()?;
+    let listener = tokio::net::TcpListener::bind(options.bind).await?;
     eprintln!(
         "bhai: relay on {} (put HTTPS in front of this listener)",
         listener.local_addr()?
     );
-    serve_on(listener, None).await
+    match &options.data {
+        Some(dir) => eprintln!(
+            "bhai: relay keeps {} device records in {}",
+            store.len(),
+            dir.display()
+        ),
+        None => eprintln!("bhai: relay keeps device records in memory only (no --data)"),
+    }
+    match &apns {
+        Some(apns) => eprintln!("bhai: relay sends pushes as {}", apns.describe()),
+        None => eprintln!("bhai: relay sends no pushes (no --apns-key)"),
+    }
+    let hub = Hub {
+        push: crate::push::Sender::new(Arc::new(store), apns),
+        ..Hub::default()
+    };
+    axum::serve(
+        listener,
+        router(Arc::new(hub)).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
+    Ok(())
 }
 
 /// A relay on `listener`, showing `tap` what it carries; for a test that checks what a
@@ -666,6 +718,19 @@ fn router(hub: Arc<Hub>) -> Router {
         )
         .route("/api/pair/{machine}/{pairing}", get(paired))
         .route("/api/e2e", post(e2e))
+        .route(
+            "/api/device/push",
+            get(device_push)
+                .post(register_push)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/device/push/test", post(test_push))
+        .route(
+            "/api/device/mode",
+            get(device_mode)
+                .post(set_mode)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/connect", get(connect))
         .route("/daemon", get(attach_daemon))
         // Uploads are read by the handler after the grant is checked, not by this limit.
@@ -1211,6 +1276,220 @@ async fn e2e(State(hub): State<Arc<Hub>>, request: axum::extract::Request) -> Re
     let request = wire(None, "POST", "/e2e".into(), &bytes, "application/json");
     match daemon.link.ask(request, START_WAIT).await {
         Ok(reply) => relayed(reply),
+        Err(why) => refused(why),
+    }
+}
+
+/// The machine and device a device's grant is for: only a paired device keeps a
+/// record here.
+fn device_of(hub: &Hub, headers: &HeaderMap) -> Result<(String, String), Refused> {
+    if let Some(Grant {
+        machine,
+        device: Some(device),
+        ..
+    }) = authorized(hub, headers, "device")
+    {
+        return Ok((machine, device));
+    }
+    if authorized(hub, headers, "controller").is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only a paired device registers here: pair this phone with `bhai pair`",
+        ));
+    }
+    Err((StatusCode::UNAUTHORIZED, "authenticate again"))
+}
+
+/// Change a device's record off the async threads, since it is written to disk.
+async fn update_device(
+    hub: &Arc<Hub>,
+    machine: String,
+    device: String,
+    change: impl FnOnce(&mut crate::store::Device) + Send + 'static,
+) -> Result<crate::store::Device, Refused> {
+    let store = Arc::clone(&hub.push.store);
+    let updated =
+        tokio::task::spawn_blocking(move || store.update(&machine, &device, change)).await;
+    match updated {
+        Ok(Ok(record)) => Ok(record),
+        Ok(Err(crate::store::Refusal::Full)) => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many devices are registered",
+        )),
+        Ok(Err(crate::store::Refusal::Disk(error))) => {
+            eprintln!("bhai: relay could not keep a device record: {error:#}");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the relay could not keep that",
+            ))
+        }
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the relay could not keep that",
+        )),
+    }
+}
+
+/// What a device may read back of its push registration: which kinds it has a token
+/// for and for which of Apple's services, never the tokens.
+fn push_state(hub: &Hub, record: Option<&crate::store::Device>) -> Response {
+    let tokens: std::collections::BTreeMap<_, _> = record
+        .map(|record| record.tokens.iter().map(|(kind, token)| (*kind, token.env)))
+        .into_iter()
+        .flatten()
+        .collect();
+    Json(json!({"apns": hub.push.configured(), "tokens": tokens})).into_response()
+}
+
+/// `GET /api/device/push`: whether this relay sends pushes, and what the device has
+/// registered.
+async fn device_push(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
+    let (machine, device) = match device_of(&hub, &headers) {
+        Ok(found) => found,
+        Err(why) => return refused(why),
+    };
+    push_state(&hub, hub.push.store.device(&machine, &device).as_ref())
+}
+
+/// `POST /api/device/push`: each kind named gets that token, or with `null` loses the
+/// one it had; kinds left out keep theirs.
+#[derive(Deserialize)]
+struct PushTokens {
+    env: crate::store::Environment,
+    tokens: std::collections::BTreeMap<crate::store::Kind, Option<String>>,
+}
+
+async fn register_push(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) -> Response {
+    let (machine, device) = match device_of(&hub, &headers) {
+        Ok(found) => found,
+        Err(why) => return refused(why),
+    };
+    let Ok(PushTokens { env, tokens }) = serde_json::from_slice(&body) else {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "expected {\"env\": \"sandbox\" | \"production\", \"tokens\": {\"alert\" | \"voip\" | \"liveactivity\": hex or null}}",
+        );
+    };
+    if tokens
+        .values()
+        .flatten()
+        .any(|token| !crate::store::Token::shaped(token))
+    {
+        return failure(StatusCode::BAD_REQUEST, "a push token is hex");
+    }
+    let updated = update_device(&hub, machine, device, move |record| {
+        for (kind, token) in tokens {
+            match token {
+                Some(token) => record
+                    .tokens
+                    .insert(kind, crate::store::Token { token, env }),
+                None => record.tokens.remove(&kind),
+            };
+        }
+    })
+    .await;
+    match updated {
+        Ok(record) => push_state(&hub, Some(&record)),
+        Err(why) => refused(why),
+    }
+}
+
+/// `POST /api/device/push/test`: an alert to the calling device, to see that this
+/// relay's pushes reach it.
+async fn test_push(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
+    let (machine, device) = match device_of(&hub, &headers) {
+        Ok(found) => found,
+        Err(why) => return refused(why),
+    };
+    if !hub.push.configured() {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this relay sends no pushes",
+        );
+    }
+    let outcome = hub
+        .push
+        .alert(&machine, &[device], &crate::push::Alert::test())
+        .await;
+    let (status, message) = match outcome {
+        crate::push::Outcome { sent: 1, .. } => return Json(json!({"sent": true})).into_response(),
+        crate::push::Outcome { limited: 1, .. } => {
+            (StatusCode::TOO_MANY_REQUESTS, "too many alerts: wait")
+        }
+        crate::push::Outcome {
+            unregistered: 1, ..
+        } => (StatusCode::CONFLICT, "no alert token is registered"),
+        crate::push::Outcome { gone: 1, .. } => (
+            StatusCode::GONE,
+            "Apple no longer knows that token: register again",
+        ),
+        _ => (StatusCode::BAD_GATEWAY, "Apple did not take the push"),
+    };
+    failure(status, message)
+}
+
+fn mode_state(record: Option<&crate::store::Device>) -> Response {
+    let record = record.cloned().unwrap_or_default();
+    Json(json!({"mode": record.mode, "quiet": record.quiet})).into_response()
+}
+
+/// `GET /api/device/mode`: the device's mode and quiet hours, `away` and none until it
+/// says otherwise.
+async fn device_mode(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
+    let (machine, device) = match device_of(&hub, &headers) {
+        Ok(found) => found,
+        Err(why) => return refused(why),
+    };
+    mode_state(hub.push.store.device(&machine, &device).as_ref())
+}
+
+/// `POST /api/device/mode`: either field may be left out to keep what is there; `quiet`
+/// as `null` ends quiet hours.
+#[derive(Deserialize)]
+struct ModeChange {
+    #[serde(default)]
+    mode: Option<crate::store::Mode>,
+    #[serde(default, deserialize_with = "given")]
+    quiet: Option<Option<crate::store::Quiet>>,
+}
+
+/// A field that was sent, `null` included, apart from one left out.
+fn given<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+async fn set_mode(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) -> Response {
+    let (machine, device) = match device_of(&hub, &headers) {
+        Ok(found) => found,
+        Err(why) => return refused(why),
+    };
+    let Ok(ModeChange { mode, quiet }) = serde_json::from_slice(&body) else {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "expected {\"mode\": \"desk\" | \"away\" | \"drive\" | \"sleep\", \"quiet\": {\"start\", \"end\", \"offset\"} or null}",
+        );
+    };
+    if quiet.flatten().is_some_and(|quiet| !quiet.valid()) {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "quiet hours are minutes of the day (0 to 1439) and minutes east of UTC (-720 to 840)",
+        );
+    }
+    let updated = update_device(&hub, machine, device, move |record| {
+        if let Some(mode) = mode {
+            record.mode = mode;
+        }
+        if let Some(quiet) = quiet {
+            record.quiet = quiet;
+        }
+    })
+    .await;
+    match updated {
+        Ok(record) => mode_state(Some(&record)),
         Err(why) => refused(why),
     }
 }
@@ -3954,5 +4233,398 @@ mod tests {
             .unwrap();
         assert_eq!(auth.status(), StatusCode::PAYLOAD_TOO_LARGE);
         task.abort();
+    }
+
+    /// A relay over `hub`, and where it is.
+    async fn relay_over(hub: Hub) -> (String, Arc<Hub>) {
+        let listener = server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = Arc::new(hub);
+        let served = Arc::clone(&hub);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router(served).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
+        (base, hub)
+    }
+
+    /// A phone paired with `machine`: its device id, and a device grant at `base`.
+    async fn paired(client: &reqwest::Client, base: &str, machine: &Identity) -> (String, String) {
+        let device = crate::e2e::SigningKey::generate().unwrap();
+        let certificate = crate::e2e::Certificate::issue(
+            &machine.signing_key().unwrap(),
+            &device.public(),
+            "phone",
+            crate::e2e::now(),
+        )
+        .unwrap();
+        let token = login_device(client, base, &device, &certificate)
+            .await
+            .unwrap();
+        (certificate.device, token)
+    }
+
+    #[tokio::test]
+    async fn a_device_registers_push_tokens_and_a_mode_that_survive_a_restart() {
+        let dir = crate::tools::temp_dir().join("data");
+        let hub = |dir: &Path| Hub {
+            push: crate::push::Sender::new(Arc::new(crate::store::Store::open(dir).unwrap()), None),
+            ..Hub::default()
+        };
+        let (base, _) = relay_over(hub(&dir)).await;
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let machine = identity();
+        let (device, token) = paired(&client, &base, &machine).await;
+        let get = async |base: &str, token: &str, path: &str| -> (u16, Value) {
+            let response = client
+                .get(format!("{base}{path}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response.json().await.unwrap_or(Value::Null))
+        };
+        let post = async |token: &str, path: &str, body: Value| -> (u16, Value) {
+            let response = client
+                .post(format!("{base}{path}"))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response.json().await.unwrap_or(Value::Null))
+        };
+        let hex = |pair: &str, pairs: usize| pair.repeat(pairs);
+
+        // Nothing yet, and this relay has no key to send with.
+        assert_eq!(
+            get(&base, &token, "/api/device/push").await,
+            (200, json!({"apns": false, "tokens": {}}))
+        );
+        assert_eq!(
+            get(&base, &token, "/api/device/mode").await,
+            (200, json!({"mode": "away", "quiet": null}))
+        );
+
+        // Tokens are taken by kind and never read back.
+        let (status, answer) = post(
+            &token,
+            "/api/device/push",
+            json!({"env": "sandbox", "tokens": {"alert": hex("a1", 32), "voip": hex("b2", 32)}}),
+        )
+        .await;
+        assert_eq!(
+            (status, &answer),
+            (
+                200,
+                &json!({"apns": false, "tokens": {"alert": "sandbox", "voip": "sandbox"}})
+            )
+        );
+        assert!(!answer.to_string().contains("a1a1"));
+        // A kind named again is replaced, `null` drops one, and one left out stays.
+        let (status, answer) = post(
+            &token,
+            "/api/device/push",
+            json!({
+                "env": "production",
+                "tokens": {"alert": hex("c3", 32), "voip": null, "liveactivity": hex("d4", 80)},
+            }),
+        )
+        .await;
+        assert_eq!(
+            (status, answer),
+            (
+                200,
+                json!({
+                    "apns": false,
+                    "tokens": {"alert": "production", "liveactivity": "production"},
+                })
+            )
+        );
+        let (_, answer) = post(
+            &token,
+            "/api/device/push",
+            json!({"env": "sandbox", "tokens": {}}),
+        )
+        .await;
+        assert_eq!(answer["tokens"]["alert"], "production");
+
+        // A mode, quiet hours, and each changed without the other.
+        let night = json!({"start": 1320, "end": 420, "offset": 330});
+        assert_eq!(
+            post(
+                &token,
+                "/api/device/mode",
+                json!({"mode": "drive", "quiet": night})
+            )
+            .await,
+            (200, json!({"mode": "drive", "quiet": night}))
+        );
+        assert_eq!(
+            post(&token, "/api/device/mode", json!({"mode": "sleep"})).await,
+            (200, json!({"mode": "sleep", "quiet": night}))
+        );
+        assert_eq!(
+            post(&token, "/api/device/mode", json!({"quiet": null})).await,
+            (200, json!({"mode": "sleep", "quiet": null}))
+        );
+        assert_eq!(
+            post(&token, "/api/device/mode", json!({"quiet": night})).await,
+            (200, json!({"mode": "sleep", "quiet": night}))
+        );
+
+        // What is refused changes nothing.
+        for (path, body) in [
+            (
+                "/api/device/push",
+                json!({"env": "sandbox", "tokens": {"alert": "not hex"}}),
+            ),
+            (
+                "/api/device/push",
+                json!({"env": "sandbox", "tokens": {"alert": "../../3/device/abcd"}}),
+            ),
+            (
+                "/api/device/push",
+                json!({"env": "sandbox", "tokens": {"sms": hex("a1", 32)}}),
+            ),
+            (
+                "/api/device/push",
+                json!({"env": "staging", "tokens": {"alert": hex("a1", 32)}}),
+            ),
+            (
+                "/api/device/push",
+                json!({"tokens": {"alert": hex("a1", 32)}}),
+            ),
+            ("/api/device/mode", json!({"mode": "party"})),
+            (
+                "/api/device/mode",
+                json!({"quiet": {"start": 1440, "end": 0, "offset": 0}}),
+            ),
+            (
+                "/api/device/mode",
+                json!({"quiet": {"start": 0, "end": 60, "offset": 900}}),
+            ),
+            ("/api/device/mode", json!({"quiet": {"start": 0}})),
+            ("/api/device/mode", json!("sleep")),
+        ] {
+            let (status, answer) = post(&token, path, body.clone()).await;
+            assert_eq!(status, 400, "{path} {body}");
+            assert!(answer["error"].is_string(), "{path} {body}");
+        }
+        let large = client
+            .post(format!("{base}/api/device/push"))
+            .bearer_auth(&token)
+            .body(vec![b' '; 8192])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Only a paired device has a record: not the machine key as a controller or a
+        // laptop, and no one without a grant, whose body is not even read.
+        let controller = login(&client, &base, &machine, "controller").await;
+        let laptop = login(&client, &base, &machine, "laptop").await;
+        for path in ["/api/device/push", "/api/device/mode"] {
+            assert_eq!(get(&base, &controller, path).await.0, 403, "{path}");
+            assert_eq!(post(&controller, path, json!("x")).await.0, 403, "{path}");
+            assert_eq!(get(&base, &laptop, path).await.0, 401, "{path}");
+            assert_eq!(get(&base, "nobody", path).await.0, 401, "{path}");
+            assert_eq!(post("nobody", path, json!("x")).await.0, 401, "{path}");
+        }
+        assert_eq!(
+            post(&controller, "/api/device/push/test", json!({}))
+                .await
+                .0,
+            403
+        );
+
+        // Another phone of the machine, and a phone of another machine, see their own.
+        let (second, other) = paired(&client, &base, &machine).await;
+        let (_, stranger) = paired(&client, &base, &identity()).await;
+        for token in [&other, &stranger] {
+            assert_eq!(
+                get(&base, token, "/api/device/push").await.1["tokens"],
+                json!({})
+            );
+            assert_eq!(
+                get(&base, token, "/api/device/mode").await.1["mode"],
+                "away"
+            );
+        }
+        assert_eq!(
+            post(&other, "/api/device/mode", json!({"mode": "desk"}))
+                .await
+                .0,
+            200
+        );
+
+        // The files hold it, each its owner's alone, and a new relay reads them.
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = dir.join("devices").join(machine.id());
+        let mut names: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut expected = vec![format!("{device}.json"), format!("{second}.json")];
+        expected.sort();
+        assert_eq!(names, expected);
+        let file = folder.join(format!("{device}.json"));
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let kept: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(kept["tokens"]["alert"]["token"], hex("c3", 32));
+
+        // A grant does not outlive the relay, so the phone logs in again; what it
+        // registered is still there.
+        let (restarted, kept) = relay_over(hub(&dir)).await;
+        assert_eq!(get(&restarted, &token, "/api/device/push").await.0, 401);
+        let again = (
+            kept.push.store.device(&machine.id(), &device).unwrap(),
+            kept.push.store.device(&machine.id(), &second).unwrap(),
+        );
+        assert_eq!(again.0.mode, crate::store::Mode::Sleep);
+        assert_eq!(
+            again.0.quiet,
+            Some(crate::store::Quiet {
+                start: 1320,
+                end: 420,
+                offset: 330
+            })
+        );
+        assert_eq!(
+            again.0.tokens.keys().copied().collect::<Vec<_>>(),
+            [crate::store::Kind::Alert, crate::store::Kind::Liveactivity]
+        );
+        assert_eq!(again.1.mode, crate::store::Mode::Desk);
+    }
+
+    #[tokio::test]
+    async fn a_device_asks_for_a_test_push_and_gets_only_that() {
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let machine = identity();
+        let post = async |base: &str, token: &str, path: &str, body: Value| -> (u16, Value) {
+            let response = client
+                .post(format!("{base}{path}"))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response.json().await.unwrap_or(Value::Null))
+        };
+
+        // A relay with no key says so.
+        let (silent, _) = relay_over(Hub::default()).await;
+        let (_, token) = paired(&client, &silent, &machine).await;
+        assert_eq!(
+            post(&silent, &token, "/api/device/push/test", json!({}))
+                .await
+                .0,
+            503
+        );
+
+        let apns = crate::apns::mock::Apns::start().await;
+        let (base, hub) = relay_over(Hub {
+            push: crate::push::Sender::new(Arc::default(), Some(apns.client())),
+            ..Hub::default()
+        })
+        .await;
+        let (device, token) = paired(&client, &base, &machine).await;
+        let (_, other) = paired(&client, &base, &machine).await;
+        // Nothing registered, nothing to send to.
+        assert_eq!(
+            post(&base, &token, "/api/device/push/test", json!({}))
+                .await
+                .0,
+            409
+        );
+        let phone = "e5".repeat(32);
+        let registered = post(
+            &base,
+            &token,
+            "/api/device/push",
+            json!({"env": "production", "tokens": {"alert": phone, "voip": "f6".repeat(32)}}),
+        )
+        .await;
+        assert_eq!(
+            registered,
+            (
+                200,
+                json!({"apns": true, "tokens": {"alert": "production", "voip": "production"}})
+            )
+        );
+        assert_eq!(
+            post(&base, &token, "/api/device/push/test", json!({})).await,
+            (200, json!({"sent": true}))
+        );
+        // The other phone of the machine has no token and gets nothing.
+        assert_eq!(
+            post(&base, &other, "/api/device/push/test", json!({}))
+                .await
+                .0,
+            409
+        );
+        let seen = apns.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].token, phone);
+        assert_eq!(seen[0].header("apns-push-type"), "alert");
+        assert_eq!(seen[0].body["machine"], machine.id());
+        assert_eq!(seen[0].body["aps"]["alert"]["title"], "bhai");
+
+        // Apple forgetting the token unregisters it here, and only it.
+        apns.answer(&phone, 410, "Unregistered", 1);
+        assert_eq!(
+            post(&base, &token, "/api/device/push/test", json!({}))
+                .await
+                .0,
+            410
+        );
+        let record = hub.push.store.device(&machine.id(), &device).unwrap();
+        assert_eq!(
+            record.tokens.keys().copied().collect::<Vec<_>>(),
+            [crate::store::Kind::Voip]
+        );
+        assert_eq!(
+            post(&base, &token, "/api/device/push/test", json!({}))
+                .await
+                .0,
+            409
+        );
+
+        // Apple refusing is a 502, and the phone cannot make the relay flood itself.
+        post(
+            &base,
+            &token,
+            "/api/device/push",
+            json!({"env": "production", "tokens": {"alert": phone}}),
+        )
+        .await;
+        apns.answer(&phone, 500, "InternalServerError", 1);
+        assert_eq!(
+            post(&base, &token, "/api/device/push/test", json!({}))
+                .await
+                .0,
+            502
+        );
+        let mut statuses = Vec::new();
+        for _ in 0..12 {
+            statuses.push(
+                post(&base, &token, "/api/device/push/test", json!({}))
+                    .await
+                    .0,
+            );
+        }
+        assert!(statuses.starts_with(&[200, 200]), "{statuses:?}");
+        assert_eq!(statuses.last(), Some(&429), "{statuses:?}");
+        assert!(apns.seen().len() <= 10, "{}", apns.seen().len());
     }
 }

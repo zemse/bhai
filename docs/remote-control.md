@@ -6,7 +6,7 @@ how a phone reaches bhai sessions on a laptop, what each part can see and do, an
 
 - **the machine key**, `~/.bhai/control-key.pem`: one ECDSA P-256 key per user per machine, mode 600. the relay knows a machine only by this key's public half (the machine id is its SHA-256). it signs the machine's relay logins, pairing answers, device certificates and handshakes, and it never leaves the machine on the paired-device path.
 - **a device key**: each phone makes its own P-256 signing key (the iOS app keeps it in the Secure Enclave) and is paired with a machine by a yes typed on that machine. the machine lists its devices in `~/.bhai/devices.json`, mode 600.
-- **the relay**, `bhai relay`, behind an HTTPS proxy: the meeting point. machines dial out to it over WebSocket, phones call its `/api` routes, and it carries requests between them. it never needs model credentials or a private key.
+- **the relay**, `bhai relay`, behind an HTTPS proxy: the meeting point. machines dial out to it over WebSocket, phones call its `/api` routes, and it carries requests between them. it never needs model credentials or a machine's or a phone's private key. it keeps what a phone registers for pushes, and sends them when it is given an APNs key; see "pushes".
 - **the machine daemon**, `bhai daemon`: one per user, started at login or by the first `--rc` or `bhai pair`. it holds one link to the relay, lists every live session on the machine, starts new ones in allowed folders, stops them, forwards each session's control routes, answers pairing, and opens the end-to-end channels.
 - **a session's own link**: a `--rc` session links to the relay itself only when no daemon carries it there. it carries only the legacy machine-key path, never a paired device.
 
@@ -30,7 +30,7 @@ grants expire after 12 hours, and are capped per address and per machine, as are
 
 ## what the relay sees
 
-on the paired-device path: which machine, which device (its certificate travels in the clear at login and in each hello: device id, name, public keys and pairing time), how large each request and reply is, and when. not the routes, not prompts, transcripts, tool output, files, titles, project paths or folders. every request is sealed on the phone and opened on the machine, under keys agreed through the relay that the relay cannot work out, and a relay that changes, replays or invents a frame is refused. it can still drop or delay traffic. during pairing it sees the phone's name and public key and both nonces, which is fine: the code binds the phone to the request the machine shows, and it is not a secret.
+on the paired-device path: which machine, which device (its certificate travels in the clear at login and in each hello: device id, name, public keys and pairing time), how large each request and reply is, and when. not the routes, not prompts, transcripts, tool output, files, titles, project paths or folders. every request is sealed on the phone and opened on the machine, under keys agreed through the relay that the relay cannot work out, and a relay that changes, replays or invents a frame is refused. it can still drop or delay traffic. it also holds what the phone registers with it in the clear: its push tokens, its mode and its quiet hours. during pairing it sees the phone's name and public key and both nonces, which is fine: the code binds the phone to the request the machine shows, and it is not a secret.
 
 on the legacy path: everything. TLS ends at the relay's proxy, and the relay reads every request and reply in the clear, and can act as the phone, because the phone holds the machine key and the relay serves the page that holds it in a browser.
 
@@ -64,6 +64,22 @@ off, the daemon refuses every plain request (403, naming `bhai pair`), a session
 
 to cut off every copy of the machine key, stop the machine's remote sessions and its daemon, move `~/.bhai/control-key.pem` aside, start again so a new key is made, and pair again. that also voids every device certificate, since they are signatures by the old key.
 
+## pushes
+
+a paired phone registers its APNs tokens with the relay, by kind (`alert`, `voip`, `liveactivity`) and by which of Apple's services they are for, and says its mode (`desk`, `away`, `drive` or `sleep`) and quiet hours. the relay keeps one record per device per machine: in memory, or with `bhai relay --data DIR` as one JSON file each under `DIR/devices/<machine id>/<device id>.json`, written by rename, mode 600 in directories of mode 700, and read again at start. it refuses a `DIR` others can enter. a record that says nothing is removed, at most 64 devices register per machine and 4096 in all, and past that a new one is refused rather than an old one dropped.
+
+the relay sends pushes only when started with an APNs key:
+
+```sh
+bhai relay --data /var/lib/bhai-relay \
+  --apns-key AuthKey_ABCDE12345.p8 --apns-key-id ABCDE12345 \
+  --apns-team TEAM123456 --apns-topic com.example.app
+```
+
+the four flags come together. the key is the `.p8` file from the Apple developer account, mode 600, and never leaves the relay's host; the topic is the phone app's bundle id (VoIP pushes go to `<topic>.voip`, Live Activity pushes to `<topic>.push-type.liveactivity`). the relay signs an ES256 provider token with it, keeps that token for 50 minutes, and sends each push to the sandbox or production service as the token was registered. a token Apple no longer knows (410, or 400 `BadDeviceToken`) is dropped from the record.
+
+a push says nothing about a session: an alert is the title `bhai`, a count (`2 sessions need you`), the machine id and an opaque key, marked `mutable-content` so the app can fetch the rest end to end before showing it. the same key is sent to a device once an hour at most, and a device takes at most 10 alerts in 5 minutes. the relay does not yet send alerts on its own: what is built is the registration, the sender and `POST /api/device/push/test`. see "not yet".
+
 ## the daemon
 
 `bhai daemon run` takes `~/.bhai/daemon.lock`, listens on loopback behind a token written with its port to `~/.bhai/daemon.json` (mode 600), and records there which relay its link is up to, which is how a `--rc` session knows to leave remote control to it and how `bhai pair` knows which relay to put in the link. it reads the config and the key again on every reconnect, backs off up to a minute when the relay is away, and when another daemon with the same key takes the link it logs that loudly and waits 30s, doubling to 15 minutes, before taking it back. sessions it starts run on a terminal host with nothing attached, as `/minimise` leaves one, get the `PATH` the user's shell sets up, and keep running when the daemon stops; `bhai attach ID` takes one over. its end-to-end channels live in memory: when it restarts, phones say hello again.
@@ -81,7 +97,8 @@ only the global config sets them; a project's `[remote]` is ignored. a requested
 
 - **end to end through a session's own link.** only the daemon link carries frames; a machine without a daemon is reachable only on the legacy path.
 - **hiding the certificate from the relay.** the device's name and keys travel in the clear at login and in the hello.
-- **push.** no notifications reach a phone yet.
+- **alerts when a session waits.** the relay can send a push and a phone can register for one, but nothing yet tells the relay that a session needs its owner, so the only push sent is the test one. the mode and quiet hours are kept and not yet acted on.
+- **pushes to devices the machine revoked.** the relay knows a device by its certificate, which stays valid after `bhai devices revoke`. a revoked phone can still keep a record and ask for its own test push; alerts will go only to the devices the machine lists.
 
 ## wire spec
 
@@ -303,6 +320,42 @@ the daemon watches every live session's `card` itself and keeps them in one list
 | 200 | `{"run", "cursor", "events": [{"seq", "type": "card", "card": {...}} or {"seq", "type": "removed", "id"}]}`, oldest first; a `card` event carries the whole card |
 | 200 | `{"run", "cursor": <since>, "events": []}`: nothing changed within `wait` (at most 25, default 0) |
 | 409 | `{"error", "code": "resync", "run", "seq"}`: `run` is another run of the daemon (it restarted) or `since` is older than the 1000 changes it keeps. refetch `/cards` |
+
+### device state
+
+what a phone tells the relay itself, outside any channel, with the device login's bearer token. each body is JSON of at most 4096 bytes. the record is per machine: a phone paired with two machines registers with each, under each one's token.
+
+`POST <origin>/api/device/push` registers APNs tokens:
+
+```json
+{"env": "sandbox" | "production", "tokens": {"alert": "<hex>", "voip": "<hex>", "liveactivity": null}}
+```
+
+`env` is the service the tokens are for (a build run from Xcode gets `sandbox` tokens, TestFlight and the App Store `production`). each kind named is replaced, `null` drops it, and a kind left out keeps its token. a token is 8 to 512 hex characters, as `deviceToken.map { String(format: "%02x", $0) }.joined()` gives. 200 answers what is registered, never the tokens, and `GET <origin>/api/device/push` answers the same:
+
+```json
+{"apns": true, "tokens": {"alert": "sandbox", "voip": "sandbox"}}
+```
+
+`apns` is whether this relay has a key to send with. send the tokens again whenever iOS hands out new ones; sending the same ones again costs nothing.
+
+`POST <origin>/api/device/push/test` (no body) sends this device one alert: 200 `{"sent": true}`, 409 with no alert token registered, 410 when Apple no longer knows the token (it is dropped: register again), 429 past 10 alerts in 5 minutes, 502 when Apple refused or was not reached, 503 when the relay has no key. the alert's payload is
+
+```json
+{"aps": {"alert": {"title": "bhai", "body": "<text>"}, "sound": "default", "thread-id": "<machine id>", "mutable-content": 1}, "machine": "<machine id>", "key": "<opaque, at most 64 characters>"}
+```
+
+with `key` also as its `apns-collapse-id`.
+
+`POST <origin>/api/device/mode` sets the mode and quiet hours:
+
+```json
+{"mode": "desk" | "away" | "drive" | "sleep", "quiet": {"start": 1320, "end": 420, "offset": 330}}
+```
+
+either field may be left out to keep what is there, and `"quiet": null` ends quiet hours. `start` and `end` are minutes of the day (0 to 1439) on the phone's clock, quiet from `start` up to `end`, past midnight when `end` is the smaller; `offset` is the phone's minutes east of UTC (-720 to 840), so send it again when the time zone or daylight saving changes. 200 answers `{"mode", "quiet"}`, as does `GET <origin>/api/device/mode`; a phone that never said is `away` with `"quiet": null`.
+
+refusals are `{"error"}`: 400 (a malformed body, token, mode or quiet hours), 401 (log in again), 403 (a grant that is not a paired device's), 413, 429 (too many devices registered), 500 (the relay could not write the record).
 
 ### errors
 
