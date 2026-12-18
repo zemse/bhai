@@ -35,8 +35,13 @@ struct Fake {
     replies: Mutex<VecDeque<String>>,
 }
 
+/// Queued in place of a reply: the fake never answers that call, so the turn stays on it.
+const HANG: &str = "hang";
+
 async fn responses(State(fake): State<Arc<Fake>>) -> Response {
-    match fake.replies.lock().unwrap().pop_front() {
+    let reply = fake.replies.lock().unwrap().pop_front();
+    match reply {
+        Some(sse) if sse == HANG => std::future::pending().await,
         Some(sse) => ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response(),
         None => (StatusCode::BAD_REQUEST, "the fake has no reply queued").into_response(),
     }
@@ -67,6 +72,28 @@ fn says(text: &str) -> String {
                 "type": "message",
                 "role": "assistant",
                 "content": [{ "type": "output_text", "text": text }]
+            }
+        }),
+        json!({
+            "type": "response.completed",
+            "response": { "output": [], "usage": { "input_tokens": 120, "output_tokens": 7 } }
+        }),
+    ]
+    .iter()
+    .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+    .collect()
+}
+
+/// The model calling tool `name` with `arguments`.
+fn calls(name: &str, arguments: Value) -> String {
+    [
+        json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "function_call",
+                "name": name,
+                "call_id": format!("call_{name}"),
+                "arguments": arguments.to_string()
             }
         }),
         json!({
@@ -1124,8 +1151,9 @@ async fn a_paired_phone_drives_sessions_end_to_end_and_the_relay_reads_none_of_i
 }
 
 /// A device the machine lists, made here rather than by `bhai pair`: freezing the
-/// machine puts each session in `ask`, and the audit log names the device behind each
-/// remote change and none of the reads.
+/// machine puts an idle session in `ask`, and stops a busy one (goal paused, queue
+/// cleared, approval rejected, turn interrupted), and the audit log names the device
+/// behind each remote change and none of the reads.
 #[tokio::test]
 async fn a_paired_device_freezes_the_machine_and_reads_whom_the_audit_names() {
     let scratch = Scratch::new();
@@ -1213,6 +1241,63 @@ async fn a_paired_device_freezes_the_machine_and_reads_whom_the_audit_names() {
         .await;
     assert_eq!((status, &state["mode"]), (200, &json!("ask")), "{state}");
 
+    // A busy session: a goal working, a command waiting on an answer, a prompt queued
+    // behind it, and the model's next call never answered, so the turn is still running
+    // when the freeze reaches it.
+    {
+        let mut replies = fake.replies.lock().unwrap();
+        // A goal plans before it changes anything.
+        let plan = json!({"plan": [{"step": "make the marker", "status": "in_progress"}]});
+        replies.push_back(calls("update_plan", plan));
+        replies.push_back(calls("bash", json!({"command": "touch frozen-marker"})));
+        replies.push_back(HANG.to_string());
+    }
+    let (status, set) = device
+        .call(
+            "POST",
+            &format!("/sessions/{id}/goal"),
+            json!({"text": "make the marker file"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{set}");
+    let state = device
+        .until("asking", &format!("/sessions/{id}/state"), |s| {
+            s["pending"]["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("frozen-marker"))
+        })
+        .await;
+    assert_eq!(
+        (&state["working"], &state["goal"]["state"]),
+        (&json!(true), &json!("active")),
+        "{state}"
+    );
+    let (status, queued) = device
+        .call(
+            "POST",
+            &format!("/sessions/{id}/prompt"),
+            json!({"text": "after the marker"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{queued}");
+    let (status, frozen) = device.call("POST", "/freeze", json!({})).await;
+    assert_eq!(status, 200, "{frozen}");
+    assert_eq!(
+        frozen["frozen"][0]["steps"],
+        json!({"mode": 200, "goal": 200, "queue/clear": 200, "reject": 200, "interrupt": 200}),
+        "{frozen}"
+    );
+    let state = device
+        .until("frozen", &format!("/sessions/{id}/state"), |s| {
+            s["working"] == false
+        })
+        .await;
+    assert_eq!(state["mode"], "ask", "{state}");
+    assert_eq!(state["goal"]["state"], "paused", "{state}");
+    assert!(state["pending"].is_null(), "{state}");
+    assert_eq!(state["queued"], json!([]), "{state}");
+    assert!(!a.home.join("work/proj/frozen-marker").exists());
+
     let (status, audit) = device.call("GET", "/audit?limit=10", Value::Null).await;
     assert_eq!(status, 200, "{audit}");
     let entries = audit["entries"].as_array().unwrap();
@@ -1220,7 +1305,17 @@ async fn a_paired_device_freezes_the_machine_and_reads_whom_the_audit_names() {
         .iter()
         .map(|e| e["path"].as_str().unwrap())
         .collect();
-    assert_eq!(paths, ["/freeze", "/sessions/new"], "{audit}");
+    assert_eq!(
+        paths,
+        [
+            "/freeze",
+            &format!("/sessions/{id}/prompt"),
+            &format!("/sessions/{id}/goal"),
+            "/freeze",
+            "/sessions/new"
+        ],
+        "{audit}"
+    );
     for entry in entries {
         assert_eq!(entry["device"], certificate.device.as_str(), "{entry}");
         assert_eq!(entry["name"], "Pixel 9", "{entry}");
