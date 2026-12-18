@@ -51,6 +51,8 @@ const NOTE_BODY: usize = 8192;
 const REQUESTS_PER_DEVICE: usize = 8;
 const AUTH_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const NONCE_TTL: Duration = Duration::from_secs(60);
+/// How often what the machines last said is written under `--data`.
+const SEEN_EVERY: Duration = Duration::from_secs(60);
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const DEAD: Duration = Duration::from_secs(20);
 
@@ -638,8 +640,12 @@ pub async fn serve(options: Options) -> Result<()> {
         Some(apns) => eprintln!("bhai: relay sends pushes as {}", apns.describe()),
         None => eprintln!("bhai: relay sends no pushes (no --apns-key)"),
     }
+    let store = Arc::new(store);
+    if options.data.is_some() {
+        tokio::spawn(keep_seen(Arc::clone(&store)));
+    }
     let hub = Hub {
-        push: crate::push::Sender::new(Arc::new(store), apns),
+        push: crate::push::Sender::new(store, apns),
         ..Hub::default()
     };
     axum::serve(
@@ -648,6 +654,22 @@ pub async fn serve(options: Options) -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// Write when each machine was last there, once every [`SEEN_EVERY`] rather than at
+/// each frame of each machine.
+async fn keep_seen(store: Arc<crate::store::Store>) {
+    let mut every = tokio::time::interval(SEEN_EVERY);
+    every.tick().await;
+    loop {
+        every.tick().await;
+        let store = Arc::clone(&store);
+        match tokio::task::spawn_blocking(move || store.flush()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("bhai: relay could not keep a machine record: {error:#}"),
+            Err(_) => eprintln!("bhai: relay could not keep a machine record"),
+        }
+    }
 }
 
 /// A relay on `listener`, showing `tap` what it carries; for a test that checks what a
@@ -734,6 +756,7 @@ fn router(hub: Arc<Hub>) -> Router {
                 .post(set_mode)
                 .layer(DefaultBodyLimit::max(4096)),
         )
+        .route("/api/device/machines", get(device_machines))
         .route(
             "/api/device/notes",
             get(device_notes)
@@ -1514,6 +1537,36 @@ async fn set_mode(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
     }
 }
 
+/// `GET /api/device/machines`: the machines that list the calling device as paired,
+/// each with whether its daemon is linked, when it was last there, and how many of its
+/// sessions wait and work while it is. A machine is here on its own word, the device
+/// list of its last attention frame, never on the certificate, which outlives a
+/// revocation; and whichever machine the grant is for, since a device is its key.
+async fn device_machines(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
+    let (_, device) = match device_of(&hub, &headers) {
+        Ok(found) => found,
+        Err(why) => return refused(why),
+    };
+    let machines: Vec<Value> = hub
+        .push
+        .store
+        .machines_of(&device)
+        .into_iter()
+        .map(|(machine, seen)| {
+            let online = lock(&hub.daemons).contains_key(&machine);
+            let counts = online.then(|| hub.push.heard(&machine)).flatten();
+            json!({
+                "machine": machine,
+                "online": online,
+                "last_seen": seen,
+                "waiting": counts.map(|(waiting, _)| waiting),
+                "working": counts.map(|(_, working)| working),
+            })
+        })
+        .collect();
+    Json(json!({"machines": machines})).into_response()
+}
+
 fn note_state(id: &str, note: &crate::store::Note) -> Value {
     json!({"id": id, "updated": note.updated, "size": note.size()})
 }
@@ -1786,12 +1839,21 @@ async fn daemon_connected(hub: Arc<Hub>, grant: Grant, mut socket: WebSocket) {
         }
     }
     pump(&mut socket, &link, receiver, &grant, Some(&hub)).await;
-    let mut daemons = lock(&hub.daemons);
-    if daemons
-        .get(&grant.machine)
-        .is_some_and(|current| current.link.generation == link.generation)
-    {
-        daemons.remove(&grant.machine);
+    let last = {
+        let mut daemons = lock(&hub.daemons);
+        let last = daemons
+            .get(&grant.machine)
+            .is_some_and(|current| current.link.generation == link.generation);
+        if last {
+            daemons.remove(&grant.machine);
+        }
+        last
+    };
+    // With no newer link the machine is offline from now: this is when it was last
+    // seen, and its counts are no longer known.
+    if last {
+        hub.push.left(&grant.machine);
+        hub.push.store.heard(&grant.machine, None);
     }
     lock(&link.pending).clear();
 }
@@ -1849,6 +1911,7 @@ async fn pump(
 
 /// Tell a machine's devices what its frame calls for, without holding up its link.
 fn attend(hub: &Arc<Hub>, machine: &str, frame: &crate::attention::Attention) {
+    hub.push.store.heard(machine, Some(&frame.devices));
     let plan = hub.push.plan(machine, frame);
     if plan == crate::push::Plan::default() {
         return;
@@ -5337,5 +5400,183 @@ mod tests {
         assert_eq!(get(&restarted, &token).await.0, 401);
         let again = paired_as(&client, &restarted, &machine, &phone).await;
         assert_eq!(get(&restarted, &again).await.1, before);
+    }
+
+    #[tokio::test]
+    async fn a_device_sees_the_machines_that_still_list_it_online_or_not() {
+        let dir = crate::tools::temp_dir().join("data");
+        let hub = |dir: &Path| Hub {
+            push: crate::push::Sender::new(Arc::new(crate::store::Store::open(dir).unwrap()), None),
+            ..Hub::default()
+        };
+        let (base, live) = relay_over(hub(&dir)).await;
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        // One phone paired with two machines under one key, and another phone of the
+        // first machine.
+        let (a, b) = (identity(), identity());
+        let phone = crate::e2e::SigningKey::generate().unwrap();
+        let device = crate::e2e::device_id(&phone.public());
+        let on_a = paired_as(&client, &base, &a, &phone).await;
+        let on_b = paired_as(&client, &base, &b, &phone).await;
+        let (second, other) = paired(&client, &base, &a).await;
+        let machines = async |base: &str, token: &str| {
+            let path = "/api/device/machines";
+            let (status, answer) = ask(&client, Method::GET, base, token, path, None).await;
+            assert_eq!(status, 200);
+            answer["machines"].as_array().unwrap().clone()
+        };
+        // What `token` sees once it is `wanted`, as (machine, online, waiting, working).
+        let until = async |token: &str, wanted: Vec<(String, bool, Value, Value)>| {
+            let seen = async || -> Vec<(String, bool, Value, Value)> {
+                machines(&base, token)
+                    .await
+                    .iter()
+                    .map(|m| {
+                        (
+                            m["machine"].as_str().unwrap().to_string(),
+                            m["online"].as_bool().unwrap(),
+                            m["waiting"].clone(),
+                            m["working"].clone(),
+                        )
+                    })
+                    .collect()
+            };
+            let mut wanted = wanted;
+            wanted.sort_by(|x, y| x.0.cmp(&y.0));
+            let reached = tokio::time::timeout(Duration::from_secs(5), async {
+                while seen().await != wanted {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(reached.is_ok(), "{:?} is not {wanted:?}", seen().await);
+        };
+        let linked = async |machine: &Identity| {
+            let mut socket = daemon_socket(&client, &base, machine).await;
+            socket
+                .send(ClientMessage::Text(
+                    json!({"hello": hello("mac")}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            socket
+        };
+        let frame = |waiting: u64, working: usize, devices: &[&String]| {
+            let mut cards: Vec<Value> = (0..waiting)
+                .map(|n| {
+                    json!({"id": format!("w-{n}"), "status": "approval", "working": false,
+                       "pending": {"id": n}})
+                })
+                .collect();
+            cards
+                .extend((0..working).map(
+                    |n| json!({"id": format!("b-{n}"), "status": "working", "working": true}),
+                ));
+            let cards = json!({"run": "r", "cursor": 1, "cards": cards});
+            let devices = devices.iter().map(|id| id.to_string()).collect();
+            let frame = crate::attention::Attention::of(&cards, devices);
+            ClientMessage::Text(serde_json::to_string(&frame).unwrap().into())
+        };
+        let (id_a, id_b) = (a.id(), b.id());
+        let n = |count: u64| json!(count);
+
+        // A certificate alone shows nothing: a machine is seen on its own word, and a
+        // linked machine that has not said who is paired has given none.
+        let mut socket_a = linked(&a).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !lock(&live.daemons).contains_key(&id_a) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(machines(&base, &on_a).await.is_empty());
+
+        // Each machine's frame lists its devices, and each device sees the machines
+        // that list it, under whichever of its grants.
+        let started = crate::e2e::now();
+        socket_a
+            .send(frame(1, 2, &[&device, &second]))
+            .await
+            .unwrap();
+        until(&on_a, vec![(id_a.clone(), true, n(1), n(2))]).await;
+        let mut socket_b = linked(&b).await;
+        socket_b.send(frame(0, 3, &[&device])).await.unwrap();
+        let both = vec![
+            (id_a.clone(), true, n(1), n(2)),
+            (id_b.clone(), true, n(0), n(3)),
+        ];
+        until(&on_a, both.clone()).await;
+        until(&on_b, both).await;
+        until(&other, vec![(id_a.clone(), true, n(1), n(2))]).await;
+        let seen = machines(&base, &on_a).await[0]["last_seen"]
+            .as_u64()
+            .unwrap();
+        assert!((started..=crate::e2e::now()).contains(&seen));
+        // The counts follow the frames.
+        socket_a
+            .send(frame(0, 0, &[&device, &second]))
+            .await
+            .unwrap();
+        until(&other, vec![(id_a.clone(), true, n(0), n(0))]).await;
+
+        // Revoked on the first machine, the phone no longer sees it, by either grant,
+        // though its certificate for it still logs in. The other phone still does.
+        socket_a.send(frame(4, 0, &[&second])).await.unwrap();
+        until(&other, vec![(id_a.clone(), true, n(4), n(0))]).await;
+        until(&on_a, vec![(id_b.clone(), true, n(0), n(3))]).await;
+        until(&on_b, vec![(id_b.clone(), true, n(0), n(3))]).await;
+        let again = paired_as(&client, &base, &a, &phone).await;
+        until(&again, vec![(id_b.clone(), true, n(0), n(3))]).await;
+
+        // A machine whose daemon is gone is offline, last seen when its link went, and
+        // its counts are no longer known.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let dropped = crate::e2e::now();
+        socket_b.close(None).await.unwrap();
+        until(&on_b, vec![(id_b.clone(), false, Value::Null, Value::Null)]).await;
+        let gone = machines(&base, &on_b).await[0]["last_seen"]
+            .as_u64()
+            .unwrap();
+        assert!(gone >= dropped && gone > seen, "{gone} {dropped} {seen}");
+
+        // Only a paired device asks.
+        let controller = login(&client, &base, &a, "controller").await;
+        let laptop = login(&client, &base, &a, "laptop").await;
+        let path = "/api/device/machines";
+        for (token, status) in [
+            (&controller, 403),
+            (&laptop, 401),
+            (&"nobody".to_string(), 401),
+        ] {
+            assert_eq!(
+                ask(&client, Method::GET, &base, token, path, None).await.0,
+                status
+            );
+        }
+
+        // Nothing was written at any frame: the file comes with the flush, private,
+        // and a relay started again knows the machine as it was then.
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = dir.join("machines").join(format!("{id_b}.json"));
+        assert!(!file.exists());
+        live.push.store.flush().unwrap();
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let (restarted, _) = relay_over(hub(&dir)).await;
+        let token = paired_as(&client, &restarted, &a, &phone).await;
+        assert_eq!(
+            machines(&restarted, &token).await,
+            [json!({"machine": id_b, "online": false, "last_seen": gone,
+                    "waiting": null, "working": null})]
+        );
+
+        // Without `--data` a relay started again knows no machine until it links.
+        let (memory, _) = relay_over(Hub::default()).await;
+        let token = paired_as(&client, &memory, &b, &phone).await;
+        assert!(machines(&memory, &token).await.is_empty());
+        drop(socket_a);
     }
 }

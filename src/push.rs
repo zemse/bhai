@@ -127,6 +127,9 @@ impl Recent {
 struct Heard {
     /// The keys of what waited, so only what is new is told.
     keys: HashSet<String>,
+    /// How many of its sessions wait and work, as its link last said. None once that
+    /// link is gone.
+    counts: Option<(usize, usize)>,
     /// The counts last sent to Live Activities, and when.
     shown: Option<(usize, usize, Instant)>,
     at: Instant,
@@ -272,10 +275,12 @@ impl Sender {
         }
         let heard = heard.entry(machine.to_string()).or_insert_with(|| Heard {
             keys: HashSet::new(),
+            counts: None,
             shown: None,
             at: now,
         });
         heard.at = now;
+        heard.counts = Some((frame.waiting, frame.working));
         let mut new: Vec<(Alert, Option<crate::risk::Level>)> = frame
             .items
             .iter()
@@ -401,13 +406,20 @@ impl Sender {
         sent
     }
 
-    /// The counts `machine` last sent, if it sent any.
-    #[cfg(test)]
+    /// How many of `machine`'s sessions wait and how many work, if its link said and
+    /// is still there.
     pub fn heard(&self, machine: &str) -> Option<(usize, usize)> {
         lock(&self.heard)
             .get(machine)
-            .and_then(|heard| heard.shown)
-            .map(|(waiting, working, _)| (waiting, working))
+            .and_then(|heard| heard.counts)
+    }
+
+    /// `machine`'s link is gone, and with it what is known of its counts. What it said
+    /// waited is kept, so the same link back again alerts no one twice.
+    pub fn left(&self, machine: &str) {
+        if let Some(heard) = lock(&self.heard).get_mut(machine) {
+            heard.counts = None;
+        }
     }
 
     /// Drop a device's token of `kind`, unless it registered another since.
@@ -719,6 +731,13 @@ mod tests {
         // With no key to send with there is nothing to plan.
         let silent = Sender::default();
         assert_eq!(silent.plan(&machine(), &first), Plan::default());
+        // The counts are still known, for a phone that asks, until the link goes.
+        assert_eq!(silent.heard(&machine()), Some((2, 1)));
+        silent.left(&machine());
+        assert_eq!(silent.heard(&machine()), None);
+        sender.left(&machine());
+        assert_eq!(sender.heard(&machine()), None);
+        assert_eq!(sender.plan(&machine(), &third), Plan::default());
     }
 
     #[tokio::test]

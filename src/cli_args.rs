@@ -346,8 +346,8 @@ enum Cmd {
         /// The address to listen on.
         #[arg(default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
-        /// Keep what devices register (push tokens, mode) in this directory, so it
-        /// survives a restart.
+        /// Keep what devices register (push tokens, mode), their sealed notes and when
+        /// each machine was last seen in this directory, so it survives a restart.
         #[arg(long, value_name = "DIR")]
         data: Option<PathBuf>,
         /// Send pushes to phones, signed with this APNs key (a .p8 file, mode 600).

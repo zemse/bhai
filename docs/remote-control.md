@@ -30,7 +30,7 @@ grants expire after 12 hours, and are capped per address and per machine, as are
 
 ## what the relay sees
 
-on the paired-device path: which machine, which device (its certificate travels in the clear at login and in each hello: device id, name, public keys and pairing time), how large each request and reply is, and when. not the routes, not prompts, transcripts, tool output, files, titles, project paths or folders. every request is sealed on the phone and opened on the machine, under keys agreed through the relay that the relay cannot work out, and a relay that changes, replays or invents a frame is refused. it can still drop or delay traffic. it also holds what the phone registers with it in the clear: its push tokens, its mode and its quiet hours. of a phone's notes it holds the sealed bytes, and so how many there are, how large each is and when it changed, never what one says. and the machine's daemon tells it, so it can push: how many sessions wait on an answer and how many work, an opaque key for each one waiting with how risky its approval looks (low, medium or high), and the ids of the devices still paired. during pairing it sees the phone's name and public key and both nonces, which is fine: the code binds the phone to the request the machine shows, and it is not a secret.
+on the paired-device path: which machine, which device (its certificate travels in the clear at login and in each hello: device id, name, public keys and pairing time), how large each request and reply is, and when. not the routes, not prompts, transcripts, tool output, files, titles, project paths or folders. every request is sealed on the phone and opened on the machine, under keys agreed through the relay that the relay cannot work out, and a relay that changes, replays or invents a frame is refused. it can still drop or delay traffic. it also holds what the phone registers with it in the clear: its push tokens, its mode and its quiet hours. of a phone's notes it holds the sealed bytes, and so how many there are, how large each is and when it changed, never what one says. and it keeps when each machine's daemon was last there, with the device ids that machine last listed. and the machine's daemon tells it, so it can push: how many sessions wait on an answer and how many work, an opaque key for each one waiting with how risky its approval looks (low, medium or high), and the ids of the devices still paired. during pairing it sees the phone's name and public key and both nonces, which is fine: the code binds the phone to the request the machine shows, and it is not a secret.
 
 on the legacy path: everything. TLS ends at the relay's proxy, and the relay reads every request and reply in the clear, and can act as the phone, because the phone holds the machine key and the relay serves the page that holds it in a browser.
 
@@ -84,6 +84,16 @@ the machine's daemon says when to. it follows its own list of cards, and wheneve
 
 the relay tells only the devices the frame lists, which is how a revoked phone, whose certificate still logs in, is told nothing. each is told of what newly waits by one alert, however many are new, as its mode allows: `desk`, `away` and `drive` get the alert; `sleep`, and any mode inside its quiet hours, gets one only when one of the new approvals is `high` risk. a phone is not told later of what it slept through. the counts go to each listed device's Live Activity when the number waiting changes, and at most every 10s when only the number working does.
 
+## several machines
+
+a phone paired with several machines logs in once for each, as before: a grant is still for one machine and one device, and there is no grant for a device key as such. what joins them is `GET /api/device/machines`, which answers every machine that lists the calling device as paired, with whether its daemon is linked, when it was last there, and how many of its sessions wait and work; see [device state](#device-state).
+
+a machine is in that answer on its own word only: the `devices` of its last attention frame. the certificate is not enough, since it stays valid after `bhai devices revoke`, so a revoked phone stops seeing the machine with the machine's next frame, 25s at most, whichever machine its grant is for, and each machine revokes for itself. the grant proves the caller holds the device key, and the machine says that key's id is paired with it, so nothing else needs to be granted. a machine that has sent no frame (a daemon from before them, or one that has not linked since the relay started without `--data`) is not listed; the phone still reaches it end to end.
+
+the answer is joined by device id, so it lists several machines only for a phone that paired them under one key. a phone that makes a key per machine, so that neither the machines nor the relay can tell they share a phone, gets its one machine from each login and asks once per machine.
+
+the relay keeps, per machine, when it was last there and the devices it listed: in memory, and with `--data` as `DIR/machines/<machine id>.json`, written once a minute for the machines that said something since, not at every frame, so a restart forgets at most the last minute. at most 4096 machines are kept, past which the one longest unseen goes.
+
 ## notes
 
 a phone keeps its notes (what its owner decided, what to follow up) on the relay so they outlive the app, as bytes it sealed itself under a key the relay never gets: `GET`, `POST` and `DELETE /api/device/notes`, see [device state](#device-state). the relay holds each note's bytes, a size and the time it took them, in memory or with `--data` as `DIR/notes/<device id>/<note id>.json`, private as the device records are.
@@ -94,7 +104,7 @@ a note is at most 4096 sealed bytes, a device keeps at most 200 of them and 128 
 
 ## panic
 
-freezing every machine at once is the phone's to do, not the relay's: it sends `POST /freeze` end to end to each machine it is paired with, all at the same time, and shows each one's answer. the relay has no panic route, because it has nothing a machine would take one from: a paired machine acts only on frames a device sealed, the device id it records (`x-bhai-device`) is the one its own channel proved, and a relay that could order a freeze by itself could also interrupt every session of every machine whenever it liked. so the relay sees a panic as it sees any request, as frames it cannot read, and keeps no log of one. what was frozen and by which device is in each machine's own audit log, as a `POST /freeze`. a machine that is offline cannot be frozen and answers 503 `machine daemon is offline` from the relay; its sessions go on until the phone reaches it.
+freezing every machine at once is the phone's to do, not the relay's: it sends `POST /freeze` end to end to each machine it is paired with, all at the same time, and shows each one's answer. the relay has no panic route, because it has nothing a machine would take one from: a paired machine acts only on frames a device sealed, the device id it records (`x-bhai-device`) is the one its own channel proved, and a relay that could order a freeze by itself could also interrupt every session of every machine whenever it liked. so the relay sees a panic as it sees any request, as frames it cannot read, and keeps no log of one. what was frozen and by which device is in each machine's own audit log, as a `POST /freeze`. a machine that is offline cannot be frozen and answers 503 `machine daemon is offline` from the relay; its sessions go on until the phone reaches it. `GET /api/device/machines` says beforehand which machines are linked.
 
 ## the daemon
 
@@ -393,6 +403,14 @@ a Live Activity update goes to the `liveactivity` token with `apns-push-type: li
 ```
 
 either field may be left out to keep what is there, and `"quiet": null` ends quiet hours. `start` and `end` are minutes of the day (0 to 1439) on the phone's clock, quiet from `start` up to `end`, past midnight when `end` is the smaller; `offset` is the phone's minutes east of UTC (-720 to 840), so send it again when the time zone or daylight saving changes. 200 answers `{"mode", "quiet"}`, as does `GET <origin>/api/device/mode`; a phone that never said is `away` with `"quiet": null`.
+
+`GET <origin>/api/device/machines` answers the machines that list this device as paired, ordered by machine id:
+
+```json
+{"machines": [{"machine": "<machine id>", "online": true, "last_seen": <unix seconds>, "waiting": 2, "working": 3}]}
+```
+
+`online` is whether the machine's daemon is linked to this relay now. `last_seen` is when it last sent an attention frame (every 25s at most while linked) or, once offline, when its link went. `waiting` and `working` are the counts of its last frame on the link it has now, and `null` when it is offline or has not said yet. a machine that revoked this device, or never sent a frame, is not in the list, and the list may be empty. the grant may be for any machine the device key is certified on: the answer is the same.
 
 `POST <origin>/api/device/notes` keeps one note:
 

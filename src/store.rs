@@ -1,8 +1,9 @@
 //! What the relay keeps across restarts: one JSON file per record under `--data`, and
 //! memory only without it. Nothing here is session content: a device's push tokens, its
-//! mode and its quiet hours, and the notes it sealed before sending them.
+//! mode and its quiet hours, the notes it sealed before sending them, and when each
+//! machine was last there with the devices it still listed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -27,6 +28,8 @@ pub(crate) const NOTE_BYTES: usize = 4096;
 const NOTES_PER_DEVICE: usize = 200;
 const NOTE_BYTES_PER_DEVICE: usize = 128 * 1024;
 const NOTE_OWNERS: usize = 1024;
+/// Machines whose last word is kept. Past it the one longest unseen goes.
+const MACHINES: usize = 4096;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
@@ -152,6 +155,24 @@ impl Note {
     }
 }
 
+/// What a machine's daemon last said of itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Machine {
+    /// When it was last there, in Unix seconds.
+    pub seen: u64,
+    /// The devices it listed as paired and not revoked.
+    #[serde(default)]
+    pub devices: Vec<String>,
+}
+
+/// The machines heard from, and which of their files are behind memory.
+#[derive(Default)]
+struct Machines {
+    known: HashMap<String, Machine>,
+    /// Changed or dropped since [`Store::flush`] last wrote them.
+    unwritten: HashSet<String>,
+}
+
 /// Why a record was not changed.
 #[derive(Debug)]
 pub(crate) enum Refusal {
@@ -171,6 +192,8 @@ pub(crate) struct Store {
     /// By device id, then note id. A device is its key, whichever machine it logged in
     /// for, so its notes are not one machine's.
     notes: Mutex<HashMap<String, BTreeMap<String, Note>>>,
+    /// By machine id.
+    machines: Mutex<Machines>,
     /// Held across a change and its file, so files land in the order memory changed.
     writing: Mutex<()>,
 }
@@ -299,10 +322,19 @@ impl Store {
                 notes.insert(device, kept);
             }
         }
+        let root = dir.join("machines");
+        private_dir(&root)?;
+        let known = records::<Machine>(&root, |id| named(id, MACHINE_LEN))?
+            .into_iter()
+            .collect();
         Ok(Self {
             dir: Some(dir.to_path_buf()),
             devices: Mutex::new(devices),
             notes: Mutex::new(notes),
+            machines: Mutex::new(Machines {
+                known,
+                unwritten: HashSet::new(),
+            }),
             writing: Mutex::default(),
         })
     }
@@ -376,6 +408,96 @@ impl Store {
         }
         lock(&self.devices).insert(key, new.clone());
         Ok(new)
+    }
+
+    /// A machine's daemon is there now, and with `devices` says which devices it still
+    /// lists. Until a machine has said that once nothing is kept of it. Memory only:
+    /// [`Store::flush`] writes it, so a machine's every frame costs no write.
+    pub fn heard(&self, machine: &str, devices: Option<&[String]>) {
+        self.heard_at(machine, devices, crate::e2e::now());
+    }
+
+    fn heard_at(&self, machine: &str, devices: Option<&[String]>, now: u64) {
+        if !named(machine, MACHINE_LEN) {
+            return;
+        }
+        let mut machines = lock(&self.machines);
+        if !machines.known.contains_key(machine) {
+            if devices.is_none() {
+                return;
+            }
+            if machines.known.len() >= MACHINES {
+                let oldest = machines
+                    .known
+                    .iter()
+                    .min_by_key(|(_, record)| record.seen)
+                    .map(|(machine, _)| machine.clone());
+                if let Some(oldest) = oldest {
+                    machines.known.remove(&oldest);
+                    machines.unwritten.insert(oldest);
+                }
+            }
+        }
+        let record = machines.known.entry(machine.to_string()).or_default();
+        record.seen = now;
+        if let Some(devices) = devices.filter(|devices| record.devices != *devices) {
+            record.devices = devices.to_vec();
+        }
+        if self.dir.is_some() {
+            machines.unwritten.insert(machine.to_string());
+        }
+    }
+
+    /// The machines that last listed `device` as paired, and when each was last there,
+    /// by machine id.
+    pub fn machines_of(&self, device: &str) -> Vec<(String, u64)> {
+        let machines = lock(&self.machines);
+        let mut listed: Vec<(String, u64)> = machines
+            .known
+            .iter()
+            .filter(|(_, record)| record.devices.iter().any(|id| id == device))
+            .map(|(machine, record)| (machine.clone(), record.seen))
+            .collect();
+        listed.sort();
+        listed
+    }
+
+    /// Write what the machines said since the last time. The relay calls this once a
+    /// minute, so a restart forgets at most that much. This writes to disk: call it
+    /// off the async threads.
+    pub fn flush(&self) -> Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        let _writing = lock(&self.writing);
+        let behind: Vec<(String, Option<Machine>)> = {
+            let mut machines = lock(&self.machines);
+            let ids = std::mem::take(&mut machines.unwritten);
+            ids.into_iter()
+                .map(|id| {
+                    let record = machines.known.get(&id).cloned();
+                    (id, record)
+                })
+                .collect()
+        };
+        let mut failed = None;
+        for (id, record) in behind {
+            let path = dir.join("machines").join(format!("{id}.json"));
+            let written = match record {
+                Some(record) => serde_json::to_vec(&record)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| write(&path, &bytes)),
+                None => match std::fs::remove_file(&path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+                    _ => Ok(()),
+                },
+            };
+            if let Err(error) = written {
+                lock(&self.machines).unwritten.insert(id);
+                failed = Some(error);
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     /// How many devices keep notes.
@@ -751,5 +873,79 @@ mod tests {
                 .keep_note(&device(NOTE_OWNERS), id, "AA".to_string())
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_machines_last_word_is_written_on_a_flush_and_read_at_start() {
+        let dir = crate::tools::temp_dir().join("data");
+        let store = Store::open(&dir).unwrap();
+        let (m, other) = (machine(1), machine(2));
+        let file = dir.join("machines").join(format!("{m}.json"));
+        // A machine that has not said who is paired is not kept.
+        store.heard_at(&m, None, 100);
+        assert_eq!(store.machines_of(&device(1)), []);
+        store.heard_at(&m, Some(&[device(1), device(2)]), 100);
+        store.heard_at(&other, Some(&[device(2)]), 150);
+        assert_eq!(store.machines_of(&device(1)), [(m.clone(), 100)]);
+        assert_eq!(
+            store.machines_of(&device(2)),
+            [(m.clone(), 100), (other.clone(), 150)]
+        );
+        // Nothing is written until the flush, and then nothing again until the next.
+        assert!(!file.exists());
+        store.flush().unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(file.parent().unwrap()), 0o700);
+        let before = std::fs::read(&file).unwrap();
+        store.heard_at(&m, Some(&[device(2)]), 200);
+        store.heard_at(&m, None, 230);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        // In memory the device it no longer lists is gone from it at once.
+        assert_eq!(store.machines_of(&device(1)), []);
+        assert_eq!(store.machines_of(&device(2))[0], (m.clone(), 230));
+
+        // A restart knows what the last flush wrote.
+        let again = Store::open(&dir).unwrap();
+        assert_eq!(again.machines_of(&device(1)), [(m.clone(), 100)]);
+        store.flush().unwrap();
+        let again = Store::open(&dir).unwrap();
+        assert_eq!(again.machines_of(&device(1)), []);
+        assert_eq!(again.machines_of(&device(2)), [(m, 230), (other, 150)]);
+        // An id that is not one never becomes a path.
+        again.heard_at("../x", Some(&[device(2)]), 300);
+        again.flush().unwrap();
+        assert_eq!(again.machines_of(&device(2)).len(), 2);
+    }
+
+    #[test]
+    fn the_machine_longest_unseen_makes_room_and_its_file_goes() {
+        let dir = crate::tools::temp_dir().join("data");
+        let store = Store::open(&dir).unwrap();
+        let id = |n: usize| format!("{n:064x}");
+        let listed = [device(1)];
+        let file = dir.join("machines").join(format!("{}.json", id(1)));
+        store.heard_at(&id(1), Some(&listed), 1001);
+        store.flush().unwrap();
+        assert!(file.exists());
+        for n in (0..MACHINES).filter(|n| *n != 1) {
+            store.heard_at(&id(n), Some(&listed), 1000 + n as u64);
+        }
+        // The first is seen again, so the second is now the one longest unseen.
+        store.heard_at(&id(0), None, 9000);
+        store.heard_at(&id(MACHINES), Some(&listed), 9001);
+        let kept = store.machines_of(&device(1));
+        assert_eq!(kept.len(), MACHINES);
+        assert!(kept.contains(&(id(0), 9000)) && !kept.iter().any(|(m, _)| *m == id(1)));
+        // Its file goes at the next flush, here of it alone to spare the disk.
+        assert!(lock(&store.machines).unwritten.contains(&id(1)));
+        lock(&store.machines).unwritten = HashSet::from([id(1)]);
+        store.flush().unwrap();
+        assert!(!file.exists());
+
+        // Without a directory the same holds in memory, and a flush is nothing.
+        let store = Store::default();
+        store.heard_at(&id(1), Some(&listed), 5);
+        store.flush().unwrap();
+        assert_eq!(store.machines_of(&device(1)), [(id(1), 5)]);
     }
 }
