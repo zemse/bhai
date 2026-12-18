@@ -30,7 +30,7 @@ grants expire after 12 hours, and are capped per address and per machine, as are
 
 ## what the relay sees
 
-on the paired-device path: which machine, which device (its certificate travels in the clear at login and in each hello: device id, name, public keys and pairing time), how large each request and reply is, and when. not the routes, not prompts, transcripts, tool output, files, titles, project paths or folders. every request is sealed on the phone and opened on the machine, under keys agreed through the relay that the relay cannot work out, and a relay that changes, replays or invents a frame is refused. it can still drop or delay traffic. it also holds what the phone registers with it in the clear: its push tokens, its mode and its quiet hours. during pairing it sees the phone's name and public key and both nonces, which is fine: the code binds the phone to the request the machine shows, and it is not a secret.
+on the paired-device path: which machine, which device (its certificate travels in the clear at login and in each hello: device id, name, public keys and pairing time), how large each request and reply is, and when. not the routes, not prompts, transcripts, tool output, files, titles, project paths or folders. every request is sealed on the phone and opened on the machine, under keys agreed through the relay that the relay cannot work out, and a relay that changes, replays or invents a frame is refused. it can still drop or delay traffic. it also holds what the phone registers with it in the clear: its push tokens, its mode and its quiet hours. and the machine's daemon tells it, so it can push: how many sessions wait on an answer and how many work, an opaque key for each one waiting with how risky its approval looks (low, medium or high), and the ids of the devices still paired. during pairing it sees the phone's name and public key and both nonces, which is fine: the code binds the phone to the request the machine shows, and it is not a secret.
 
 on the legacy path: everything. TLS ends at the relay's proxy, and the relay reads every request and reply in the clear, and can act as the phone, because the phone holds the machine key and the relay serves the page that holds it in a browser.
 
@@ -78,7 +78,11 @@ bhai relay --data /var/lib/bhai-relay \
 
 the four flags come together. the key is the `.p8` file from the Apple developer account, mode 600, and never leaves the relay's host; the topic is the phone app's bundle id (VoIP pushes go to `<topic>.voip`, Live Activity pushes to `<topic>.push-type.liveactivity`). the relay signs an ES256 provider token with it, keeps that token for 50 minutes, and sends each push to the sandbox or production service as the token was registered. a token Apple no longer knows (410, or 400 `BadDeviceToken`) is dropped from the record.
 
-a push says nothing about a session: an alert is the title `bhai`, a count (`2 sessions need you`), the machine id and an opaque key, marked `mutable-content` so the app can fetch the rest end to end before showing it. the same key is sent to a device once an hour at most, and a device takes at most 10 alerts in 5 minutes. the relay does not yet send alerts on its own: what is built is the registration, the sender and `POST /api/device/push/test`. see "not yet".
+a push says nothing about a session: an alert is the title `bhai`, a count (`2 sessions need you`), the machine id and an opaque key, marked `mutable-content` so the app can fetch the rest end to end before showing it. the same key is sent to a device once an hour at most, and a device takes at most 10 alerts in 5 minutes. 
+
+the machine's daemon says when to. it follows its own list of cards, and whenever what it would say changes (after a second for changes to settle), and every 25s regardless, it sends the relay a frame on its link: how many sessions wait on an approval, how many work, a key and a risk level for each one waiting, and the ids of the devices `~/.bhai/devices.json` lists as not revoked. it sends them only to a relay that answered its link's upgrade with `x-bhai-relay: attention`, so a relay from before, which would drop the link at a frame it cannot read, gets none.
+
+the relay tells only the devices the frame lists, which is how a revoked phone, whose certificate still logs in, is told nothing. each is told of what newly waits by one alert, however many are new, as its mode allows: `desk`, `away` and `drive` get the alert; `sleep`, and any mode inside its quiet hours, gets one only when one of the new approvals is `high` risk. a phone is not told later of what it slept through. the counts go to each listed device's Live Activity when the number waiting changes, and at most every 10s when only the number working does.
 
 ## the daemon
 
@@ -97,8 +101,9 @@ only the global config sets them; a project's `[remote]` is ignored. a requested
 
 - **end to end through a session's own link.** only the daemon link carries frames; a machine without a daemon is reachable only on the legacy path.
 - **hiding the certificate from the relay.** the device's name and keys travel in the clear at login and in the hello.
-- **alerts when a session waits.** the relay can send a push and a phone can register for one, but nothing yet tells the relay that a session needs its owner, so the only push sent is the test one. the mode and quiet hours are kept and not yet acted on.
-- **pushes to devices the machine revoked.** the relay knows a device by its certificate, which stays valid after `bhai devices revoke`. a revoked phone can still keep a record and ask for its own test push; alerts will go only to the devices the machine lists.
+- **calls, and telling again.** `drive` gets an alert like the rest, not a VoIP call. nothing is sent a second time for a session that keeps waiting, and nothing tells the relay a phone has seen an alert.
+- **keeping a revoked phone's record out of the relay.** the relay knows a device by its certificate, which stays valid after `bhai devices revoke`. a revoked phone is sent no alerts and no counts, but can still keep its record and ask for its own test push.
+- **alerts for a session with no daemon.** only the daemon says what waits; a session on its own `--rc` link alerts no one.
 
 ## wire spec
 
@@ -355,6 +360,20 @@ what a phone tells the relay itself, outside any channel, with the device login'
 
 with `key` also as its `apns-collapse-id`.
 
+an alert for a waiting session is the same, with `body` as `1 session needs you` or `<n> sessions need you`, and `key` naming one approval. the phone finds which by computing the key of each card in the daemon's `GET /cards` (`run` is that answer's) whose `status` is `approval`:
+
+```
+key = lowercase hex of the first 16 bytes of SHA-256("bhai-attention-v1\n" + run + "\n" + card id + "\n" + pending id as a decimal number)
+```
+
+a Live Activity update goes to the `liveactivity` token with `apns-push-type: liveactivity`:
+
+```json
+{"aps": {"timestamp": <unix seconds>, "event": "update", "content-state": {"waiting": <n>, "working": <n>, "risk": "high", "updated": <seconds since 2001-01-01>}}}
+```
+
+`risk` is the riskiest waiting approval's, left out when nothing waits or none says. `updated` is a `Date` as Swift's default `JSONDecoder` reads one, which is what ActivityKit decodes the state with. the activity's `ContentState` must decode from exactly these fields: any other it has must be optional.
+
 `POST <origin>/api/device/mode` sets the mode and quiet hours:
 
 ```json
@@ -364,6 +383,16 @@ with `key` also as its `apns-collapse-id`.
 either field may be left out to keep what is there, and `"quiet": null` ends quiet hours. `start` and `end` are minutes of the day (0 to 1439) on the phone's clock, quiet from `start` up to `end`, past midnight when `end` is the smaller; `offset` is the phone's minutes east of UTC (-720 to 840), so send it again when the time zone or daylight saving changes. 200 answers `{"mode", "quiet"}`, as does `GET <origin>/api/device/mode`; a phone that never said is `away` with `"quiet": null`.
 
 refusals are `{"error"}`: 400 (a malformed body, token, mode or quiet hours), 401 (log in again), 403 (a grant that is not a paired device's), 413, 429 (too many devices registered), 500 (the relay could not write the record).
+
+### attention frames
+
+what the daemon sends up its `/daemon` link beside replies, as a text frame, once the relay's answer to the upgrade carried `x-bhai-relay: attention` (a comma-separated list of what the link takes):
+
+```json
+{"type": "attention", "waiting": 2, "working": 3, "items": [{"key": "<32 hex>", "risk": "low" | "medium" | "high"}], "devices": ["<device id>"]}
+```
+
+the whole state each time, not what changed: `items` are the sessions waiting on an approval (`risk` left out when the card has none), at most 256, and `devices` the paired devices not revoked, at most 64. the relay drops a link that sends any other frame that is not a reply, and a session's own link for this one too.
 
 ### errors
 

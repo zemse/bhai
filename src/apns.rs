@@ -36,12 +36,14 @@ pub struct Config {
     pub topic: String,
 }
 
-/// One push: what it says, what it replaces on the lock screen, and when Apple may
-/// stop trying to deliver it (Unix seconds, 0 for at once or never).
+/// One push: what it says, what it replaces on the lock screen, when Apple may stop
+/// trying to deliver it (Unix seconds, 0 for at once or never), and whether it is sent
+/// at once (priority 10) or when the phone finds it convenient (5).
 pub(crate) struct Notification {
     pub payload: Value,
     pub collapse: Option<String>,
     pub expires: u64,
+    pub urgent: bool,
 }
 
 /// What became of a push.
@@ -202,7 +204,10 @@ impl Client {
             .header("authorization", format!("bearer {bearer}"))
             .header("apns-topic", self.topic(kind))
             .header("apns-push-type", push_type)
-            .header("apns-priority", "10")
+            .header(
+                "apns-priority",
+                if notification.urgent { "10" } else { "5" },
+            )
             .header("apns-expiration", notification.expires.to_string())
             .json(&notification.payload);
         if let Some(collapse) = &notification.collapse {
@@ -399,6 +404,7 @@ mod tests {
             payload: json!({"aps": {"alert": {"title": "bhai", "body": "hello"}}}),
             collapse: Some("c-1".into()),
             expires: 1234,
+            urgent: true,
         }
     }
 

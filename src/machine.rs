@@ -1119,6 +1119,7 @@ async fn link(
                     &token,
                     &seen,
                     &machine.host,
+                    &machine.hub,
                     &up,
                 )
                 .await;

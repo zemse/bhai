@@ -83,8 +83,6 @@ impl Quiet {
     }
 
     /// Whether `unix` seconds fall inside.
-    // Called by nothing yet: escalation reads it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn covers(&self, unix: u64) -> bool {
         let minute = (i64::try_from(unix / 60).unwrap_or(i64::MAX - Self::DAY)
             + i64::from(self.offset))

@@ -2,13 +2,14 @@
 //! once, and no device more than a few in a row. Whether a device should be told at all
 //! (its mode, its quiet hours) is the caller's to decide.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use crate::apns::{Client, Delivery, Notification};
+use crate::attention::{Attention, Tell, decide};
 use crate::store::{Kind, Store, Token};
 
 /// Alerts one device takes within [`WINDOW`].
@@ -20,6 +21,13 @@ const REMEMBERED: Duration = Duration::from_secs(60 * 60);
 const KEYS: usize = 256;
 /// How long Apple may hold an alert for a phone that is off.
 const HELD: u64 = 60 * 60;
+/// Machines whose last frame is remembered.
+const MACHINES: usize = 4096;
+/// The least time between two Live Activity updates for a machine that change only how
+/// many sessions work: Apple budgets them, and a session starts and stops often.
+const ACTIVITY_GAP: Duration = Duration::from_secs(10);
+/// Seconds from the Unix epoch to 2001, where Swift counts a `Date` from.
+const REFERENCE_DATE: u64 = 978_307_200;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
@@ -37,8 +45,6 @@ impl Alert {
     /// `count` sessions of a machine need its owner. `key` names what is being said, so
     /// saying it again sends nothing: up to 64 of `A-Z a-z 0-9 . _ : -`, and nothing
     /// that says what a session is about, since Apple and the relay both read it.
-    // Called by nothing yet: it is what the attention watcher sends.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn waiting(key: &str, count: usize) -> Option<Self> {
         let fits = (1..=64).contains(&key.len())
             && key
@@ -75,6 +81,7 @@ impl Alert {
             }),
             collapse: Some(self.key.clone()),
             expires: crate::e2e::now() + HELD,
+            urgent: true,
         }
     }
 }
@@ -116,12 +123,42 @@ impl Recent {
     }
 }
 
+/// What a machine last said, and what its devices were last shown of it.
+struct Heard {
+    /// The keys of what waited, so only what is new is told.
+    keys: HashSet<String>,
+    /// The counts last sent to Live Activities, and when.
+    shown: Option<(usize, usize, Instant)>,
+    at: Instant,
+}
+
+/// The counts for a machine's Live Activities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Activity {
+    pub waiting: usize,
+    pub working: usize,
+    /// The riskiest of what waits.
+    pub risk: Option<crate::risk::Level>,
+    /// Whether more waits than was last shown, which is worth showing at once.
+    pub urgent: bool,
+}
+
+/// What a frame calls for: an alert for some devices, the counts for all of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// By device id.
+    pub alerts: Vec<(String, Alert)>,
+    pub activity: Option<(Vec<String>, Activity)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Sender {
     pub store: Arc<Store>,
     apns: Option<Client>,
     /// By machine id and device id.
     recent: Mutex<HashMap<(String, String), Recent>>,
+    /// By machine id.
+    heard: Mutex<HashMap<String, Heard>>,
 }
 
 impl Sender {
@@ -130,6 +167,7 @@ impl Sender {
             store,
             apns,
             recent: Mutex::default(),
+            heard: Mutex::default(),
         }
     }
 
@@ -212,6 +250,164 @@ impl Sender {
             }
         }
         outcome
+    }
+
+    /// What `machine`'s frame calls for, given what it said before. Each device the
+    /// frame lists is told of what newly waits, by one alert however many are new, if
+    /// its mode and quiet hours let the riskiest of them through; a device asleep is
+    /// not told later of what it slept through. The counts go to Live Activities when
+    /// they changed. Frames are planned in the order they came, so this does not wait:
+    /// [`Sender::carry_out`] does the sending.
+    pub fn plan(&self, machine: &str, frame: &Attention) -> Plan {
+        let now = Instant::now();
+        let mut heard = lock(&self.heard);
+        if !heard.contains_key(machine) && heard.len() >= MACHINES {
+            let oldest = heard
+                .iter()
+                .min_by_key(|(_, heard)| heard.at)
+                .map(|(machine, _)| machine.clone());
+            if let Some(oldest) = oldest {
+                heard.remove(&oldest);
+            }
+        }
+        let heard = heard.entry(machine.to_string()).or_insert_with(|| Heard {
+            keys: HashSet::new(),
+            shown: None,
+            at: now,
+        });
+        heard.at = now;
+        let mut new: Vec<(Alert, Option<crate::risk::Level>)> = frame
+            .items
+            .iter()
+            .filter(|item| !heard.keys.contains(&item.key))
+            .filter_map(|item| Some((Alert::waiting(&item.key, frame.waiting.max(1))?, item.risk)))
+            .collect();
+        // The riskiest first: it is the one a quiet device may still be told of.
+        new.sort_by_key(|(_, risk)| std::cmp::Reverse(*risk));
+        heard.keys = frame.items.iter().map(|item| item.key.clone()).collect();
+        let mut plan = Plan::default();
+        if self.apns.is_none() {
+            return plan;
+        }
+        let mut devices: Vec<String> = Vec::new();
+        for device in &frame.devices {
+            if !devices.contains(device) {
+                devices.push(device.clone());
+            }
+        }
+        if let Some((alert, risk)) = new.first() {
+            let unix = crate::e2e::now();
+            for device in &devices {
+                let Some(record) = self.store.device(machine, device) else {
+                    continue;
+                };
+                let quiet = record.quiet.is_some_and(|quiet| quiet.covers(unix));
+                if decide(record.mode, quiet, *risk) == Tell::Alert {
+                    plan.alerts.push((device.clone(), alert.clone()));
+                }
+            }
+        }
+        let changed = match heard.shown {
+            None => true,
+            Some((waiting, working, at)) => {
+                waiting != frame.waiting
+                    || (working != frame.working && now.duration_since(at) >= ACTIVITY_GAP)
+            }
+        };
+        if changed {
+            let urgent = heard
+                .shown
+                .is_some_and(|(waiting, ..)| frame.waiting > waiting);
+            heard.shown = Some((frame.waiting, frame.working, now));
+            let activity = Activity {
+                waiting: frame.waiting,
+                working: frame.working,
+                risk: frame.risk(),
+                urgent,
+            };
+            plan.activity = Some((devices, activity));
+        }
+        plan
+    }
+
+    /// Send what [`Sender::plan`] decided.
+    pub async fn carry_out(&self, machine: &str, plan: Plan) -> Outcome {
+        let mut outcome = Outcome::default();
+        for (device, alert) in plan.alerts {
+            let one = self.alert(machine, &[device], &alert).await;
+            outcome.sent += one.sent;
+            outcome.duplicate += one.duplicate;
+            outcome.limited += one.limited;
+            outcome.unregistered += one.unregistered;
+            outcome.gone += one.gone;
+            outcome.failed += one.failed;
+        }
+        if let Some((devices, activity)) = plan.activity {
+            self.activity(machine, &devices, &activity).await;
+        }
+        outcome
+    }
+
+    /// Update the Live Activity of each of `devices` that registered a token for one,
+    /// and answer how many Apple took. The content state is the app's: `waiting`,
+    /// `working`, the riskiest waiting approval's `risk` if any, and `updated` as
+    /// Swift's default `Date` coding has it, seconds since 2001.
+    pub async fn activity(&self, machine: &str, devices: &[String], activity: &Activity) -> usize {
+        let Some(apns) = &self.apns else {
+            return 0;
+        };
+        let now = crate::e2e::now();
+        let mut state = json!({
+            "waiting": activity.waiting,
+            "working": activity.working,
+            "updated": now.saturating_sub(REFERENCE_DATE),
+        });
+        if let Some(risk) = activity.risk {
+            state["risk"] = json!(risk);
+        }
+        let notification = Notification {
+            payload: json!({
+                "aps": {"timestamp": now, "event": "update", "content-state": state},
+            }),
+            collapse: None,
+            expires: now + HELD,
+            urgent: activity.urgent,
+        };
+        let mut sent = 0;
+        for device in devices {
+            let token = self
+                .store
+                .device(machine, device)
+                .and_then(|record| record.tokens.get(&Kind::Liveactivity).cloned());
+            let Some(token) = token else {
+                continue;
+            };
+            match apns.send(&token, Kind::Liveactivity, &notification).await {
+                Delivery::Sent => sent += 1,
+                Delivery::Gone => {
+                    self.forget(machine, device, Kind::Liveactivity, token)
+                        .await;
+                }
+                Delivery::Refused(status, reason) => {
+                    eprintln!(
+                        "bhai: relay: Apple refused a Live Activity update: {status} {reason}"
+                    );
+                }
+                Delivery::Unreachable(error) => {
+                    eprintln!("bhai: relay: Apple was not reached: {error}");
+                }
+            }
+        }
+        sent
+    }
+
+    /// The counts `machine` last sent, if it sent any.
+    #[cfg(test)]
+    pub fn heard(&self, machine: &str) -> Option<(usize, usize)> {
+        lock(&self.heard)
+            .get(machine)
+            .and_then(|heard| heard.shown)
+            .map(|(waiting, working, _)| (waiting, working))
     }
 
     /// Drop a device's token of `kind`, unless it registered another since.
@@ -426,5 +622,183 @@ mod tests {
         let silent = Sender::default();
         assert!(!silent.configured());
         assert_eq!(silent.alert(&machine(), &all, &alert).await.failed, 3);
+    }
+
+    fn frame(items: &[(&str, Option<crate::risk::Level>)], working: usize, ns: &[u8]) -> Attention {
+        Attention {
+            r#type: "attention".into(),
+            waiting: items.len(),
+            working,
+            items: items
+                .iter()
+                .map(|(key, risk)| crate::attention::Item {
+                    key: key.to_string(),
+                    risk: *risk,
+                })
+                .collect(),
+            devices: ns.iter().map(|n| device(*n)).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_tells_each_listed_device_once_of_what_is_new_as_its_mode_allows() {
+        use crate::risk::Level::{High, Low};
+        use crate::store::Quiet;
+        let apns = mock::Apns::start().await;
+        // 1 is away, 2 asleep, 3 in its quiet hours, 4 driving, 5 not listed.
+        let sender = sender(&apns, &[1, 2, 3, 4, 5]);
+        let set = |n: u8, mode: Mode, quiet: Option<Quiet>| {
+            sender
+                .store
+                .update(&machine(), &device(n), |record| {
+                    record.mode = mode;
+                    record.quiet = quiet;
+                })
+                .unwrap();
+        };
+        // Quiet hours that hold now, whenever the test runs.
+        let minute = (crate::e2e::now() / 60 % 1440) as u16;
+        let around_now = Quiet {
+            start: (minute + 1440 - 60) % 1440,
+            end: (minute + 60) % 1440,
+            offset: 0,
+        };
+        assert!(around_now.covers(crate::e2e::now()));
+        set(2, Mode::Sleep, None);
+        set(3, Mode::Desk, Some(around_now));
+        set(4, Mode::Drive, None);
+        let told = |plan: &Plan| -> Vec<String> {
+            plan.alerts
+                .iter()
+                .map(|(device, _)| device.clone())
+                .collect()
+        };
+
+        // Two wait, neither risky: the awake ones get one alert for both.
+        let first = frame(&[("a", Some(Low)), ("b", None)], 1, &[1, 2, 3, 4]);
+        let plan = sender.plan(&machine(), &first);
+        assert_eq!(told(&plan), [device(1), device(4)]);
+        assert!(
+            plan.alerts
+                .iter()
+                .all(|(_, alert)| alert.body == "2 sessions need you")
+        );
+        assert_eq!(sender.carry_out(&machine(), plan).await.sent, 2);
+        assert_eq!(apns.seen().len(), 2);
+        assert_eq!(sender.heard(&machine()), Some((2, 1)));
+
+        // The same again, as every heartbeat sends it, is nothing.
+        assert_eq!(sender.plan(&machine(), &first), Plan::default());
+
+        // A risky one gets through sleep and quiet hours, and is the one named.
+        let second = frame(
+            &[("a", Some(Low)), ("c", None), ("d", Some(High))],
+            1,
+            &[1, 2, 3, 4],
+        );
+        let plan = sender.plan(&machine(), &second);
+        assert_eq!(told(&plan), [device(1), device(2), device(3), device(4)]);
+        assert!(plan.alerts.iter().all(|(_, alert)| alert.key == "d"));
+        assert_eq!(sender.carry_out(&machine(), plan).await.sent, 4);
+
+        // One answered, none new: no alert. A key that is no key is passed over.
+        let third = frame(
+            &[("c", None), ("d", Some(High)), ("not a key", Some(High))],
+            1,
+            &[1],
+        );
+        assert!(sender.plan(&machine(), &third).alerts.is_empty());
+
+        // Another machine's frame is its own, and reaches none of this one's devices
+        // unless they registered for it too.
+        let other = "cd".repeat(32);
+        let plan = sender.plan(&other, &first);
+        assert!(plan.alerts.is_empty());
+        assert_eq!(sender.heard(&other), Some((2, 1)));
+
+        // With no key to send with there is nothing to plan.
+        let silent = Sender::default();
+        assert_eq!(silent.plan(&machine(), &first), Plan::default());
+    }
+
+    #[tokio::test]
+    async fn a_live_activity_follows_the_counts_and_not_every_flicker_of_work() {
+        let apns = mock::Apns::start().await;
+        let sender = sender(&apns, &[1, 2]);
+        let live = |n: u8| format!("{n:02x}").repeat(80);
+        for n in [1, 2] {
+            sender
+                .store
+                .update(&machine(), &device(n), |record| {
+                    record.tokens.remove(&Kind::Alert);
+                    record.tokens.insert(
+                        Kind::Liveactivity,
+                        Token {
+                            token: live(n),
+                            env: Environment::Production,
+                        },
+                    );
+                })
+                .unwrap();
+        }
+        let high = Some(crate::risk::Level::High);
+        // The first frame is shown, whatever it says.
+        let plan = sender.plan(&machine(), &frame(&[], 2, &[1]));
+        let (devices, activity) = plan.activity.clone().unwrap();
+        assert_eq!(devices, [device(1)]);
+        assert_eq!(
+            (activity.waiting, activity.working, activity.urgent),
+            (0, 2, false)
+        );
+        sender.carry_out(&machine(), plan).await;
+        let seen = apns.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].token, live(1));
+        assert_eq!(seen[0].header("apns-push-type"), "liveactivity");
+        assert_eq!(
+            seen[0].header("apns-topic"),
+            "in.example.app.push-type.liveactivity"
+        );
+        assert_eq!(seen[0].header("apns-priority"), "5");
+        let aps = &seen[0].body["aps"];
+        assert_eq!(aps["event"], "update");
+        assert!(crate::e2e::now().abs_diff(aps["timestamp"].as_u64().unwrap()) < 60);
+        let state = aps["content-state"].as_object().unwrap();
+        assert_eq!(
+            (&state["waiting"], &state["working"]),
+            (&json!(0), &json!(2))
+        );
+        assert!(!state.contains_key("risk"));
+        let updated = state["updated"].as_u64().unwrap() + REFERENCE_DATE;
+        assert!(crate::e2e::now().abs_diff(updated) < 60);
+
+        // Only the work count moving, so soon after, is held back.
+        assert_eq!(sender.plan(&machine(), &frame(&[], 3, &[1])).activity, None);
+        // Something waiting is shown at once, urgently, with how risky it looks.
+        let plan = sender.plan(&machine(), &frame(&[("a", high)], 3, &[1, 2]));
+        let (_, activity) = plan.activity.clone().unwrap();
+        assert!(activity.urgent);
+        // No alert token, so the alert it also planned reaches no one.
+        apns.answer(&live(2), 410, "Unregistered", 1);
+        let outcome = sender.carry_out(&machine(), plan).await;
+        assert_eq!((outcome.sent, outcome.unregistered), (0, 2));
+        let seen = apns.seen();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].header("apns-priority"), "10");
+        assert_eq!(
+            seen[1].body["aps"]["content-state"],
+            json!({"waiting": 1, "working": 3, "risk": "high",
+                   "updated": seen[1].body["aps"]["content-state"]["updated"]})
+        );
+        // The activity that ended on the second phone is forgotten.
+        assert_eq!(sender.store.device(&machine(), &device(2)), None);
+        // Once the gap has passed, the work count is shown again.
+        lock(&sender.heard).get_mut(&machine()).unwrap().shown =
+            Some((1, 3, Instant::now() - ACTIVITY_GAP));
+        let plan = sender.plan(&machine(), &frame(&[("a", high)], 1, &[1]));
+        assert_eq!(
+            plan.activity.map(|(_, activity)| activity.urgent),
+            Some(false)
+        );
     }
 }

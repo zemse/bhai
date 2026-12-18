@@ -1588,7 +1588,7 @@ async fn connected(hub: Arc<Hub>, grant: Grant, registration: Registration, mut 
             old.closed.notify_one();
         }
     }
-    pump(&mut socket, &link, receiver, &grant).await;
+    pump(&mut socket, &link, receiver, &grant, None).await;
     let mut sessions = lock(&hub.sessions);
     if sessions
         .get(&key)
@@ -1610,11 +1610,17 @@ async fn attach_daemon(
         return failure(StatusCode::UNAUTHORIZED, "authenticate again");
     };
     consume(&hub, &headers);
-    upgrade
+    let mut response = upgrade
         .max_message_size(WIRE_LIMIT)
         .max_frame_size(WIRE_LIMIT)
         .on_upgrade(move |socket| daemon_connected(hub, grant, socket))
-        .into_response()
+        .into_response();
+    // A daemon sends attention frames only to a relay that says it reads them.
+    response.headers_mut().insert(
+        crate::attention::HEADER,
+        header::HeaderValue::from_static(crate::attention::TAKES),
+    );
+    response
 }
 
 #[derive(Deserialize)]
@@ -1664,7 +1670,7 @@ async fn daemon_connected(hub: Arc<Hub>, grant: Grant, mut socket: WebSocket) {
             old.link.closed.notify_one();
         }
     }
-    pump(&mut socket, &link, receiver, &grant).await;
+    pump(&mut socket, &link, receiver, &grant, Some(&hub)).await;
     let mut daemons = lock(&hub.daemons);
     if daemons
         .get(&grant.machine)
@@ -1676,12 +1682,14 @@ async fn daemon_connected(hub: Arc<Hub>, grant: Grant, mut socket: WebSocket) {
 }
 
 /// Carry requests down `link` and replies back until it dies, its grant expires or a
-/// newer link replaces it.
+/// newer link replaces it. A daemon's link, which comes with `hub`, may also say what
+/// waits on its machine.
 async fn pump(
     socket: &mut WebSocket,
     link: &Link,
     mut receiver: mpsc::Receiver<WireRequest>,
     grant: &Grant,
+    hub: Option<&Arc<Hub>>,
 ) {
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut heard = Instant::now();
@@ -1700,8 +1708,13 @@ async fn pump(
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         heard = Instant::now();
-                        let Ok(reply) = serde_json::from_str::<WireReply>(&text) else { break; };
-                        if let Some(waiting) = lock(&link.pending).remove(&reply.id) { let _ = waiting.send(reply); }
+                        match serde_json::from_str::<WireReply>(&text) {
+                            Ok(reply) => if let Some(waiting) = lock(&link.pending).remove(&reply.id) { let _ = waiting.send(reply); },
+                            Err(_) => {
+                                let Some((hub, frame)) = hub.zip(crate::attention::Attention::read(&text)) else { break; };
+                                attend(hub, &grant.machine, &frame);
+                            }
+                        }
                     }
                     Some(Ok(Message::Pong(_))) => heard = Instant::now(),
                     Some(Ok(Message::Ping(data))) => { heard = Instant::now(); if socket.send(Message::Pong(data)).await.is_err() { break; } }
@@ -1717,6 +1730,16 @@ async fn pump(
         reason: reason.into(),
     });
     let _ = socket.send(Message::Close(frame)).await;
+}
+
+/// Tell a machine's devices what its frame calls for, without holding up its link.
+fn attend(hub: &Arc<Hub>, machine: &str, frame: &crate::attention::Attention) {
+    let plan = hub.push.plan(machine, frame);
+    if plan == crate::push::Plan::default() {
+        return;
+    }
+    let (hub, machine) = (Arc::clone(hub), machine.to_string());
+    tokio::spawn(async move { hub.push.carry_out(&machine, plan).await });
 }
 
 async fn proxy(
@@ -2410,8 +2433,8 @@ async fn pairing_reply(host: &crate::e2e::Host, request: &WireRequest) -> Option
 }
 
 /// Carry one daemon link: log in as the machine, say what this daemon is, then answer
-/// each request from the daemon's loopback routes, several at once. Returns when the
-/// link drops.
+/// each request from the daemon's loopback routes, several at once, and tell a relay
+/// that reads it what waits among `cards`. Returns when the link drops.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn carry_daemon(
     client: &reqwest::Client,
@@ -2422,6 +2445,7 @@ pub(crate) async fn carry_daemon(
     token: &str,
     seen: &Arc<Mutex<Replies>>,
     host: &Arc<crate::e2e::Host>,
+    cards: &crate::hub::Hub,
     up: &(dyn Fn() + Sync),
 ) -> Result<()> {
     let bearer = login(client, relay, identity, "laptop").await?;
@@ -2439,6 +2463,15 @@ pub(crate) async fn carry_daemon(
     if response.status() == StatusCode::NOT_FOUND {
         bail!("the relay does not take machine daemons yet");
     }
+    let attentive = response
+        .headers()
+        .get(crate::attention::HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|takes| {
+            takes
+                .split(',')
+                .any(|word| word.trim() == crate::attention::TAKES)
+        });
     let connection = crate::websocket::open(response, &accept)
         .await
         .map_err(|_| anyhow::anyhow!("relay WebSocket upgrade failed"))?;
@@ -2534,9 +2567,17 @@ pub(crate) async fn carry_daemon(
         }
         Ok::<_, anyhow::Error>(())
     };
+    // A relay from before would drop the link at a frame that is not a reply.
+    let attention = async {
+        match attentive {
+            true => crate::attention::follow(cards, host.home(), &out).await,
+            false => std::future::pending().await,
+        }
+    };
     tokio::select! {
         result = reader => result,
         _ = writer => Ok(()),
+        _ = attention => Ok(()),
     }
 }
 
@@ -3877,6 +3918,7 @@ mod tests {
                     "daemon-token",
                     &seen,
                     &Arc::new(crate::e2e::Host::new(PathBuf::from("/nonexistent"))),
+                    &crate::hub::Hub::default(),
                     &|| {},
                 )
                 .await;
@@ -4035,6 +4077,7 @@ mod tests {
                 "daemon-token",
                 &Arc::default(),
                 &Arc::new(crate::e2e::Host::new(PathBuf::from("/nonexistent"))),
+                &crate::hub::Hub::default(),
                 &|| {},
             )
             .await;
@@ -4642,5 +4685,295 @@ mod tests {
         assert!(statuses.starts_with(&[200, 200]), "{statuses:?}");
         assert_eq!(statuses.last(), Some(&429), "{statuses:?}");
         assert!(apns.seen().len() <= 10, "{}", apns.seen().len());
+    }
+
+    /// A card of a session waiting on approval `id`, as the daemon's hub keeps it.
+    fn asking(id: u64, risk: &str) -> Value {
+        json!({"title": "SECRET TITLE", "status": "approval", "working": false, "seq": id,
+               "pending": {"id": id, "command": "SECRET COMMAND", "risk": {"level": risk}}})
+    }
+
+    /// Wait until `apns` has seen `count` pushes, and answer them.
+    async fn pushes(apns: &crate::apns::mock::Apns, count: usize) -> Vec<crate::apns::mock::Seen> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while apns.seen().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} of {count} pushes", apns.seen().len()));
+        apns.seen()
+    }
+
+    #[tokio::test]
+    async fn a_daemons_attention_frame_alerts_the_devices_it_lists_and_no_others() {
+        let apns = crate::apns::mock::Apns::start().await;
+        let (base, hub) = relay_over(Hub {
+            push: crate::push::Sender::new(Arc::default(), Some(apns.client())),
+            ..Hub::default()
+        })
+        .await;
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let machine = identity();
+        // Three phones registered with the relay: one paired, one the machine has
+        // revoked, whose certificate still logs in, and one asleep.
+        let mut phones = Vec::new();
+        for n in 1..=3u8 {
+            let (device, token) = paired(&client, &base, &machine).await;
+            let registered = client
+                .post(format!("{base}/api/device/push"))
+                .bearer_auth(&token)
+                .json(&json!({"env": "production", "tokens": {
+                    "alert": format!("a{n}").repeat(32),
+                    "liveactivity": format!("b{n}").repeat(80),
+                }}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(registered.status(), 200);
+            phones.push((device, token));
+        }
+        let asleep = client
+            .post(format!("{base}/api/device/mode"))
+            .bearer_auth(&phones[2].1)
+            .json(&json!({"mode": "sleep"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asleep.status(), 200);
+
+        let mut socket = daemon_socket(&client, &base, &machine).await;
+        socket
+            .send(ClientMessage::Text(
+                json!({"hello": hello("mac")}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let listed = vec![phones[0].0.clone(), phones[2].0.clone()];
+        let cards = json!({"run": "r", "cursor": 1, "cards": [
+            {"id": "abc-1", "status": "approval", "working": false,
+             "pending": {"id": 1, "command": "SECRET COMMAND", "risk": {"level": "low"}}},
+            {"id": "abc-2", "title": "SECRET TITLE", "status": "working", "working": true},
+        ]});
+        let frame = crate::attention::Attention::of(&cards, listed.clone());
+        let text = serde_json::to_string(&frame).unwrap();
+        assert!(!text.contains("SECRET") && !text.contains("abc-"));
+        socket
+            .send(ClientMessage::Text(text.clone().into()))
+            .await
+            .unwrap();
+
+        // The paired phone gets the alert; it and the sleeping one get the counts.
+        let seen = pushes(&apns, 3).await;
+        let alerts: Vec<_> = seen
+            .iter()
+            .filter(|seen| seen.header("apns-push-type") == "alert")
+            .collect();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].token, "a1".repeat(32));
+        assert_eq!(
+            alerts[0].body["aps"]["alert"],
+            json!({"title": "bhai", "body": "1 session needs you"})
+        );
+        assert_eq!(alerts[0].body["key"], frame.items[0].key);
+        assert_eq!(alerts[0].body["machine"], machine.id());
+        let mut live: Vec<_> = seen
+            .iter()
+            .filter(|seen| seen.header("apns-push-type") == "liveactivity")
+            .map(|seen| seen.token.clone())
+            .collect();
+        live.sort();
+        assert_eq!(live, ["b1".repeat(80), "b3".repeat(80)]);
+        // Nothing Apple was sent says what the session is, and the revoked phone,
+        // registered as it is, was sent nothing.
+        for seen in &seen {
+            assert!(!seen.body.to_string().contains("SECRET"));
+            assert!(!seen.token.contains("a2") && !seen.token.contains("b2"));
+        }
+        assert_eq!(hub.push.heard(&machine.id()), Some((1, 1)));
+
+        // The frame again changes nothing, and the link is still up for requests.
+        socket.send(ClientMessage::Text(text.into())).await.unwrap();
+        // A risky one wakes the sleeping phone too.
+        let cards = json!({"run": "r", "cursor": 2, "cards": [
+            {"id": "abc-1", "status": "approval", "working": false,
+             "pending": {"id": 1, "risk": {"level": "low"}}},
+            {"id": "abc-2", "status": "approval", "working": false,
+             "pending": {"id": 7, "risk": {"level": "high"}}},
+        ]});
+        let risky = crate::attention::Attention::of(&cards, listed);
+        socket
+            .send(ClientMessage::Text(
+                serde_json::to_string(&risky).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let seen = pushes(&apns, 7).await;
+        let mut alerted: Vec<_> = seen[3..]
+            .iter()
+            .filter(|seen| seen.header("apns-push-type") == "alert")
+            .map(|seen| (seen.token.clone(), seen.body["key"].clone()))
+            .collect();
+        alerted.sort_by(|a, b| a.0.cmp(&b.0));
+        let key = json!(risky.items[1].key);
+        assert_eq!(
+            alerted,
+            [("a1".repeat(32), key.clone()), ("a3".repeat(32), key)]
+        );
+        assert_eq!(seen.len(), 7);
+        assert!(lock(&hub.daemons).contains_key(&machine.id()));
+
+        // A session's own link says no such thing: there the frame ends the link.
+        let bearer = login(&client, &base, &machine, "laptop").await;
+        let (ws_key, accept) = crate::websocket::key();
+        let response = client
+            .get(format!("{base}/connect?session=abc-1"))
+            .bearer_auth(bearer)
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", ws_key)
+            .send()
+            .await
+            .unwrap();
+        assert!(response.headers().get(crate::attention::HEADER).is_none());
+        let Ok(connection) = crate::websocket::open(response, &accept).await else {
+            panic!("no session WebSocket");
+        };
+        let mut own = connection.ws;
+        own.send(ClientMessage::Text(
+            serde_json::to_string(&risky).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match own.next().await {
+                    Some(Ok(ClientMessage::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_says_what_waits_only_to_a_relay_that_reads_it() {
+        let home = crate::tools::temp_dir();
+        let machine = identity();
+        let pem = machine.key.serialize_pem();
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let cards = Arc::new(crate::hub::Hub::default());
+        cards.put("abc-1", asking(1, "medium"));
+
+        // A relay as it is now, and one from before: the same, without the header.
+        let apns = crate::apns::mock::Apns::start().await;
+        let (new, heard_new) = relay_over(Hub {
+            push: crate::push::Sender::new(Arc::default(), Some(apns.client())),
+            ..Hub::default()
+        })
+        .await;
+        let old_hub = Arc::new(Hub::default());
+        let listener = server::bind(0).await.unwrap();
+        let old = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(Arc::clone(&old_hub)).layer(axum::middleware::map_response(
+            |mut response: Response| async move {
+                response.headers_mut().remove(crate::attention::HEADER);
+                response
+            },
+        ));
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
+
+        // The phone is paired with the machine and registered with the new relay.
+        let device = crate::e2e::SigningKey::generate().unwrap();
+        let certificate = crate::e2e::Certificate::issue(
+            &machine.signing_key().unwrap(),
+            &device.public(),
+            "phone",
+            crate::e2e::now(),
+        )
+        .unwrap();
+        let paired = |revoked| crate::e2e::Device {
+            id: certificate.device.clone(),
+            name: "phone".into(),
+            key: certificate.key.clone(),
+            created: certificate.created,
+            revoked,
+        };
+        crate::e2e::save_devices(&home, &[paired(None)]).unwrap();
+        let token = login_device(&client, &new, &device, &certificate)
+            .await
+            .unwrap();
+        let registered = client
+            .post(format!("{new}/api/device/push"))
+            .bearer_auth(&token)
+            .json(&json!({"env": "production", "tokens": {"alert": "c1".repeat(32)}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(registered.status(), 200);
+
+        let mut daemons = Vec::new();
+        for relay in [new.clone(), old.clone()] {
+            let key = Identity {
+                key: rcgen::KeyPair::from_pem(&pem).unwrap(),
+            };
+            let (cards, home) = (Arc::clone(&cards), home.clone());
+            daemons.push(tokio::spawn(async move {
+                let client = reqwest::Client::builder().http1_only().build().unwrap();
+                carry_daemon(
+                    &client,
+                    &relay,
+                    &key,
+                    &hello("mac"),
+                    "http://127.0.0.1:1",
+                    "daemon-token",
+                    &Arc::default(),
+                    &Arc::new(crate::e2e::Host::new(home)),
+                    &cards,
+                    &|| {},
+                )
+                .await
+            }));
+        }
+        // The new relay hears of the waiting session and alerts the phone.
+        let seen = pushes(&apns, 1).await;
+        assert_eq!(seen[0].token, "c1".repeat(32));
+        assert_eq!(
+            seen[0].body["key"],
+            crate::attention::key(cards.run(), "abc-1", &json!(1))
+        );
+        assert!(!seen[0].body.to_string().contains("SECRET"));
+        assert_eq!(heard_new.push.heard(&machine.id()), Some((1, 0)));
+
+        // Revoked on the machine, the phone is told of nothing more, though the relay
+        // still has its token.
+        crate::e2e::save_devices(&home, &[paired(Some(crate::e2e::now()))]).unwrap();
+        cards.put("abc-2", asking(1, "high"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while heard_new.push.heard(&machine.id()) != Some((2, 0)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(apns.seen().len(), 1);
+
+        // The old relay was sent the hello and nothing else, in all that time: its
+        // link is still up, where a frame it cannot read would have dropped it.
+        assert_eq!(old_hub.push.heard(&machine.id()), None);
+        assert!(lock(&old_hub.daemons).contains_key(&machine.id()));
+        assert!(daemons.iter().all(|daemon| !daemon.is_finished()));
+        for daemon in daemons {
+            daemon.abort();
+        }
     }
 }

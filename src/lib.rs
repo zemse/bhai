@@ -38,6 +38,7 @@ pub mod agent;
 pub mod apns;
 mod app;
 mod askpass;
+mod attention;
 mod audit;
 mod auth;
 mod backdrop;
