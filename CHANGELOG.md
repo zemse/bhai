@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-18
+
+- A session follows live by long-poll, for a phone that can only make requests through the relay: `GET events/poll?since=<seq>&wait=<s>` (also allowed through the daemon, end to end, and on the legacy path once the relay is redeployed) answers `{"cursor", "events": [{"seq", "event"}]}` with the events after `since`, at most 500, waiting up to `wait` seconds (25 at most) for the first, and `{"cursor": since, "events": []}` when none came. A `since` past the newest event (another run) or older than the 4096-event log answers 409 `{"error", "code": "resync", "seq"}`: refetch `snapshot` and poll from its `state.seq`. The daemon gives a forwarded request 35s instead of 25s so a full wait fits.
+
 ## 2026-12-17
 
 - `docs/remote-control.md` describes the built design (device keys, `bhai pair`, the device role, what the relay sees on each path, the legacy switch) instead of the planned one, and adds a wire spec a phone app can be written from: encodings, the pair link, pairing, the certificate, the device login, the handshake, key derivation, frames, requests inside frames, error codes and the test vectors, with CryptoKit calls for each step. What is not built yet (live `events` through the relay, end to end through a session's own link, hiding the certificate, push) is listed. The README's remote section mentions `bhai pair`, `bhai devices` and `legacy_controller`.

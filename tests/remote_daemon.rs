@@ -939,6 +939,35 @@ async fn a_paired_phone_drives_sessions_end_to_end_and_the_relay_reads_none_of_i
         .await;
     assert_eq!(status, 200);
     assert!(snapshot.to_string().contains(PROMPT));
+    // Followed live by long-poll: the events after the snapshot's seq, then a wait that
+    // ends empty, then a cursor from the future to resync.
+    let (status, polled) = device
+        .call(
+            "GET",
+            &format!("/sessions/{id}/events/poll?since=0&wait=0"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{polled}");
+    assert!(polled["events"].to_string().contains(ANSWER), "{polled}");
+    let cursor = polled["cursor"].as_u64().unwrap();
+    let seq = snapshot["state"]["seq"].as_u64().unwrap();
+    let (status, quiet) = device
+        .call(
+            "GET",
+            &format!("/sessions/{id}/events/poll?since={seq}&wait=1"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!((status, &quiet["events"]), (200, &json!([])), "{quiet}");
+    let (status, lost) = device
+        .call(
+            "GET",
+            &format!("/sessions/{id}/events/poll?since={}", cursor + 1000),
+            Value::Null,
+        )
+        .await;
+    assert_eq!((status, &lost["code"]), (409, &json!("resync")), "{lost}");
 
     // The remote limits hold end to end as on the plain path.
     for (route, body) in [

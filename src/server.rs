@@ -157,6 +157,7 @@ pub(crate) fn router(session: Arc<Session>, token: String) -> Router {
         .route("/state", get(state))
         .route("/snapshot", get(snapshot))
         .route("/events", get(events))
+        .route("/events/poll", get(poll))
         .route("/prompt", post(prompt))
         .route("/shell", post(shell))
         .route("/shell/background", post(background_shell))
@@ -709,6 +710,66 @@ fn stream(
             Some((item, (session, wake, after, ready)))
         },
     )
+}
+
+/// The longest a long-poll waits for something to happen.
+pub const POLL_WAIT: u64 = 25;
+/// Events one `/events/poll` answer carries at most; the rest come with the next.
+const POLL_EVENTS: usize = 500;
+
+#[derive(Deserialize)]
+struct PollQuery {
+    since: u64,
+    #[serde(default)]
+    wait: u64,
+}
+
+/// `/events` as a long-poll, for a client that can only make requests, as a phone
+/// through the relay can: the events after `since`, waiting up to `wait` seconds for the
+/// first. `cursor` is what to send as `since` next. A `since` the log no longer reaches,
+/// or one from another run, is a 409 with the current `seq`: refetch `/snapshot` and go
+/// on from its `state.seq`.
+async fn poll(State(session): State<Arc<Session>>, Query(query): Query<PollQuery>) -> Response {
+    let resync = |seq: u64| {
+        let body = json!({
+            "error": "that cursor is past what the event log holds or from another run; refetch /snapshot and poll from its state.seq",
+            "code": "resync",
+            "seq": seq,
+        });
+        (StatusCode::CONFLICT, Json(body)).into_response()
+    };
+    let mut wake = session.watch_seq();
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(query.wait.min(POLL_WAIT));
+    loop {
+        wake.borrow_and_update();
+        let latest = session.seq();
+        if query.since > latest {
+            return resync(latest);
+        }
+        let since = session.since(query.since);
+        if since.missed > 0 {
+            return resync(latest);
+        }
+        if !since.events.is_empty() {
+            let events: Vec<Value> = since
+                .events
+                .into_iter()
+                .take(POLL_EVENTS)
+                .map(|(seq, event)| json!({ "seq": seq, "event": event }))
+                .collect();
+            let cursor = events
+                .last()
+                .map_or(query.since, |e| e["seq"].as_u64().unwrap_or(0));
+            return Json(json!({ "cursor": cursor, "events": events })).into_response();
+        }
+        if tokio::time::timeout_at(deadline, wake.changed())
+            .await
+            .is_err()
+        {
+            return Json(json!({ "cursor": query.since, "events": [] })).into_response();
+        }
+    }
 }
 
 /// One thing `/events` sends.
@@ -1615,6 +1676,53 @@ mod tests {
         http.get(format!("{base}/events"))
             .header(TOKEN_HEADER, TOKEN)
             .header("last-event-id", id)
+    }
+
+    /// `/events/poll` answers what came after `since` at once, waits for the next event
+    /// when there is none, and sends a cursor from another run or past the log to resync.
+    #[tokio::test]
+    async fn events_poll_waits_for_the_next_event_and_resyncs_a_lost_cursor() {
+        let (base, session) = quiet().await;
+        let http = reqwest::Client::new();
+        let poll = |since: u64, wait: u64| {
+            http.get(format!("{base}/events/poll?since={since}&wait={wait}"))
+                .header(TOKEN_HEADER, TOKEN)
+                .send()
+        };
+        for s in ["a", "b"] {
+            session.publish(text(s));
+        }
+        let got: Value = poll(1, 0).await.unwrap().json().await.unwrap();
+        assert_eq!(
+            got,
+            json!({"cursor": 2, "events": [{"seq": 2, "event": {"type": "text", "data": "b"}}]})
+        );
+        let empty: Value = poll(2, 0).await.unwrap().json().await.unwrap();
+        assert_eq!(empty, json!({"cursor": 2, "events": []}));
+        let waiting = tokio::spawn(poll(2, 10));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        session.publish(text("c"));
+        let woke: Value = timeout(WAIT, waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(woke["cursor"], 3);
+        assert_eq!(woke["events"][0]["event"]["data"], "c");
+        let ahead = poll(9, 0).await.unwrap();
+        assert_eq!(ahead.status().as_u16(), 409);
+        let ahead: Value = ahead.json().await.unwrap();
+        assert_eq!(
+            (&ahead["code"], &ahead["seq"]),
+            (&json!("resync"), &json!(3))
+        );
+        for _ in 0..crate::session::EVENT_LOG {
+            session.publish(text("x"));
+        }
+        assert_eq!(poll(1, 0).await.unwrap().status().as_u16(), 409);
     }
 
     /// A client that dropped reconnects with the last id it saw and gets what it missed,

@@ -1538,6 +1538,7 @@ pub(crate) fn allowed(path: &str, method: &str) -> bool {
                 | "file"
                 | "transcript/index"
                 | "transcript/item"
+                | "events/poll"
         ),
         "POST" => {
             matches!(

@@ -38,7 +38,7 @@ on the legacy path: everything. TLS ends at the relay's proxy, and the relay rea
 
 full control of the machine's remote-control surface, the same on either path:
 
-- list every live session, read its state, snapshot and transcript index, and follow it by polling;
+- list every live session, read its state, snapshot and transcript index, and follow it live by long-poll (`events/poll`);
 - send prompts and steers, answer approvals (each pending one carries a `risk` of low, medium or high with a reason), interrupt, retry, set goals and schedules, change model and effort, switch between `ask` and `auto`, run a shell command in the project, read files in the project and write ordinary ones;
 - start a session in a folder under `[remote] roots`, optionally resuming a saved one of that folder and in `ask` or `auto`, and stop any session.
 
@@ -79,7 +79,6 @@ only the global config sets them; a project's `[remote]` is ignored. a requested
 
 ## not yet
 
-- **following a session live.** the session `events` stream is not carried through the relay on either path. a phone polls `GET .../state` (its `seq` says whether anything changed) and `GET .../transcript/index?since=<turn>`, about once a second while a session is open.
 - **end to end through a session's own link.** only the daemon link carries frames; a machine without a daemon is reachable only on the legacy path.
 - **hiding the certificate from the relay.** the device's name and keys travel in the clear at login and in the hello.
 - **push.** no notifications reach a phone yet.
@@ -263,11 +262,23 @@ the routes are the daemon's, which are the relay's `/api` routes without the pre
 | `GET /sessions` | as `GET /api/sessions`, the daemon's list only: `{"sessions": [{"id", "title", "project", "working", "attached"}]}` |
 | `POST /sessions/new` | as `POST /api/sessions`: body `{"folder", "prompt"?, "model"?, "effort"?, "mode"?, "resume"?}`, answers `{"id", "prompt_error"?}` |
 | `POST /sessions/<id>/stop` | as `POST /api/sessions/<id>/stop`: `{"stopped": true}` |
-| `GET` or `POST /sessions/<id>/<route>[?query]` | as `/api/sessions/<id>/<route>`: the same session routes (`state`, `snapshot`, `transcript/index`, `transcript/item`, `prompt`, `approve`, `upload` and the rest) |
+| `GET` or `POST /sessions/<id>/<route>[?query]` | as `/api/sessions/<id>/<route>`: the same session routes (`state`, `snapshot`, `events/poll`, `transcript/index`, `transcript/item`, `prompt`, `approve`, `upload` and the rest) |
 | `GET /folders` | as `GET /api/folders` |
 | `GET /saved?folder=<urlencoded>` | as `GET /api/saved?folder=` |
 
 anything else is a sealed 400. the pending approval in `state` carries `"risk": {"level": "low" | "medium" | "high", "reason": "..."}`. a reply is sealed into a relay message after two more base64 layers, so a reply over 12 MiB of plaintext comes back as a sealed 413, and an upload body should stay under about 9 MiB.
+
+### following a session
+
+the session's SSE `events` stream is not carried; `GET /sessions/<id>/events/poll?since=<seq>&wait=<seconds>` is the same events as a long-poll. start from `GET /sessions/<id>/snapshot`, whose `state.seq` is the first `since`, then ask again with each answer's `cursor`:
+
+| status | body |
+|---|---|
+| 200 | `{"cursor": <seq>, "events": [{"seq": <n>, "event": {"type": ..., "data": ...}}]}`, oldest first, at most 500; `cursor` is the last `seq` in it |
+| 200 | `{"cursor": <since>, "events": []}`: nothing came within `wait` (at most 25, default 0) |
+| 409 | `{"error", "code": "resync", "seq": <newest>}`: `since` is older than the 4096 events the session keeps, or newer than its newest, so it is from another run of it. refetch `snapshot` and go on from its `state.seq` |
+
+`event` is what the SSE stream sends as `data`. a reply comes back as soon as one event is there, so while the model streams text a phone asks about as often as its round trip allows; a long-poll takes one of the 8 requests a device may have in flight. the relay waits 90s, so `wait` stays well inside it.
 
 ### errors
 

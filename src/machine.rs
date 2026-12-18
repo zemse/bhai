@@ -575,7 +575,8 @@ impl Machine {
             .header(server::REMOTE_HEADER, "daemon")
             .header(header::CONTENT_TYPE, content_type)
             .body(body)
-            .timeout(Duration::from_secs(25))
+            // A long-poll holds its answer up to `server::POLL_WAIT`.
+            .timeout(Duration::from_secs(server::POLL_WAIT + 10))
             .send()
             .await;
         let response = match sent {
