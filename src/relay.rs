@@ -2274,15 +2274,17 @@ async fn dispatch(
     if !allowed(route, &request.method) || uuid::Uuid::parse_str(&request.id).is_err() {
         return WireReply::error(request.id.clone(), 400, "invalid remote-control request");
     }
-    local_request(client, local, token, request).await
+    local_request(client, local, token, request, None).await
 }
 
-/// Make `request` of the local server at `local`, with its token and the request id.
+/// Make `request` of the local server at `local`, with its token and the request id,
+/// and the paired device's id when it came end to end.
 async fn local_request(
     client: &reqwest::Client,
     local: &str,
     token: &str,
     request: &WireRequest,
+    device: Option<&str>,
 ) -> WireReply {
     let result = async {
         let body = B64.decode(&request.body)?;
@@ -2290,12 +2292,16 @@ async fn local_request(
             bail!("request too large");
         }
         let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
-        let response = client
+        let mut sent = client
             .request(method, format!("{local}{}", request.path))
             .header(server::TOKEN_HEADER, token)
             .header(server::REMOTE_HEADER, "relay")
             .header("x-bhai-request-id", &request.id)
-            .header(header::CONTENT_TYPE, &request.content_type)
+            .header(header::CONTENT_TYPE, &request.content_type);
+        if let Some(device) = device {
+            sent = sent.header(server::DEVICE_HEADER, device);
+        }
+        let response = sent
             .body(body)
             .timeout(Duration::from_secs(80))
             .send()
@@ -2341,6 +2347,8 @@ fn daemon_path(path: &str) -> bool {
             "/sessions",
             "/cards",
             "/events",
+            "/audit",
+            "/freeze",
             "/folders",
             "/saved",
         ]
@@ -2356,6 +2364,7 @@ async fn answer(
     token: &str,
     seen: &Mutex<Replies>,
     request: WireRequest,
+    device: Option<&str>,
 ) -> WireReply {
     let known = lock(seen).get(&request);
     if let Some(reply) = known {
@@ -2364,7 +2373,7 @@ async fn answer(
     if !daemon_path(&request.path) || uuid::Uuid::parse_str(&request.id).is_err() {
         return WireReply::error(request.id.clone(), 400, "invalid daemon request");
     }
-    let reply = local_request(client, local, token, &request).await;
+    let reply = local_request(client, local, token, &request, device).await;
     if request.method == "POST" {
         lock(seen).insert(request, reply.clone());
     }
@@ -2470,7 +2479,7 @@ pub(crate) async fn carry_daemon(
                             None if request.method == "POST" && request.path == "/e2e" => {
                                 let body = B64.decode(&request.body).unwrap_or_default();
                                 let (status, bytes) = host
-                                    .e2e(&body, |inner| async {
+                                    .e2e(&body, |inner, device| async move {
                                         let inner = WireRequest {
                                             id: inner.id,
                                             method: inner.method,
@@ -2478,8 +2487,15 @@ pub(crate) async fn carry_daemon(
                                             body: inner.body,
                                             content_type: inner.content_type,
                                         };
-                                        let reply =
-                                            answer(&client, &local, &token, &seen, inner).await;
+                                        let reply = answer(
+                                            &client,
+                                            &local,
+                                            &token,
+                                            &seen,
+                                            inner,
+                                            Some(&device),
+                                        )
+                                        .await;
                                         crate::e2e::Reply {
                                             id: reply.id,
                                             status: reply.status,
@@ -2498,7 +2514,7 @@ pub(crate) async fn carry_daemon(
                             None if !legacy_controller(host.home()) => {
                                 WireReply::error(request.id.clone(), 403, LEGACY_OFF)
                             }
-                            None => answer(&client, &local, &token, &seen, request).await,
+                            None => answer(&client, &local, &token, &seen, request, None).await,
                         };
                         if let Ok(text) = serde_json::to_string(&reply) {
                             let _ = out.send(ClientMessage::Text(text.into())).await;

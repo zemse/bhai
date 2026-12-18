@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::OnceCell;
 
+use crate::audit::{self, Audit};
 use crate::config::Config;
 use crate::hub::{self, Hub};
 use crate::server::{self, TOKEN_HEADER};
@@ -174,6 +175,8 @@ pub struct Machine {
     pub(crate) host: Arc<crate::e2e::Host>,
     /// Every live session's card, kept current by [`hub::supervise`] once `run` starts it.
     pub(crate) hub: Arc<Hub>,
+    /// What remote requests asked of the machine.
+    audit: Arc<Audit>,
 }
 
 /// `POST /sessions/new`. No trust, and of the modes only `ask` or `auto`; without one
@@ -227,6 +230,7 @@ impl Machine {
             path: None,
             host: Arc::new(crate::e2e::Host::new(home.clone())),
             hub: Arc::default(),
+            audit: Arc::new(Audit::new(&home)),
         })
     }
 
@@ -544,6 +548,54 @@ impl Machine {
         json!({ "roots": roots, "recent": recent })
     }
 
+    /// Stop every live session doing anything without the user: `ask` mode, its goal
+    /// paused, its queue cleared, a pending approval rejected and its turn interrupted.
+    /// Each step's status is answered, per session.
+    async fn freeze(&self) -> Value {
+        let live = peers::list(&self.active).await.unwrap_or_default();
+        let frozen =
+            futures_util::future::join_all(live.iter().map(|info| self.freeze_one(&info.id))).await;
+        json!({ "frozen": frozen })
+    }
+
+    async fn freeze_one(&self, id: &str) -> Value {
+        let (_, _, state, _) = self
+            .forward(
+                id,
+                Method::GET,
+                "state",
+                None,
+                "application/json",
+                Bytes::new(),
+            )
+            .await;
+        let post = |route: &'static str, body: Value| async move {
+            let body = Bytes::from(body.to_string());
+            let (status, ..) = self
+                .forward(id, Method::POST, route, None, "application/json", body)
+                .await;
+            (route, json!(status.as_u16()))
+        };
+        // The order keeps each step from undoing one before it: the goal and the queue
+        // would otherwise start a turn again once the interrupted one ends.
+        let mut steps = vec![post("mode", json!({"mode": "ask"})).await];
+        if state["goal"]["state"] == "active" {
+            steps.push(post("goal", json!({"text": "pause"})).await);
+        }
+        steps.push(post("queue/clear", json!({})).await);
+        if let Some(pending) = state["pending"]["id"].as_u64() {
+            steps.push(post("reject", json!({"id": pending})).await);
+        }
+        if state["working"] == true {
+            steps.push(post("interrupt", json!({})).await);
+        }
+        let steps: serde_json::Map<String, Value> = steps
+            .into_iter()
+            .map(|(route, status)| (route.to_string(), status))
+            .collect();
+        json!({ "id": id, "steps": steps })
+    }
+
     /// Send a control request on to session `id` on its own port, with its token.
     pub(crate) async fn forward(
         &self,
@@ -635,6 +687,11 @@ fn routes(machine: Arc<Machine>) -> Router {
             get(|State(m): State<Arc<Machine>>| async move { Json(m.hub.cards()) }),
         )
         .route("/events", get(events))
+        .route("/audit", get(read_audit))
+        .route(
+            "/freeze",
+            post(|State(m): State<Arc<Machine>>| async move { Json(m.freeze().await) }),
+        )
         .route("/sessions/new", post(start))
         .route("/sessions/{id}/stop", post(stop))
         .route("/sessions/{id}/{*route}", get(proxy).post(proxy))
@@ -695,10 +752,63 @@ async fn pair_decide(State(machine): State<Arc<Machine>>, body: Bytes) -> Respon
 }
 
 pub(crate) fn router(machine: Arc<Machine>, token: String) -> Router {
-    routes(machine).layer(middleware::from_fn(move |request: Request, next: Next| {
-        let token = token.clone();
-        async move { server::local_only(&token, request, next).await }
-    }))
+    let audit = Arc::clone(&machine.audit);
+    routes(machine)
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            audited(Arc::clone(&audit), request, next)
+        }))
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let token = token.clone();
+            async move { server::local_only(&token, request, next).await }
+        }))
+}
+
+/// Record each remote POST, with the device it came from, once it is answered.
+async fn audited(audit: Arc<Audit>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    if request.method() != Method::POST || !headers.contains_key(server::REMOTE_HEADER) {
+        return next.run(request).await;
+    }
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let (device, id) = (text(server::DEVICE_HEADER), text("x-bhai-request-id"));
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    let entry = audit::Entry {
+        device,
+        path,
+        request: id,
+        status: response.status().as_u16(),
+    };
+    let written = tokio::task::spawn_blocking(move || audit.record(entry)).await;
+    if let Ok(Err(e)) = written {
+        eprintln!("bhai: daemon: could not write the audit log: {e:#}");
+    }
+    response
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    before: Option<u64>,
+    limit: Option<usize>,
+}
+
+/// `GET /audit`: the remote requests recorded, newest first, a page at a time.
+async fn read_audit(
+    State(machine): State<Arc<Machine>>,
+    axum::extract::Query(query): axum::extract::Query<AuditQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(audit::PAGE).clamp(1, audit::PAGE_MAX);
+    let audit = Arc::clone(&machine.audit);
+    let page = tokio::task::spawn_blocking(move || audit.read(query.before, limit)).await;
+    reply(page.map_or_else(
+        |_| failure(StatusCode::INTERNAL_SERVER_ERROR, "reading failed"),
+        |page| (StatusCode::OK, page),
+    ))
 }
 
 /// The request id a caller sent, or one minted for a caller that sent none.

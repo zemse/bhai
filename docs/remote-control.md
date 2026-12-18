@@ -279,6 +279,8 @@ the routes are the daemon's, which are the relay's `/api` routes without the pre
 | `GET /sessions` | as `GET /api/sessions`, the daemon's list only: `{"sessions": [{"id", "title", "project", "working", "attached"}]}` |
 | `GET /cards` | every live session's card in one list: `{"run", "cursor", "cards": [...]}`, see [following the list](#following-the-list) |
 | `GET /events?since=<cursor>&run=<run>&wait=<seconds>` | the changes to that list after `cursor`, as a long-poll |
+| `POST /freeze` | stop every live session acting on its own, see [freeze and the audit log](#freeze-and-the-audit-log) |
+| `GET /audit?before=<n>&limit=<k>` | the remote changes made on the machine, newest first |
 | `POST /sessions/new` | as `POST /api/sessions`: body `{"folder", "prompt"?, "model"?, "effort"?, "mode"?, "resume"?}`, answers `{"id", "prompt_error"?}` |
 | `POST /sessions/<id>/stop` | as `POST /api/sessions/<id>/stop`: `{"stopped": true}` |
 | `GET` or `POST /sessions/<id>/<route>[?query]` | as `/api/sessions/<id>/<route>`: the same session routes (`state`, `snapshot`, `card`, `events/poll`, `transcript/index`, `transcript/item`, `prompt`, `approve`, `upload` and the rest) |
@@ -320,6 +322,12 @@ the daemon watches every live session's `card` itself and keeps them in one list
 | 200 | `{"run", "cursor", "events": [{"seq", "type": "card", "card": {...}} or {"seq", "type": "removed", "id"}]}`, oldest first; a `card` event carries the whole card |
 | 200 | `{"run", "cursor": <since>, "events": []}`: nothing changed within `wait` (at most 25, default 0) |
 | 409 | `{"error", "code": "resync", "run", "seq"}`: `run` is another run of the daemon (it restarted) or `since` is older than the 1000 changes it keeps. refetch `/cards` |
+
+### freeze and the audit log
+
+`POST /freeze` (any body) does, for each live session: mode `ask`, its goal paused if one is active, its queue cleared, a pending approval rejected, its turn interrupted if one runs, in that order, so nothing it holds starts another turn once the interrupted one ends. it answers `{"frozen": [{"id", "steps": {"mode": 200, "goal": 200, "queue/clear": 200, "reject": 200, "interrupt": 200}}]}`, each step that applied with the status the session gave it.
+
+the daemon records every remote POST, after it is answered, as a line of `~/.bhai/audit.jsonl` (mode 600; past 1 MiB it moves to `audit.jsonl.1`, replacing the one before): `{"n", "at", "device", "name", "method": "POST", "path", "request", "status"}`. `n` counts up across runs, `at` is unix seconds, `device` and `name` are the paired device's id and name (null on the legacy path), `request` is the request id. bodies are not kept. reads are not recorded. `GET /audit?before=<n>&limit=<k>` answers `{"entries": [...], "next"}`, newest first, the entries numbered below `before` (all when it is left out), `limit` 50 by default and 500 at most; `next` is the `before` for the next page, null at the oldest kept.
 
 ### device state
 

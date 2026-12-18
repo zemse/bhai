@@ -28,6 +28,8 @@ pub const TOKEN_HEADER: &str = "x-bhai-token";
 /// Set by what carries a relay's requests to the session (its own link, the machine
 /// daemon), so the session refuses what a remote controller may not do.
 pub const REMOTE_HEADER: &str = "x-bhai-remote";
+/// The paired device a remote request came from, end to end.
+pub const DEVICE_HEADER: &str = "x-bhai-device";
 
 /// How often a quiet `/events` stream sends a comment, so a client can tell a link that
 /// went dead under an ssh tunnel, which leaves its socket open, from one with nothing to say.

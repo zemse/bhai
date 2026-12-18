@@ -974,11 +974,11 @@ impl Host {
 
 impl Host {
     /// `POST /e2e` from the relay: a hello opens a channel, a frame is opened, answered
-    /// by `answer` and sealed back. A refusal is answered in the clear, as a status and
-    /// `{"error", "code"}`.
+    /// by `answer` with the id of the device that sent it, and sealed back. A refusal is
+    /// answered in the clear, as a status and `{"error", "code"}`.
     pub async fn e2e<F, Fut>(&self, body: &[u8], answer: F) -> (u16, Vec<u8>)
     where
-        F: FnOnce(Request) -> Fut,
+        F: FnOnce(Request, String) -> Fut,
         Fut: std::future::Future<Output = Reply>,
     {
         let refused = |refusal: Refusal| (refusal.status, refusal.body().to_string().into_bytes());
@@ -1006,12 +1006,12 @@ impl Host {
                 else {
                     return refused(Refusal::BAD_REQUEST);
                 };
-                let (keys, plain) = match self.receive(&channel, counter, &sealed) {
+                let (keys, plain, device) = match self.receive(&channel, counter, &sealed) {
                     Ok(opened) => opened,
                     Err(refusal) => return refused(refusal),
                 };
                 let reply = match serde_json::from_slice::<Request>(&plain) {
-                    Ok(request) => answer(request).await,
+                    Ok(request) => answer(request, device).await,
                     Err(_) => Reply {
                         id: String::new(),
                         status: 400,
@@ -1158,13 +1158,14 @@ impl Host {
     }
 
     /// Open frame `counter` of `channel`: the device must still be paired, the counter
-    /// new, and the frame must decrypt. Answers the channel's keys and the plaintext.
+    /// new, and the frame must decrypt. Answers the channel's keys, the plaintext and the
+    /// device's id.
     fn receive(
         &self,
         channel: &[u8],
         counter: u64,
         sealed: &[u8],
-    ) -> Result<(Keys, Vec<u8>), Refusal> {
+    ) -> Result<(Keys, Vec<u8>, String), Refusal> {
         let (device, key) = {
             let mut channels = lock(&self.channels);
             let now = Instant::now();
@@ -1196,7 +1197,7 @@ impl Host {
         .ok_or(Refusal::BAD_FRAME)?;
         entry.window.take(counter);
         entry.used = Instant::now();
-        Ok((entry.keys, plain))
+        Ok((entry.keys, plain, device))
     }
 }
 
@@ -1633,7 +1634,7 @@ mod tests {
 
     const ORIGIN: &str = "https://relay.example";
 
-    async fn echo(request: Request) -> Reply {
+    async fn echo(request: Request, _device: String) -> Reply {
         Reply {
             id: request.id.clone(),
             status: 200,

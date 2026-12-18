@@ -16,6 +16,8 @@ mod apns;
 mod app;
 #[path = "../../src/askpass.rs"]
 mod askpass;
+#[path = "../../src/audit.rs"]
+mod audit;
 #[path = "../../src/auth.rs"]
 mod auth;
 #[path = "../../src/backdrop.rs"]

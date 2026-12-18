@@ -1122,3 +1122,121 @@ async fn a_paired_phone_drives_sessions_end_to_end_and_the_relay_reads_none_of_i
     assert!(seen(&carried.lock().unwrap(), "work/proj"));
     drop(scratch);
 }
+
+/// A device the machine lists, made here rather than by `bhai pair`: freezing the
+/// machine puts each session in `ask`, and the audit log names the device behind each
+/// remote change and none of the reads.
+#[tokio::test]
+async fn a_paired_device_freezes_the_machine_and_reads_whom_the_audit_names() {
+    let scratch = Scratch::new();
+    let fake = Arc::new(Fake::default());
+    let backend = serve_fake(Arc::clone(&fake)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(bhai::relay::serve_on(listener, None));
+    let a = Machine::new(&scratch.0.join("a"), &relay);
+    let machine = a.key().signing_key().unwrap();
+    let phone = bhai::e2e::SigningKey::generate().unwrap();
+    let certificate =
+        bhai::e2e::Certificate::issue(&machine, &phone.public(), "Pixel 9", bhai::e2e::now())
+            .unwrap();
+    bhai::e2e::save_devices(
+        &a.home,
+        &[bhai::e2e::Device {
+            id: certificate.device.clone(),
+            name: "Pixel 9".into(),
+            key: certificate.key.clone(),
+            created: certificate.created,
+            revoked: None,
+        }],
+    )
+    .unwrap();
+    let (_daemon, _, _) =
+        until_line(a.command(&backend, &["daemon", "run"]), "bhai: daemon on ").await;
+    let http = reqwest::Client::new();
+    // Until the daemon links, the relay has no machine to hand a hello to.
+    timeout(WAIT, async {
+        loop {
+            if let Ok(token) = bhai::relay::login_device(&http, &relay, &phone, &certificate).await
+            {
+                let ephemeral = bhai::e2e::Ephemeral::generate().unwrap();
+                let (hello, _) = bhai::e2e::PhoneChannel::hello(
+                    &phone,
+                    &certificate,
+                    &relay,
+                    &ephemeral,
+                    bhai::e2e::now(),
+                )
+                .unwrap();
+                let response = http
+                    .post(format!("{relay}/api/e2e"))
+                    .bearer_auth(&token)
+                    .json(&hello)
+                    .send()
+                    .await
+                    .unwrap();
+                if response.status() == StatusCode::OK {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the daemon never linked");
+    let mut device = Device::connect(&http, &relay, &phone, &certificate).await;
+
+    let (status, started) = device
+        .call(
+            "POST",
+            "/sessions/new",
+            json!({"folder": "~/work/proj", "mode": "auto"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{started}");
+    let id = started["id"].as_str().unwrap().to_string();
+    device
+        .until("listed", "/sessions", |l| l.to_string().contains(&id))
+        .await;
+
+    let (status, frozen) = device.call("POST", "/freeze", json!({})).await;
+    assert_eq!(status, 200, "{frozen}");
+    let steps = &frozen["frozen"][0];
+    assert_eq!(steps["id"], id.as_str(), "{frozen}");
+    assert_eq!(
+        (&steps["steps"]["mode"], &steps["steps"]["queue/clear"]),
+        (&json!(200), &json!(200)),
+        "{frozen}"
+    );
+    let (status, state) = device
+        .call("GET", &format!("/sessions/{id}/state"), Value::Null)
+        .await;
+    assert_eq!((status, &state["mode"]), (200, &json!("ask")), "{state}");
+
+    let (status, audit) = device.call("GET", "/audit?limit=10", Value::Null).await;
+    assert_eq!(status, 200, "{audit}");
+    let entries = audit["entries"].as_array().unwrap();
+    let paths: Vec<&str> = entries
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["/freeze", "/sessions/new"], "{audit}");
+    for entry in entries {
+        assert_eq!(entry["device"], certificate.device.as_str(), "{entry}");
+        assert_eq!(entry["name"], "Pixel 9", "{entry}");
+        assert_eq!(entry["status"], 200, "{entry}");
+    }
+    assert!(audit["next"].is_null());
+    use std::os::unix::fs::PermissionsExt as _;
+    let log = a.home.join(".bhai/audit.jsonl");
+    assert_eq!(
+        std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let (status, _) = device
+        .call("POST", &format!("/sessions/{id}/stop"), json!({}))
+        .await;
+    assert_eq!(status, 200);
+    drop(scratch);
+}
