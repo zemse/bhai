@@ -978,6 +978,30 @@ async fn a_paired_phone_drives_sessions_end_to_end_and_the_relay_reads_none_of_i
         (&json!("idle"), &json!(seq)),
         "{card}"
     );
+    // The daemon's merged list carries it with its own fields, and follows changes from
+    // a cursor of its run.
+    let cards = device
+        .until("carded", "/cards", |c| {
+            c["cards"].as_array().is_some_and(|cards| {
+                cards
+                    .iter()
+                    .any(|c| c["id"] == id.as_str() && c["status"] == "idle")
+            })
+        })
+        .await;
+    let listed = &cards["cards"][0];
+    assert_eq!(listed["attached"], false, "{cards}");
+    assert!(listed["activity"].as_u64().is_some(), "{cards}");
+    let run = cards["run"].as_str().unwrap().to_string();
+    let cursor = cards["cursor"].as_u64().unwrap();
+    let (status, other) = device
+        .call(
+            "GET",
+            &format!("/events?since={cursor}&run=other"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!((status, &other["code"]), (409, &json!("resync")), "{other}");
 
     // The remote limits hold end to end as on the plain path.
     for (route, body) in [
@@ -1007,6 +1031,27 @@ async fn a_paired_phone_drives_sessions_end_to_end_and_the_relay_reads_none_of_i
     device
         .until("gone", "/sessions", |l| !l.to_string().contains(&id))
         .await;
+    // Its removal reaches a follower, after whatever else changed since the cursor.
+    let mut since = cursor;
+    loop {
+        let (status, changes) = device
+            .call(
+                "GET",
+                &format!("/events?since={since}&run={run}&wait=20"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, 200, "{changes}");
+        let events = changes["events"].as_array().unwrap();
+        assert!(!events.is_empty(), "no removal within the wait");
+        if events
+            .iter()
+            .any(|e| e["type"] == "removed" && e["id"] == id.as_str())
+        {
+            break;
+        }
+        since = changes["cursor"].as_u64().unwrap();
+    }
 
     // With the legacy path off, a phone holding the machine key is refused on the
     // machine, while the paired device carries on.

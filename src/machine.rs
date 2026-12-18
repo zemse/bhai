@@ -21,6 +21,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::OnceCell;
 
 use crate::config::Config;
+use crate::hub::{self, Hub};
 use crate::server::{self, TOKEN_HEADER};
 use crate::{peers, sessions, shutdown, terminal_host};
 
@@ -171,6 +172,8 @@ pub struct Machine {
     path: Option<String>,
     /// Pairing, and the end-to-end channels phones open through the relay.
     pub(crate) host: Arc<crate::e2e::Host>,
+    /// Every live session's card, kept current by [`hub::supervise`] once `run` starts it.
+    pub(crate) hub: Arc<Hub>,
 }
 
 /// `POST /sessions/new`. No trust, and of the modes only `ask` or `auto`; without one
@@ -223,6 +226,7 @@ impl Machine {
             starts: Mutex::default(),
             path: None,
             host: Arc::new(crate::e2e::Host::new(home.clone())),
+            hub: Arc::default(),
         })
     }
 
@@ -231,6 +235,11 @@ impl Machine {
         let mut machine = Arc::into_inner(Self::new(home)).expect("just made");
         machine.path = path;
         Arc::new(machine)
+    }
+
+    /// The peer registry it finds sessions in.
+    pub(crate) fn active(&self) -> &Path {
+        &self.active
     }
 
     fn config(&self) -> Config {
@@ -536,7 +545,7 @@ impl Machine {
     }
 
     /// Send a control request on to session `id` on its own port, with its token.
-    async fn forward(
+    pub(crate) async fn forward(
         &self,
         id: &str,
         method: Method,
@@ -621,6 +630,11 @@ fn routes(machine: Arc<Machine>) -> Router {
             "/sessions",
             get(|State(m): State<Arc<Machine>>| async move { Json(m.sessions().await) }),
         )
+        .route(
+            "/cards",
+            get(|State(m): State<Arc<Machine>>| async move { Json(m.hub.cards()) }),
+        )
+        .route("/events", get(events))
         .route("/sessions/new", post(start))
         .route("/sessions/{id}/stop", post(stop))
         .route("/sessions/{id}/{*route}", get(proxy).post(proxy))
@@ -766,6 +780,27 @@ async fn proxy(
     response
 }
 
+#[derive(Deserialize)]
+struct EventsQuery {
+    since: u64,
+    run: String,
+    #[serde(default)]
+    wait: u64,
+}
+
+/// `GET /events`: the changes to `/cards` after `since` in `run`, waiting up to `wait`
+/// seconds for the first. A cursor from another run or older than the log is a 409.
+async fn events(
+    State(machine): State<Arc<Machine>>,
+    axum::extract::Query(query): axum::extract::Query<EventsQuery>,
+) -> Response {
+    let wait = Duration::from_secs(query.wait.min(server::POLL_WAIT));
+    match machine.hub.wait(&query.run, query.since, wait).await {
+        Ok(changes) => Json(changes).into_response(),
+        Err(resync) => (StatusCode::CONFLICT, Json(resync.body())).into_response(),
+    }
+}
+
 /// Hold the one-per-user lock, or say which daemon does.
 fn lock(home: &Path) -> Result<std::fs::File> {
     let dir = state_dir(home);
@@ -818,6 +853,10 @@ pub async fn run(port: Option<u16>, relay: Option<String>) -> Result<()> {
         ),
     }
     let machine = Machine::with_path(home.clone(), shell_path);
+    let cards = tokio::spawn(hub::supervise(
+        Arc::clone(&machine.hub),
+        Arc::clone(&machine),
+    ));
     let local = format!("http://{}", listener.local_addr()?);
     let linked = tokio::spawn(link(
         Arc::clone(&machine),
@@ -840,6 +879,7 @@ pub async fn run(port: Option<u16>, relay: Option<String>) -> Result<()> {
         }
     };
     linked.abort();
+    cards.abort();
     let _ = std::fs::remove_file(&path);
     result
 }

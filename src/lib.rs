@@ -66,6 +66,7 @@ mod files;
 mod frontmatter;
 pub mod goal;
 pub mod hooks;
+mod hub;
 pub mod identity;
 mod images;
 mod input;

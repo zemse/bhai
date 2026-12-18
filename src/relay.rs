@@ -2057,9 +2057,16 @@ fn daemon_path(path: &str) -> bool {
         && route
             .strip_prefix('/')
             .is_some_and(|route| !route.split('/').any(|part| matches!(part, "" | "." | "..")))
-        && ["/info", "/sessions", "/folders", "/saved"]
-            .iter()
-            .any(|root| route == *root || route.starts_with(&format!("{root}/")))
+        && [
+            "/info",
+            "/sessions",
+            "/cards",
+            "/events",
+            "/folders",
+            "/saved",
+        ]
+        .iter()
+        .any(|root| route == *root || route.starts_with(&format!("{root}/")))
 }
 
 /// The daemon's answer to one of its own routes, asked by the relay or inside a frame:
@@ -3773,6 +3780,8 @@ mod tests {
             "/sessions/a-1/state?x=1",
             "/folders",
             "/info",
+            "/cards",
+            "/events?since=0&run=r&wait=25",
         ] {
             assert!(daemon_path(good), "{good}");
         }

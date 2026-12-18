@@ -65,6 +65,8 @@ mod frontmatter;
 mod goal;
 #[path = "../../src/hooks.rs"]
 mod hooks;
+#[path = "../../src/hub.rs"]
+mod hub;
 #[path = "../../src/identity.rs"]
 mod identity;
 #[path = "../../src/images.rs"]

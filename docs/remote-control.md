@@ -260,6 +260,8 @@ the routes are the daemon's, which are the relay's `/api` routes without the pre
 |---|---|
 | `GET /info` | the machine's `{"hostname", "name", "version"}` |
 | `GET /sessions` | as `GET /api/sessions`, the daemon's list only: `{"sessions": [{"id", "title", "project", "working", "attached"}]}` |
+| `GET /cards` | every live session's card in one list: `{"run", "cursor", "cards": [...]}`, see [following the list](#following-the-list) |
+| `GET /events?since=<cursor>&run=<run>&wait=<seconds>` | the changes to that list after `cursor`, as a long-poll |
 | `POST /sessions/new` | as `POST /api/sessions`: body `{"folder", "prompt"?, "model"?, "effort"?, "mode"?, "resume"?}`, answers `{"id", "prompt_error"?}` |
 | `POST /sessions/<id>/stop` | as `POST /api/sessions/<id>/stop`: `{"stopped": true}` |
 | `GET` or `POST /sessions/<id>/<route>[?query]` | as `/api/sessions/<id>/<route>`: the same session routes (`state`, `snapshot`, `card`, `events/poll`, `transcript/index`, `transcript/item`, `prompt`, `approve`, `upload` and the rest) |
@@ -291,6 +293,16 @@ for a list, `GET /sessions/<id>/card?since=<seq>&wait=<seconds>` is the session 
 ```
 
 `status` is the first that holds of `approval` (something waits on an answer), `working`, `blocked` (the goal is blocked) and `idle`. `plan` is the session's plan, or else its goal's. `options` are the answers a phone may give, in order: `approve`, `approve_exact` (only when `rule`, the exact rule it would remember, is there) and `reject`. with `since`, the answer waits up to `wait` seconds (at most 25, default 0) while the card's `seq` is still `since`, so a watcher asks again with each answer's `seq`; any other `since` answers at once.
+
+### following the list
+
+the daemon watches every live session's `card` itself and keeps them in one list, so a phone follows all of them with one long-poll instead of one per session. `GET /cards` answers `{"run", "cursor", "cards"}`: each card is a session's `card` with three more fields, `id`, `attached` (a terminal is attached to it) and `activity` (unix seconds when what the card shows last changed; a change of `seq` alone is not one and is not sent). then ask `GET /events?since=<cursor>&run=<run>&wait=<seconds>` with each answer's `cursor`:
+
+| status | body |
+|---|---|
+| 200 | `{"run", "cursor", "events": [{"seq", "type": "card", "card": {...}} or {"seq", "type": "removed", "id"}]}`, oldest first; a `card` event carries the whole card |
+| 200 | `{"run", "cursor": <since>, "events": []}`: nothing changed within `wait` (at most 25, default 0) |
+| 409 | `{"error", "code": "resync", "run", "seq"}`: `run` is another run of the daemon (it restarted) or `since` is older than the 1000 changes it keeps. refetch `/cards` |
 
 ### errors
 
