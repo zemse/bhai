@@ -53,6 +53,10 @@ const AUTH_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const NONCE_TTL: Duration = Duration::from_secs(60);
 /// How often what the machines last said is written under `--data`.
 const SEEN_EVERY: Duration = Duration::from_secs(60);
+/// What the page at `/` may load: its own script, style and images, a QR photo it
+/// decodes itself, and requests to this origin. Nothing inline, so text that reached
+/// the page as markup would not run.
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const DEAD: Duration = Duration::from_secs(20);
 
@@ -710,20 +714,20 @@ fn router(hub: Arc<Hub>) -> Router {
             }),
         )
         .route(
-            "/static/qrcode-generator.js",
+            "/static/remote.js",
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../assets/vendor/qrcode-generator.js"),
+                    include_str!("../assets/remote.js"),
                 )
             }),
         )
         .route(
-            "/static/qrcode-generator.LICENSE",
+            "/static/remote.css",
             get(|| async {
                 (
-                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                    include_str!("../assets/vendor/qrcode-generator.LICENSE"),
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../assets/remote.css"),
                 )
             }),
         )
@@ -810,7 +814,7 @@ async fn security(mut request: axum::extract::Request, next: axum::middleware::N
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     headers.insert("x-content-type-options", "nosniff".parse().unwrap());
     headers.insert("referrer-policy", "no-referrer".parse().unwrap());
-    headers.insert("content-security-policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
+    headers.insert(header::CONTENT_SECURITY_POLICY, CSP.parse().unwrap());
     response
 }
 
@@ -5578,5 +5582,56 @@ mod tests {
         let token = paired_as(&client, &memory, &b, &phone).await;
         assert!(machines(&memory, &token).await.is_empty());
         drop(socket_a);
+    }
+
+    #[tokio::test]
+    async fn the_page_is_served_in_files_under_a_policy_with_nothing_inline() {
+        let (base, _) = relay_over(Hub::default()).await;
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        for (path, kind, has) in [
+            ("/", "text/html", "/static/remote.js"),
+            ("/static/remote.js", "text/javascript", "indexedDB"),
+            ("/static/remote.css", "text/css", "color-scheme"),
+            ("/static/jsQR.js", "text/javascript", "jsQR"),
+        ] {
+            let response = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            let headers = response.headers().clone();
+            assert!(
+                headers[header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with(kind),
+                "{path}"
+            );
+            assert_eq!(headers[header::CONTENT_SECURITY_POLICY], CSP, "{path}");
+            assert_eq!(headers["x-content-type-options"], "nosniff", "{path}");
+            assert!(response.text().await.unwrap().contains(has), "{path}");
+        }
+        // Nothing may run or be styled from the markup, load from elsewhere, or post a
+        // form, which would put a pasted key in a URL.
+        assert!(!CSP.contains("unsafe") && !CSP.contains("data:") && !CSP.contains('*'));
+        for directive in [
+            "default-src 'none'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "form-action 'none'",
+        ] {
+            assert!(CSP.split("; ").any(|part| part == directive), "{directive}");
+        }
+        let page = include_str!("../assets/remote.html");
+        assert!(
+            !page.contains("<style") && !page.contains(" style=") && !page.contains("<script>")
+        );
+        // The page keeps its key where it cannot be read back, and no longer hands it on.
+        let script = include_str!("../assets/remote.js");
+        assert!(!script.contains("localStorage.setItem") && !script.contains("qrcode("));
+        for gone in [
+            "/static/qrcode-generator.js",
+            "/static/qrcode-generator.LICENSE",
+        ] {
+            let response = client.get(format!("{base}{gone}")).send().await.unwrap();
+            assert_eq!(response.status(), 404, "{gone}");
+        }
     }
 }

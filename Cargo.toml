@@ -11,7 +11,7 @@ repository = "https://github.com/zemse/bhai"
 homepage = "https://github.com/zemse/bhai"
 keywords = ["agent", "harness", "llm", "cli", "ai"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["src/**/*.rs", "assets/remote.html", "assets/vendor/jsQR.js", "assets/vendor/jsQR.LICENSE", "assets/vendor/jsQR.VERSION", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/**/*.rs", "assets/remote.html", "assets/remote.js", "assets/remote.css", "assets/vendor/jsQR.js", "assets/vendor/jsQR.LICENSE", "assets/vendor/jsQR.VERSION", "Cargo.toml", "README.md", "LICENSE"]
 
 [dependencies]
 anyhow = "1.0.104"

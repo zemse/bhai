@@ -1,11 +1,22 @@
 // Run with node --test tests/remote_ui.mjs (Node 22+ and Chrome).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
+
+// The page as the relay serves it: the same files at the same paths, under the policy
+// `security()` in src/relay.rs sends, so what the policy would block fails here too.
+const file = path => readFileSync(new URL('../' + path, import.meta.url));
+const policy = /const CSP: &str = "([^"]+)";/.exec(file('src/relay.rs').toString())[1];
+const served = {
+  '/': ['assets/remote.html', 'text/html; charset=utf-8'],
+  '/static/remote.js': ['assets/remote.js', 'text/javascript; charset=utf-8'],
+  '/static/remote.css': ['assets/remote.css', 'text/css; charset=utf-8'],
+  '/static/jsQR.js': ['assets/vendor/jsQR.js', 'text/javascript; charset=utf-8'],
+};
 
 const chrome = process.env.CHROME_BIN || [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -16,6 +27,13 @@ test('remote conversation is rich, safe and visible on phone screens', { skip: !
   const profile = mkdtempSync(join(tmpdir(), 'bhai-remote-ui-'));
   const child = spawn(chrome, ['--headless=new', '--remote-debugging-port=0', '--no-first-run',
     '--no-default-browser-check', '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const relay = createServer((request, response) => {
+    const found = served[request.url];
+    response.writeHead(found ? 200 : 404, { 'content-type': found?.[1] ?? 'application/json', 'content-security-policy': policy });
+    response.end(found ? file(found[0]) : '{"error":"not here"}');
+  });
+  await new Promise(resolve => relay.listen(0, '127.0.0.1', resolve));
+  const origin = 'http://127.0.0.1:' + relay.address().port;
   let socket;
   const exited = new Promise(resolve => child.once('close', resolve));
   try {
@@ -53,7 +71,10 @@ test('remote conversation is rich, safe and visible on phone screens', { skip: !
       return result.result.value;
     };
     await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
-    await call('Page.navigate', { url: pathToFileURL(fileURLToPath(new URL('../assets/remote.html', import.meta.url))).href });
+    await call('Page.enable');
+    await call('Page.addScriptToEvaluateOnNewDocument', { source:
+      'window.blocked = []; document.addEventListener("securitypolicyviolation", event => blocked.push(event.effectiveDirective + " " + event.blockedURI));' });
+    await call('Page.navigate', { url: origin + '/' });
     for (let i = 0; i < 100; i++) {
       if (await evaluate('typeof snapshot === "function"')) break;
       await new Promise(resolve => setTimeout(resolve, 50));
@@ -148,9 +169,58 @@ test('remote conversation is rich, safe and visible on phone screens', { skip: !
     assert.ok(await evaluate('$("transcript").scrollTop > 0'));
     await evaluate('entries($("transcript"), [])');
     assert.match(await evaluate('$("transcript").textContent'), /Start a conversation/);
+
+    // The page loaded and ran with nothing the policy had to block, and nothing in the
+    // page is inline: no script, style or handler in the markup.
+    assert.deepEqual(await evaluate('blocked'), []);
+    assert.doesNotMatch(policy, /unsafe/);
+    assert.doesNotMatch(file('assets/remote.html').toString(), /<script(?![^>]* src=)|<style|\sstyle=|\son[a-z]+=/);
+    assert.equal(await evaluate('typeof jsQR'), 'function');
+
+    // A pairing an older page left in localStorage, the key's bytes included, moves to
+    // IndexedDB as a key that signs and cannot be exported, and the bytes are gone.
+    const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    const b64 = bytes => Buffer.from(bytes).toString('base64url');
+    const secret = b64(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
+    const publicKey = b64(await crypto.subtle.exportKey('raw', pair.publicKey));
+    await evaluate(`localStorage.setItem(legacyKey, ${JSON.stringify(JSON.stringify({ v: 1, relay: origin, key: secret }))})`);
+    const kept = await evaluate(`(async () => {
+      const saved = await loadPairing();
+      const record = await stored('readonly', store => store.get('controller'));
+      const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, saved.key, new TextEncoder().encode('hello'));
+      const verifier = await crypto.subtle.importKey('raw', decode(saved.data.public_key), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+      return {
+        data: saved.data, extractable: saved.key.extractable, usages: saved.key.usages,
+        exported: await crypto.subtle.exportKey('pkcs8', saved.key).then(() => true, () => false),
+        jwk: await crypto.subtle.exportKey('jwk', saved.key).then(() => true, () => false),
+        fields: Object.keys(record).sort(), isKey: record.key instanceof CryptoKey,
+        signs: await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, verifier, signature, new TextEncoder().encode('hello')),
+        legacy: localStorage.getItem(legacyKey), everything: JSON.stringify({ ...localStorage }) + JSON.stringify(record),
+      };
+    })()`);
+    assert.deepEqual(kept.data, { v: 2, relay: origin, public_key: publicKey });
+    assert.deepEqual([kept.extractable, kept.exported, kept.jwk], [false, false, false]);
+    assert.deepEqual([kept.usages, kept.fields, kept.isKey, kept.signs], [['sign'], ['key', 'public_key', 'relay', 'v'], true, true]);
+    assert.equal(kept.legacy, null);
+    assert.ok(!kept.everything.includes(secret));
+    // A pairing typed or scanned in is kept the same way, and forgetting removes it.
+    assert.equal(await evaluate('document.getElementById("export")'), null);
+    await evaluate(`(async () => { await forgetPairing(); await savePairing(await prepare(${JSON.stringify(JSON.stringify({ v: 1, relay: origin, key: secret }))})); })()`);
+    assert.equal(await evaluate('loadPairing().then(saved => saved.key.extractable)'), false);
+    assert.equal(await evaluate(`savePairing({ data: {}, key: { extractable: true } }).then(() => 'saved', () => 'refused')`), 'refused');
+    await evaluate('forgetPairing()');
+    assert.equal(await evaluate('loadPairing()'), null);
+    assert.equal(await evaluate('prepare(' + JSON.stringify(JSON.stringify({ v: 1, relay: 'https://elsewhere.example', key: secret })) + ').then(() => "taken", () => "refused")'), 'refused');
     assert.deepEqual(errors, []);
+
+    // Script that reaches the page as markup does not run.
+    await evaluate(`(() => { const script = document.createElement('script'); script.textContent = 'window.ranInline = 1'; document.head.append(script);
+      document.body.insertAdjacentHTML('beforeend', '<img src="/missing" onerror="window.ranHandler = 1"><p id="styled" style="color: red"></p>'); })()`);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.deepEqual(await evaluate('[window.ranInline ?? null, window.ranHandler ?? null, $("styled").style.color]'), [null, null, '']);
+    assert.ok((await evaluate('blocked')).some(what => what.startsWith('script-src')));
   } finally {
-    socket?.close(); child.kill('SIGTERM'); await exited;
+    socket?.close(); child.kill('SIGTERM'); await exited; relay.close();
     rmSync(profile, { recursive: true, force: true });
   }
 });

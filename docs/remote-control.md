@@ -62,6 +62,8 @@ legacy_controller = false
 
 off, the daemon refuses every plain request (403, naming `bhai pair`), a session's own link stays down, and the TUI stops showing the QR with the machine key. the relay still grants such logins; the machine refuses what they ask. the config is read per request, so no restart is needed. these logins may still sign the older challenge without the origin (`bhai-rc-v1`); device logins never can.
 
+the relay's own page at `/` is this path's client, for anyone without a phone app: it speaks only the per-session legacy protocol and holds the machine key, so it goes when the legacy path does and is kept until then, hardened rather than retired. it keeps the key in IndexedDB as a WebCrypto key that cannot be exported (a key an older page left as bytes in localStorage is moved over and the bytes removed at the next load), it has no way to show or copy the key again, and its script and style are files under a policy with nothing inline: `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`. that stops injected markup from running and anything from reading the key out. it does not change what the relay is on this path: it serves the script, and a script it serves can sign with the key while the page is open.
+
 to cut off every copy of the machine key, stop the machine's remote sessions and its daemon, move `~/.bhai/control-key.pem` aside, start again so a new key is made, and pair again. that also voids every device certificate, since they are signatures by the old key.
 
 ## pushes
