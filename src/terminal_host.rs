@@ -39,6 +39,9 @@ const OUTPUT: u8 = 6;
 const OK: u8 = 7;
 const ERROR: u8 = 8;
 const EXIT: u8 = 9;
+const DETACH: u8 = 10;
+const WATCH: u8 = 11;
+const LIFECYCLE: u8 = 12;
 const BUSY: &[u8] = b"terminal is already attached";
 const MAX_FRAME: usize = 65536;
 type Frame = (u8, Vec<u8>);
@@ -46,6 +49,95 @@ type Frame = (u8, Vec<u8>);
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
     pub attached: bool,
+}
+
+pub(crate) const LIFECYCLE_LOG: &str = "terminal.jsonl";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DetachReason {
+    Minimise,
+    InputClosed,
+    Hangup,
+    Terminated,
+    Interrupted,
+    ConnectionClosed,
+    OutputTimedOut,
+    OutputFailed,
+    PtyWriteFailed,
+    InputOverflow,
+    InvalidSize,
+}
+
+impl DetachReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Minimise => "minimised",
+            Self::InputClosed => "terminal input closed",
+            Self::Hangup => "frontend received SIGHUP",
+            Self::Terminated => "frontend received SIGTERM",
+            Self::Interrupted => "frontend received SIGINT",
+            Self::ConnectionClosed => "frontend connection closed",
+            Self::OutputTimedOut => "frontend stopped reading output (write timed out)",
+            Self::OutputFailed => "writing to frontend failed",
+            Self::PtyWriteFailed => "writing to the session PTY failed",
+            Self::InputOverflow => "frontend input queue overflowed",
+            Self::InvalidSize => "invalid terminal resize",
+        }
+    }
+
+    fn frame(self, kind: u8) -> Frame {
+        (
+            kind,
+            serde_json::to_vec(&self).expect("serializable reason"),
+        )
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LifecycleEvent {
+    at: chrono::DateTime<chrono::Utc>,
+    // No reason means an attachment, not a detachment.
+    reason: Option<DetachReason>,
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    watcher: Option<(u64, mpsc::Sender<Frame>)>,
+    // The first frontend can attach before the worker starts watching.
+    startup: std::collections::VecDeque<Frame>,
+    watched: bool,
+}
+
+impl Lifecycle {
+    fn record(&mut self, reason: Option<DetachReason>) {
+        let event = LifecycleEvent {
+            at: chrono::Utc::now(),
+            reason,
+        };
+        let frame = (
+            LIFECYCLE,
+            serde_json::to_vec(&event).expect("serializable lifecycle event"),
+        );
+        if let Some((_, tx)) = &self.watcher {
+            let _ = tx.try_send(frame);
+        } else if !self.watched {
+            if self.startup.len() == 16 {
+                self.startup.pop_front();
+            }
+            self.startup.push_back(frame);
+        }
+    }
+
+    fn watch(&mut self, id: u64, reply: mpsc::Sender<Frame>, replay: bool) {
+        for frame in self.startup.drain(..) {
+            if replay {
+                let _ = reply.try_send(frame);
+            }
+        }
+        self.watched = true;
+        self.watcher = Some((id, reply));
+    }
 }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -494,18 +586,24 @@ async fn connection(stream: UnixStream, id: u64, requests: mpsc::Sender<Request>
             let _ = requests
                 .send(Request {
                     id,
-                    frame: (0, vec![]),
+                    frame: DetachReason::ConnectionClosed.frame(0),
                     reply,
                 })
                 .await;
         }
     });
+    let mut reason = DetachReason::ConnectionClosed;
     while let Some(frame) = replies.recv().await {
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(2), write_frame(&mut writer, &frame)).await,
-            Ok(Ok(()))
-        ) {
-            break;
+        match tokio::time::timeout(Duration::from_secs(2), write_frame(&mut writer, &frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                reason = DetachReason::OutputFailed;
+                break;
+            }
+            Err(_) => {
+                reason = DetachReason::OutputTimedOut;
+                break;
+            }
         }
         if matches!(frame.0, ERROR | STATUS | MINIMISE | EXIT) {
             break;
@@ -516,7 +614,7 @@ async fn connection(stream: UnixStream, id: u64, requests: mpsc::Sender<Request>
         let _ = closed
             .send(Request {
                 id,
-                frame: (0, vec![]),
+                frame: reason.frame(0),
                 reply,
             })
             .await;
@@ -559,6 +657,7 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
     }
     let (requests, mut incoming) = mpsc::channel::<Request>(32);
     let mut attached: Option<(u64, mpsc::Sender<Frame>)> = None;
+    let mut lifecycle = Lifecycle::default();
     let mut next_id = 0;
     let mut connections = tokio::task::JoinSet::new();
     // Startup errors must reach the first terminal, not disappear before it connects.
@@ -602,6 +701,7 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
         }
     };
     if let Some((_, tx)) = &attached {
+        lifecycle.record(None);
         let _ = tx.try_send((OK, vec![]));
     }
     let mut guard = WorkerGuard(worker.id());
@@ -616,6 +716,7 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
     let mut pty_open = true;
     loop {
         let sender = attached.as_ref().map(|(_, tx)| tx.clone());
+        let mut detached = DetachReason::ConnectionClosed;
         tokio::select! {
             result = worker.wait() => {
                 let status = result?;
@@ -653,7 +754,7 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
                             match tx.try_send((OUTPUT, bytes[..n].to_vec())) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full((_, data))) => pending_output = Some(data),
-                                Err(mpsc::error::TrySendError::Closed(_)) => attached = None,
+                                Err(mpsc::error::TrySendError::Closed(_)) => {}
                             }
                         }
                     }
@@ -664,13 +765,16 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
             permit = reserve(sender.as_ref()), if pending_output.is_some() => {
                 match permit {
                     Ok(permit) => permit.send((OUTPUT, pending_output.take().unwrap_or_default())),
-                    Err(_) => attached = None,
+                    Err(_) => pending_output = None,
                 }
             }
             written = fd_write(&master, &pending_input), if !pending_input.is_empty() => {
                 match written {
                     Ok(n) => { pending_input.drain(..n); }
-                    Err(_) => { attached = None; }
+                    Err(_) => {
+                        detached = DetachReason::PtyWriteFailed;
+                        attached = None;
+                    }
                 }
             }
             Some(request) = incoming.recv() => {
@@ -681,6 +785,7 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
                         if resize(master.get_ref(), &data).is_err() { let _ = reply.try_send((ERROR, b"invalid terminal size".to_vec())); continue; }
                         let _ = reply.try_send((OK, vec![]));
                         attached = Some((id, reply));
+                        lifecycle.record(None);
                         seen = true;
                         if let Some(pid) = worker.id() {
                             // SAFETY: worker is an unreaped child, not a registry PID.
@@ -689,29 +794,49 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
                     }
                     ATTACH => { let _ = reply.try_send((ERROR, BUSY.to_vec())); }
                     STATUS => { let _ = reply.try_send((STATUS, serde_json::to_vec(&Status { attached: attached.is_some() })?)); }
+                    WATCH if !owns => lifecycle.watch(id, reply, data == [1]),
                     MINIMISE => {
+                        detached = DetachReason::Minimise;
                         if let Some((_, tx)) = attached.take() { let _ = tx.try_send((MINIMISE, vec![])); }
                         let _ = reply.try_send((MINIMISE, vec![]));
                     }
                     INPUT if owns => {
                         if pending_input.len() + data.len() <= MAX_FRAME {
                             pending_input.extend_from_slice(&data);
-                        } else { attached = None; }
+                        } else {
+                            detached = DetachReason::InputOverflow;
+                            attached = None;
+                        }
                     }
-                    RESIZE if owns => { if resize(master.get_ref(), &data).is_err() { attached = None; } }
-                    0 if owns => { attached = None; }
+                    RESIZE if owns => {
+                        if resize(master.get_ref(), &data).is_err() {
+                            detached = DetachReason::InvalidSize;
+                            attached = None;
+                        }
+                    }
+                    DETACH | 0 if owns => {
+                        detached = serde_json::from_slice(&data).unwrap_or(DetachReason::ConnectionClosed);
+                        attached = None;
+                    }
+                    0 if lifecycle.watcher.as_ref().is_some_and(|(current, _)| *current == id) => {
+                        lifecycle.watcher = None;
+                    }
                     0 => {}
                     _ => { let _ = reply.try_send((ERROR, b"invalid terminal request".to_vec())); }
                 }
             }
         }
         if attached.is_none() {
+            if sender.is_some() {
+                lifecycle.record(Some(detached));
+            }
             pending_input.clear();
             pending_output = None;
         }
         while connections.try_join_next().is_some() {}
     }
     drop(attached);
+    drop(lifecycle);
     drop(incoming);
     drop(requests);
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
@@ -742,6 +867,81 @@ pub async fn status(path: &Path) -> Result<Status> {
     let (kind, bytes) = read_frame(&mut stream).await?;
     ensure!(kind == STATUS, "terminal host refused status");
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub(crate) fn record_lifecycle(socket: PathBuf, dir: PathBuf, session: &crate::session::Session) {
+    let privacy = session.privacy.clone();
+    let mut events = session.subscribe();
+    tokio::spawn(async move {
+        loop {
+            let epoch = privacy.epoch();
+            let changed = async {
+                while privacy.epoch() == epoch {
+                    if matches!(
+                        events.recv().await,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed)
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            };
+            let recording = async {
+                if !privacy.active() {
+                    let _ = save_lifecycle(&socket, &dir, &privacy, epoch).await;
+                }
+            };
+            tokio::pin!(changed);
+            let changed = tokio::select! {
+                biased;
+                changed = &mut changed => changed,
+                () = recording => changed.await,
+            };
+            if !changed {
+                break;
+            }
+        }
+    });
+}
+
+async fn save_lifecycle(
+    socket: &Path,
+    dir: &Path,
+    privacy: &crate::privacy::Privacy,
+    epoch: u64,
+) -> Result<()> {
+    let mut stream = connect(socket).await?;
+    write_frame(&mut stream, &(WATCH, vec![u8::from(epoch == 0)])).await?;
+    loop {
+        let (kind, data) = read_frame(&mut stream).await?;
+        ensure!(kind == LIFECYCLE, "invalid terminal lifecycle event");
+        let event: LifecycleEvent = serde_json::from_slice(&data)?;
+        privacy.public_at(epoch, || {
+            crate::sessions::private_dir(dir)?;
+            let mut line = serde_json::to_vec(&event)?;
+            line.push(b'\n');
+            crate::sessions::private_append(&dir.join(LIFECYCLE_LOG))?.write_all(&line)?;
+            Ok(())
+        })?;
+    }
+}
+
+pub(crate) fn lifecycle_report(path: &Path) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<LifecycleEvent>(line).ok())
+        .map(|event| {
+            let at = event
+                .at
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            match event.reason {
+                None => format!("- {at}: attached\n"),
+                Some(reason) => format!("- {at}: detached ({})\n", reason.label()),
+            }
+        })
+        .collect()
 }
 
 pub async fn minimise() -> Result<()> {
@@ -920,31 +1120,34 @@ pub async fn attach(path: &Path) -> Result<Ended> {
     }
     let _output = Abort(output);
     let mut exit = None;
-    loop {
+    let reason = loop {
         tokio::select! {
             frame = rx.recv() => match frame.context("lost connection to the terminal host; check `bhai ls`")?
                 .context("lost connection to the terminal host; check `bhai ls`")? {
                 (OUTPUT, bytes) => { io::stdout().write_all(&bytes)?; io::stdout().flush()?; }
-                (MINIMISE, _) => break,
+                (MINIMISE, _) => break None,
                 (EXIT, bytes) => {
                     let (code, message) = bytes.split_at_checked(4).context("invalid worker exit status")?;
                     let code = i32::from_be_bytes(code.try_into()?);
                     exit = Some((code, String::from_utf8_lossy(message).trim_end().to_string()));
-                    break;
+                    break None;
                 }
                 _ => bail!("invalid terminal host response"),
             },
             bytes = input.incoming.recv() => {
-                let Some(bytes) = bytes else { break; };
+                let Some(bytes) = bytes else { break Some(DetachReason::InputClosed); };
                 let bytes = bytes?;
-                if bytes.is_empty() { break; }
+                if bytes.is_empty() { break Some(DetachReason::InputClosed); }
                 write_frame(&mut writer, &(INPUT, bytes)).await?;
             }
             _ = resized.recv() => { write_frame(&mut writer, &(RESIZE, size_bytes()?)).await?; }
-            _ = hangup.recv() => break,
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
+            _ = hangup.recv() => break Some(DetachReason::Hangup),
+            _ = terminate.recv() => break Some(DetachReason::Terminated),
+            _ = interrupt.recv() => break Some(DetachReason::Interrupted),
         }
+    };
+    if let Some(reason) = reason {
+        let _ = write_frame(&mut writer, &reason.frame(DETACH)).await;
     }
     drop(input);
     drop(guard);
@@ -1041,6 +1244,74 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_is_saved_across_minimise_signal_and_disconnect() {
+        let directory = Directory::new();
+        let task = start(&directory, "read line").await;
+        let path = directory.socket();
+        let first = frontend(&path, 80, 24).await;
+        let mut minimise = connect(&path).await.unwrap();
+        write_frame(&mut minimise, &(MINIMISE, vec![]))
+            .await
+            .unwrap();
+        assert_eq!(read_frame(&mut minimise).await.unwrap().0, MINIMISE);
+        drop(first);
+
+        let dir = directory.0.join("debug");
+        let log = dir.join(LIFECYCLE_LOG);
+        let privacy = std::sync::Arc::new(crate::privacy::Privacy::default());
+        let recorder = {
+            let (path, dir, privacy) = (path.clone(), dir.clone(), privacy.clone());
+            tokio::spawn(async move { save_lifecycle(&path, &dir, &privacy, 0).await })
+        };
+        let mut second = frontend(&path, 80, 24).await;
+        write_frame(&mut second, &DetachReason::Hangup.frame(DETACH))
+            .await
+            .unwrap();
+        detached(&path).await;
+        drop(frontend(&path, 80, 24).await);
+        detached(&path).await;
+
+        let report = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let report = lifecycle_report(&log);
+                if report.lines().count() >= 6 {
+                    break report;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            report
+                .lines()
+                .map(|line| line.split_once(": ").unwrap().1)
+                .collect::<Vec<_>>(),
+            [
+                "attached",
+                "detached (minimised)",
+                "attached",
+                "detached (frontend received SIGHUP)",
+                "attached",
+                "detached (frontend connection closed)"
+            ],
+        );
+
+        // An event already in flight may arrive after admission to private mode.
+        privacy.begin();
+        fs::remove_dir_all(&dir).unwrap();
+        let _frontend = frontend(&path, 80, 24).await;
+        let result = tokio::time::timeout(Duration::from_secs(3), recorder)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err());
+        assert!(!dir.exists());
+        task.abort();
+        let _ = task.await;
     }
 
     #[tokio::test]

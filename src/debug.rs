@@ -77,7 +77,15 @@ pub fn export(bundle: &Bundle, dir: &Path) -> Result<PathBuf> {
         checkpoint.as_deref(),
         &crate::sessions::debug_dir(&bundle.cwd, &bundle.session_id).join("authorization.jsonl"),
     );
-    crate::sessions::private_write(&path, &bundle.markdown(&diagnostics))
+    let terminal = if bundle.session_file.is_some() {
+        crate::terminal_host::lifecycle_report(
+            &crate::sessions::debug_dir(&bundle.cwd, &bundle.session_id)
+                .join(crate::terminal_host::LIFECYCLE_LOG),
+        )
+    } else {
+        String::new()
+    };
+    crate::sessions::private_write(&path, &bundle.markdown(&diagnostics, &terminal))
         .with_context(|| format!("could not write {}", path.display()))?;
     Ok(path)
 }
@@ -115,9 +123,12 @@ decisions, {rules} permission rules, context {}",
         )
     }
 
-    fn markdown(&self, diagnostics: &str) -> String {
+    fn markdown(&self, diagnostics: &str, terminal: &str) -> String {
         let mut out = String::new();
         self.session(&mut out);
+        if !terminal.is_empty() {
+            section(&mut out, "terminal lifecycle", terminal.trim());
+        }
         self.totals(&mut out);
         section(&mut out, "permissions", self.permissions.trim());
         self.judge(&mut out);
@@ -543,7 +554,7 @@ mod tests {
             "summary": "target: /home/u/.zshrc",
             "latency_ms": 900,
         })];
-        let out = b.markdown("");
+        let out = b.markdown("", "");
         assert!(!out.contains("/home/u"), "{out}");
         assert!(out.contains("~/repo/.bhai/sessions/abc123.jsonl"), "{out}");
         assert!(out.contains("cat ~/.gnupg/gpg-agent.conf"), "{out}");
@@ -553,7 +564,7 @@ mod tests {
     /// A session that catted something enormous still produces a file that opens.
     #[test]
     fn a_huge_entry_is_cut_and_says_by_how_much() {
-        let out = bundle(vec![Entry::Output("x".repeat(ENTRY_CLIP + 500))]).markdown("");
+        let out = bundle(vec![Entry::Output("x".repeat(ENTRY_CLIP + 500))]).markdown("", "");
         assert!(out.contains("[500 more characters]"), "cut");
         assert!(out.len() < ENTRY_CLIP + 6_000, "{} bytes", out.len());
     }
@@ -562,7 +573,7 @@ mod tests {
     /// "nothing happened" from "this export does not carry it".
     #[test]
     fn an_empty_session_still_names_every_section() {
-        let out = bundle(Vec::new()).markdown("");
+        let out = bundle(Vec::new()).markdown("", "");
         for heading in [
             "## session",
             "## totals",
@@ -608,7 +619,7 @@ mod tests {
         )
         .unwrap();
         let diagnostics = authorization_diagnostics(Some(&checkpoint), &log);
-        let out = bundle(Vec::new()).markdown(&diagnostics);
+        let out = bundle(Vec::new()).markdown(&diagnostics, "");
         for text in [
             "judge-authorization-extract",
             "judge-authorization-merge",
@@ -644,6 +655,34 @@ mod tests {
         assert!(out.contains("\"pending\""));
         assert!(out.contains("commit them"));
         assert!(out.contains("Authorization stage log:"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_includes_saved_terminal_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("bhai-debug-{}", uuid::Uuid::new_v4()));
+        let mut b = bundle(Vec::new());
+        b.cwd = dir.clone();
+        b.session_file = Some(crate::sessions::path(
+            &dir.join(crate::sessions::DIR),
+            &b.session_id,
+        ));
+        let diagnostics = crate::sessions::debug_dir(&dir, &b.session_id);
+        crate::sessions::private_dir(&diagnostics).unwrap();
+        std::fs::write(
+            diagnostics.join(crate::terminal_host::LIFECYCLE_LOG),
+            concat!(
+                "{\"at\":\"2026-12-19T15:30:00Z\",\"reason\":null}\n",
+                "{\"at\":\"2026-12-19T15:31:00Z\",\"reason\":\"output_timed_out\"}\n",
+            ),
+        )
+        .unwrap();
+        let out = std::fs::read_to_string(export(&b, &dir).unwrap()).unwrap();
+        assert!(out.contains("## terminal lifecycle"));
+        assert!(out.contains("2026-12-19T15:30:00.000Z: attached"));
+        assert!(out.contains(
+            "2026-12-19T15:31:00.000Z: detached (frontend stopped reading output (write timed out))"
+        ));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -704,7 +743,7 @@ mod tests {
             "reason": "reads the repo",
             "summary": "target: git status",
         })];
-        let out = b.markdown("");
+        let out = b.markdown("", "");
         let children = &out[out.find("## children").unwrap()..];
         assert!(children.contains("### child 74b01e (general): build the circuits"));
         assert!(children.contains("create the branch"), "{children}");

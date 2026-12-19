@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-19
+
+- Native sessions record when terminals attach and detach, with the reason the host observed. `/export-debug` shows the timeline under “terminal lifecycle”. The log contains no terminal input or output and is not saved in private mode.
+
 ## 2026-12-18
 
 - The relay's browser page is kept as the legacy path's client and hardened. It keeps the pairing in IndexedDB (`bhai-remote`) with the machine key as a non-extractable WebCrypto key instead of its PKCS8 bytes in localStorage, and moves a key an older page saved there on the next load. Export key (the QR and the copyable pairing data) is gone, and with it the bundled qrcode-generator and its two `/static` routes. The script and style moved out of `assets/remote.html` into `assets/remote.js` and `assets/remote.css` (`/static/remote.js`, `/static/remote.css`), and the policy is `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`, with no `unsafe-inline`. `tests/remote_ui.mjs` now loads the page over HTTP under that policy and checks that nothing is blocked, that injected inline script, handlers and styles do not run, and that the saved key signs and cannot be exported. The crate's `include` lists the two new files; it did not list qrcode-generator, so a packaged build could not compile.

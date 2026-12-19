@@ -708,6 +708,13 @@ allow it.",
         }
         return Ok(());
     }
+    if let Some(socket) = &native_socket {
+        crate::terminal_host::record_lifecycle(
+            socket.clone(),
+            crate::sessions::debug_dir(&cwd, &session_id),
+            &session,
+        );
+    }
     // Only a run that stays up receives messages from other local sessions.
     let _peer = if !private {
         if let Some(dir) = crate::peers::directory() {
