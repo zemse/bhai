@@ -10,7 +10,7 @@
 mod temp_root;
 
 use std::fs::File;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -97,7 +97,7 @@ impl Drop for Scratch {
 struct OnPty {
     child: Child,
     output: Arc<Mutex<Vec<u8>>>,
-    _master: OwnedFd,
+    master: OwnedFd,
 }
 
 impl OnPty {
@@ -152,8 +152,30 @@ impl OnPty {
         Self {
             child,
             output,
-            _master: master,
+            master,
         }
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        File::from(self.master.try_clone().unwrap())
+            .write_all(bytes)
+            .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn cpu_time(&self) -> Duration {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+        // SAFETY: RUSAGE_INFO_V0 writes this struct on success; the child is unreaped.
+        let usage = unsafe {
+            let result = libc::proc_pid_rusage(
+                self.child.id() as i32,
+                libc::RUSAGE_INFO_V0,
+                usage.as_mut_ptr().cast(),
+            );
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            usage.assume_init()
+        };
+        Duration::from_nanos(usage.ri_user_time + usage.ri_system_time)
     }
 
     fn text(&self) -> String {
@@ -215,15 +237,30 @@ fn failed_attaches_leave_the_session_running_minimised() {
     // on after that query would have timed out.
     let quiet = OnPty::spawn(scratch.command(&["attach", id]), 100, 30);
     quiet.wait_for("for commands", Duration::from_secs(15));
+    #[cfg(target_os = "macos")]
+    let start_cpu = quiet.cpu_time();
     std::thread::sleep(Duration::from_secs(4));
+    #[cfg(target_os = "macos")]
+    let idle_cpu = quiet.cpu_time() - start_cpu;
     assert!(
         !quiet.text().contains("Error"),
         "the attach failed: {}",
         quiet.text()
     );
+    #[cfg(target_os = "macos")]
+    eprintln!("idle attach used {idle_cpu:?} CPU in 4 seconds");
+    quiet.send(b"n"); // Leave the test project untrusted and dismiss the startup prompt.
+    quiet.wait_for("F3 minimise", Duration::from_secs(5));
+    quiet.send(b"pty-keyboard-check");
+    quiet.wait_for("pty-keyboard-check", Duration::from_secs(5));
     quiet.signal(libc::SIGHUP);
-    quiet.exit(Duration::from_secs(10));
+    assert!(
+        quiet.exit(Duration::from_secs(10)).is_some(),
+        "SIGHUP did not detach"
+    );
     assert_eq!(&scratch.minimised(), &ids, "after a hung-up attach");
+    #[cfg(target_os = "macos")]
+    assert!(idle_cpu < Duration::from_millis(100), "idle attach spun");
 
     // A terminal with no size is refused, and the refusal ends nothing.
     let sizeless = OnPty::spawn(scratch.command(&["attach", id]), 0, 0);

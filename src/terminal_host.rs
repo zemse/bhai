@@ -968,33 +968,42 @@ struct TerminalInput {
 
 impl TerminalInput {
     fn new() -> io::Result<Self> {
-        let tty = OpenOptions::new()
+        let mut tty = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open("/dev/tty")?;
         let (wake, stop) = std::os::unix::net::UnixStream::pair()?;
         wake.set_nonblocking(true)?;
+        let tty_fd = tty.as_raw_fd();
+        let stop_fd = stop.as_raw_fd();
+        let max_fd = tty_fd.max(stop_fd);
+        if max_fd as usize >= libc::FD_SETSIZE {
+            return Err(io::Error::other("terminal descriptor out of select range"));
+        }
         let (send, incoming) = mpsc::channel(32);
-        // Darwin cannot register /dev/tty with kqueue. Poll has an explicit wake fd.
+        // Darwin's /dev/tty reports POLLNVAL to poll but supports select.
         let thread = std::thread::Builder::new()
             .name("terminal-input".into())
             .spawn(move || {
-                let mut fds = [
-                    libc::pollfd {
-                        fd: tty.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: stop.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
+                let stop_fd = stop.as_raw_fd();
                 let mut bytes = [0u8; 8192];
                 loop {
-                    // SAFETY: poll reads and writes exactly these two live descriptors.
-                    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
+                    let mut readable = std::mem::MaybeUninit::<libc::fd_set>::uninit();
+                    // SAFETY: FD_ZERO initializes the set. Both descriptors are live and
+                    // in range. With no timeout this waits for input or the detach socket.
+                    let (ready, readable) = unsafe {
+                        libc::FD_ZERO(readable.as_mut_ptr());
+                        libc::FD_SET(tty_fd, readable.as_mut_ptr());
+                        libc::FD_SET(stop_fd, readable.as_mut_ptr());
+                        let ready = libc::select(
+                            max_fd + 1,
+                            readable.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        );
+                        (ready, readable.assume_init())
+                    };
                     if ready < 0 {
                         let error = io::Error::last_os_error();
                         if error.kind() == io::ErrorKind::Interrupted {
@@ -1003,27 +1012,26 @@ impl TerminalInput {
                         let _ = send.try_send(Err(error));
                         break;
                     }
-                    if fds[1].revents != 0 {
+                    // SAFETY: stop_fd is in range and select returned a valid set.
+                    if unsafe { libc::FD_ISSET(stop_fd, &readable) } {
                         break;
                     }
-                    if fds[0].revents == 0 {
-                        continue;
-                    }
-                    // SAFETY: tty is nonblocking and bytes is writable for its full length.
-                    let n = unsafe {
-                        libc::read(tty.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len())
-                    };
-                    if n < 0 {
-                        let error = io::Error::last_os_error();
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) {
+                    // With no timeout, tty is the only other possible readable fd.
+                    let n = match tty.read(&mut bytes) {
+                        Ok(n) => n,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) =>
+                        {
                             continue;
                         }
-                        let _ = send.try_send(Err(error));
-                        break;
-                    }
+                        Err(error) => {
+                            let _ = send.try_send(Err(error));
+                            break;
+                        }
+                    };
                     if send
                         .blocking_send(Ok(bytes[..n as usize].to_vec()))
                         .is_err()

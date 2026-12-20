@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-20
+
+- Idle native terminals on macOS wait for input instead of spinning at one full core.
+
 ## 2026-12-19
 
 - Native sessions record when terminals attach and detach, with the reason the host observed. `/export-debug` shows the timeline under “terminal lifecycle”. The log contains no terminal input or output and is not saved in private mode.
