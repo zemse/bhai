@@ -382,8 +382,7 @@ pub fn codex_models(body: &Value) -> Vec<Model> {
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
-        // `hide` is the backend's way of keeping a model out of a picker such as this.
-        .filter(|m| m.get("visibility").and_then(Value::as_str) != Some("hide"))
+        // Picker visibility does not determine whether the backend serves a model.
         .filter(|m| m.get("supported_in_api").and_then(Value::as_bool) != Some(false))
         .filter_map(|m| {
             let slug = m.get("slug").and_then(Value::as_str)?;
@@ -846,7 +845,7 @@ mod tests {
                 "visibility": "list",
                 "priority": 1,
             },
-            {"slug": "gpt-reserve", "visibility": "hide", "priority": 3},
+            {"slug": "gpt-5.6-sol", "visibility": "hide", "supported_in_api": true, "priority": 20},
             {"slug": "not-in-api", "visibility": "list", "supported_in_api": false},
         ]})
     }
@@ -913,7 +912,7 @@ mod tests {
     fn codex_models_are_listed_most_capable_first() {
         let models = codex_models(&codex_body());
         let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["gpt-6-astra", "gpt-5.5"], "hidden models stay hidden");
+        assert_eq!(ids, ["gpt-6-astra", "gpt-5.5", "gpt-5.6-sol"]);
         let gpt55 = &models[1];
         assert_eq!(gpt55.label, "GPT-5.5");
         assert_eq!(gpt55.window, Some(272_000));
@@ -1041,7 +1040,7 @@ mod tests {
     #[test]
     fn a_model_that_takes_no_effort_is_picked_in_one_step() {
         let mut picker = picker("gpt-5.5", "high");
-        picker.selected = 2; // ollama:gemma4:e2b
+        picker.selected = 3; // ollama:gemma4:e2b
         assert_eq!(
             picker.on_key(KeyCode::Enter),
             Choice::Picked {

@@ -6,6 +6,7 @@ carries the shape of what is there.
 
 ## 2026-12-22
 
+- Bhai lists API-supported Codex models even when Codex marks them hidden in its picker, including `gpt-5.6-sol`.
 - Bhai draws its startup view before querying the terminal or loading the session. It enables enhanced keyboard input without waiting for a terminal reply.
 
 ## 2026-12-20
