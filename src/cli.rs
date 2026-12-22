@@ -128,10 +128,7 @@ async fn command(
     if !native_child && native_session(&args) {
         use std::io::IsTerminal as _;
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            // Asked while this process holds the real terminal: the session starts on a
-            // pty that nothing may be attached to yet, and reads it from the environment.
-            let light = crate::backdrop::detect();
-            if crate::terminal_host::launch(forwarded, light).await?
+            if crate::terminal_host::launch(forwarded).await?
                 == crate::terminal_host::Ended::Detached
             {
                 println!(
@@ -788,7 +785,7 @@ allow it.",
         return result;
     }
 
-    let (terminal, modes) = match take_terminal(native_socket.is_none()) {
+    let (terminal, modes) = match take_terminal() {
         Ok(terminal) => terminal,
         Err(error) => {
             session.end(session::END_WITHIN).await;
@@ -874,7 +871,7 @@ allow it.",
 /// may have nothing attached to answer, which costs the query's 2s and loses
 /// shift+enter, and each terminal that attaches later is a different one anyway. A
 /// terminal without the protocol ignores the push.
-fn take_terminal(ask: bool) -> Result<(ratatui::DefaultTerminal, Modes)> {
+fn take_terminal() -> Result<(ratatui::DefaultTerminal, Modes)> {
     let terminal = ratatui::try_init()
         .inspect_err(|_| {
             let _ = ratatui::try_restore();
@@ -887,13 +884,12 @@ fn take_terminal(ask: bool) -> Result<(ratatui::DefaultTerminal, Modes)> {
     let mouse = execute!(std::io::stdout(), EnableMouseCapture).is_ok();
     let paste = execute!(std::io::stdout(), EnableBracketedPaste).is_ok();
     let focus = execute!(std::io::stdout(), EnableFocusChange).is_ok();
-    // Disambiguated keys are how a terminal reports shift+enter; not all of them can.
-    let keyboard = (!ask || terminal::supports_keyboard_enhancement().unwrap_or(false))
-        && execute!(
-            std::io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )
-        .is_ok();
+    // Disambiguated keys report shift+enter. Terminals that don't support the mode ignore it.
+    let keyboard = execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok();
     let modes = Modes {
         mouse,
         paste,
@@ -1045,7 +1041,7 @@ async fn attach(
         "attached to {base}. What you type runs there; ctrl+c detaches and leaves the session running, esc interrupts its turn and enter on an empty prompt resumes it. \
 !commands, @ files, pasted images and the commands that act on this machine are off."
     )];
-    let (terminal, modes) = take_terminal(true)?;
+    let (terminal, modes) = take_terminal()?;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         modes.release();

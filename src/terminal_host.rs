@@ -282,8 +282,11 @@ fn create_terminal_directory() -> Result<PathBuf> {
     Ok(directory)
 }
 
-/// `light` is the terminal's background, passed down to the session it starts.
-pub async fn launch(args: Vec<String>, light: Option<bool>) -> Result<Ended> {
+/// Show the startup view before starting the worker that will take over the screen.
+pub async fn launch(args: Vec<String>) -> Result<Ended> {
+    let frontend = Frontend::open(true)?;
+    // Only the frontend has the real terminal to ask for its background.
+    let light = crate::backdrop::detect();
     let directory = create_terminal_directory()?;
     let path = directory.join(format!(
         "{}.sock",
@@ -317,7 +320,8 @@ pub async fn launch(args: Vec<String>, light: Option<bool>) -> Result<Ended> {
             tokio::time::timeout(Duration::from_millis(250), status(&path)).await,
             Ok(Ok(_))
         ) {
-            return attach(&path).await;
+            let stream = attach_stream(&path, size_bytes()?).await?;
+            return run_frontend(frontend, stream).await;
         }
         if let Some(status) = supervisor.try_wait()? {
             bail!("terminal host exited: {status}");
@@ -1096,14 +1100,52 @@ async fn attach_stream(path: &Path, size: Vec<u8>) -> Result<UnixStream> {
 
 pub async fn attach(path: &Path) -> Result<Ended> {
     let stream = attach_stream(path, size_bytes()?).await?;
-    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    crossterm::terminal::enable_raw_mode()?;
-    let guard = TerminalGuard;
+    run_frontend(Frontend::open(false)?, stream).await
+}
+
+struct Frontend {
+    hangup: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+    guard: TerminalGuard,
+    starting: bool,
+}
+
+impl Frontend {
+    fn open(starting: bool) -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let hangup = signal(SignalKind::hangup())?;
+        let terminate = signal(SignalKind::terminate())?;
+        let interrupt = signal(SignalKind::interrupt())?;
+        crossterm::terminal::enable_raw_mode()?;
+        let frontend = Self {
+            hangup,
+            terminate,
+            interrupt,
+            guard: TerminalGuard,
+            starting,
+        };
+        let mut out = io::stdout().lock();
+        out.write_all(b"\x1b[?1049h\x1b[2J\x1b[H")?;
+        if starting {
+            out.write_all(b"bhai\r\nStarting session...")?;
+        }
+        out.flush()?;
+        Ok(frontend)
+    }
+}
+
+async fn run_frontend(frontend: Frontend, stream: UnixStream) -> Result<Ended> {
+    let Frontend {
+        mut hangup,
+        mut terminate,
+        mut interrupt,
+        guard,
+        mut starting,
+    } = frontend;
     let mut input = TerminalInput::new()?;
     io::stdout().write_all(
-        b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[=1u",
+        b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[=1u",
     )?;
     io::stdout().flush()?;
     let mut resized =
@@ -1132,7 +1174,14 @@ pub async fn attach(path: &Path) -> Result<Ended> {
         tokio::select! {
             frame = rx.recv() => match frame.context("lost connection to the terminal host; check `bhai ls`")?
                 .context("lost connection to the terminal host; check `bhai ls`")? {
-                (OUTPUT, bytes) => { io::stdout().write_all(&bytes)?; io::stdout().flush()?; }
+                (OUTPUT, bytes) => {
+                    let mut out = io::stdout().lock();
+                    if std::mem::take(&mut starting) {
+                        out.write_all(b"\x1b[2J\x1b[H")?;
+                    }
+                    out.write_all(&bytes)?;
+                    out.flush()?;
+                }
                 (MINIMISE, _) => break None,
                 (EXIT, bytes) => {
                     let (code, message) = bytes.split_at_checked(4).context("invalid worker exit status")?;

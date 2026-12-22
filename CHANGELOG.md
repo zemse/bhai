@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-22
+
+- Bhai draws its startup view before querying the terminal or loading the session. It enables enhanced keyboard input without waiting for a terminal reply.
+
 ## 2026-12-20
 
 - Idle native terminals on macOS wait for input instead of spinning at one full core.

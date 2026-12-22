@@ -215,10 +215,74 @@ impl OnPty {
 }
 
 #[test]
+fn startup_draws_before_terminal_queries_and_backend_preflight() {
+    use std::io::{BufRead as _, BufReader};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    let scratch = Scratch::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (request_seen, request) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    let backend = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("GET /api/tags "), "{line}");
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        }
+        request_seen.send(()).unwrap();
+        proceed.recv_timeout(Duration::from_secs(10)).unwrap();
+        let body = r#"{"models":[{"name":"startup-test:latest"}]}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let mut command = scratch.command(&["--model", "ollama:startup-test"]);
+    command.env("BHAI_OLLAMA_URL", url);
+    let terminal = OnPty::spawn(command, 120, 40);
+    terminal.wait_for("Starting session...", Duration::from_secs(10));
+    request.recv_timeout(Duration::from_secs(10)).unwrap();
+    let boot = terminal.text();
+    assert!(boot.find("Starting session...").unwrap() < boot.find("\x1b]11;?").unwrap());
+    assert!(
+        !boot.contains("for commands"),
+        "ready before preflight: {boot}"
+    );
+    release.send(()).unwrap();
+    terminal.wait_for("for commands", Duration::from_secs(10));
+    assert!(
+        !terminal.text().contains("\x1b[?u"),
+        "queried keyboard support"
+    );
+    terminal.signal(libc::SIGHUP);
+    assert!(terminal.exit(Duration::from_secs(10)).unwrap().success());
+    backend.join().unwrap();
+}
+
+#[test]
+fn direct_tui_does_not_query_keyboard_support() {
+    let scratch = Scratch::new();
+    let mut command = scratch.command(&["__terminal-child"]);
+    command.env_remove("BHAI_TERMINAL_SOCKET");
+    let terminal = OnPty::spawn(command, 120, 40);
+    terminal.wait_for("for commands", Duration::from_secs(10));
+    let output = terminal.text();
+    assert!(output.contains("\x1b[>1u"), "no keyboard push");
+    assert!(!output.contains("\x1b[?u"), "queried keyboard support");
+    terminal.signal(libc::SIGTERM);
+    assert!(terminal.exit(Duration::from_secs(10)).is_some());
+}
+
+#[test]
 fn failed_attaches_leave_the_session_running_minimised() {
     let scratch = Scratch::new();
-    // The first terminal answers no query either: the background and keyboard probes
-    // must time out rather than hold the start.
+    // The first terminal never answers the background query either.
     let first = OnPty::spawn(scratch.command(&[]), 120, 40);
     first.wait_for("for commands", Duration::from_secs(30));
     // Disambiguated keys (shift+enter) are pushed without asking a terminal that may
