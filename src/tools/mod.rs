@@ -313,6 +313,8 @@ pub struct Conversation<'a> {
     pub tools: &'a [Value],
     /// The response the call came in, every item of it.
     pub response: &'a [Value],
+    /// Results from earlier batches of the same response, not yet in history.
+    pub prior_results: &'a [Value],
     /// The call's own id.
     pub call_id: &'a str,
 }

@@ -249,8 +249,8 @@ fn skill_section(skills: &[Skill]) -> String {
     let mut text = String::new();
     if !skills.is_empty() {
         text.push_str(
-            "\n\n# Skills\n\nSkills are task-specific instructions. Before using one, call the \
-`register_skills` tool with its name to load its full instructions.\n",
+            "\n\n# Skills\n\nSkills are task-specific instructions. Reuse instructions already \
+in context. Otherwise call `register_skills` with the skill name before using it.\n",
         );
         for skill in skills {
             let _ = write!(text, "\n{}", skill.entry());
@@ -505,7 +505,7 @@ mod tests {
         let prompt = system_prompt(&files, vec![skill]);
         assert!(prompt.text.starts_with(&without.text));
         assert!(prompt.text.ends_with(
-            "`register_skills` tool with its name to load its full instructions.\n\n- pdf: Read PDFs."
+            "Otherwise call `register_skills` with the skill name before using it.\n\n- pdf: Read PDFs."
         ));
         assert_eq!(without.text.len() + prompt.skills_bytes, prompt.text.len());
         assert_eq!(prompt.skills.len(), 1);

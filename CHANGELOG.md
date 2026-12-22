@@ -6,6 +6,7 @@ carries the shape of what is there.
 
 ## 2026-12-23
 
+- Repeated skill loads reuse unchanged instructions already in context instead of adding another full copy.
 - `/exit` no longer waits for a busy worktree registry. It leaves cleanup for later and tells you why.
 
 ## 2026-12-22

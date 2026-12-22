@@ -2,10 +2,12 @@
 
 use serde_json::{Value, json};
 
-use super::{BoxFuture, Tool, string_arg};
+use super::{BoxFuture, Conversation, Live, Tool, string_arg};
 use crate::skills;
 
 pub const NAME: &str = "register_skills";
+const LOAD_HEADER_END: &str =
+    ". Paths in it are relative to that directory; open referenced files with `read`.\n\n";
 
 pub struct Skill {
     pub skills: Vec<skills::Skill>,
@@ -95,6 +97,50 @@ impl Tool for Skill {
             }
         })
     }
+
+    fn execute_live<'a>(
+        &'a self,
+        args: &'a Value,
+        live: Live<'a>,
+    ) -> BoxFuture<'a, (String, bool)> {
+        Box::pin(async move {
+            let (output, ok) = self.execute(args).await;
+            let output = if ok {
+                live.conversation
+                    .and_then(|conversation| reuse(&output, conversation))
+                    .unwrap_or(output)
+            } else {
+                output
+            };
+            (output, ok)
+        })
+    }
+}
+
+/// Only reuse the latest full result for this skill, not an old revision or a stub.
+fn reuse(output: &str, conversation: Conversation<'_>) -> Option<String> {
+    let (heading, _) = output.split_once(LOAD_HEADER_END)?;
+    let prefix = &output[..heading.len() + LOAD_HEADER_END.len()];
+    let prior = conversation
+        .history
+        .iter()
+        .chain(conversation.prior_results)
+        .rev()
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| Some((item["call_id"].as_str()?, item["output"].as_str()?)))
+        .find(|(id, text)| {
+            text.starts_with(prefix)
+                && conversation
+                    .history
+                    .iter()
+                    .chain(conversation.response)
+                    .any(|item| {
+                        item["type"] == "function_call"
+                            && item["name"] == NAME
+                            && item["call_id"] == *id
+                    })
+        })?;
+    (prior.1 == output).then(|| format!("{heading} is already loaded. Use its instructions above."))
 }
 
 impl Skill {
@@ -170,8 +216,7 @@ fn load(skill: &skills::Skill) -> Result<String, String> {
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let body = skills::parse(&text).map_or(text.as_str(), |(_, body)| body);
     Ok(format!(
-        "Skill `{}` from {}. Paths in it are relative to that directory; open referenced \
-files with `read`.\n\n{}",
+        "Skill `{}` from {}{LOAD_HEADER_END}{}",
         skill.name,
         skill.dir.display(),
         body.trim_end()
@@ -265,6 +310,50 @@ mod tests {
         assert!(out.contains(&dir.display().to_string()), "{out}");
         assert!(out.ends_with("\n\n# PDF\nSee reference.md."), "{out}");
         assert!(!out.contains("description:"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn reuses_only_an_unchanged_skill_still_in_history() {
+        let (tool, dir) = tool();
+        let args = json!({"name": "pdf"});
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let live = |history| Live {
+            progress: &|_| {},
+            cancel: &cancel,
+            conversation: Some(Conversation {
+                history,
+                ..Default::default()
+            }),
+        };
+        let (full, ok) = tool.execute_live(&args, live(&[])).await;
+        assert!(ok && full.contains("See reference.md."), "{full}");
+        let call = |id| json!({"type": "function_call", "name": NAME, "call_id": id});
+        let history = [
+            call("first"),
+            super::super::function_output("first", &full, &[]),
+        ];
+        let (brief, ok) = tool.execute_live(&args, live(&history)).await;
+        assert!(ok && brief.contains("already loaded"), "{brief}");
+        assert!(!brief.contains("See reference.md."), "{brief}");
+
+        let evicted = [
+            call("first"),
+            super::super::function_output("first", "[output removed; use recall]", &[]),
+            call("repeat"),
+            super::super::function_output("repeat", &brief, &[]),
+        ];
+        assert_eq!(
+            tool.execute_live(&args, live(&evicted)).await,
+            (full.clone(), true)
+        );
+
+        std::fs::write(dir.join("SKILL.md"), "# Updated instructions").unwrap();
+        let (updated, ok) = tool.execute_live(&args, live(&history)).await;
+        assert!(
+            ok && updated.ends_with("# Updated instructions"),
+            "{updated}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

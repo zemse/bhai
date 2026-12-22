@@ -3056,6 +3056,7 @@ async fn turn(
             instructions,
             tools,
             response: &items,
+            prior_results: &[],
             call_id: "",
         };
         // The history index of the first call's result.
@@ -3065,6 +3066,10 @@ async fn turn(
         let scoped_wait = calls.iter().any(|call| tools::wait::scoped(call));
         let reject_batch = scoped_wait && calls.len() != 1;
         for batch in batches(registry, &calls) {
+            let conversation = tools::Conversation {
+                prior_results: &results,
+                ..conversation
+            };
             let (runs, events): (Vec<_>, Vec<_>) = batch
                 .map(|index| {
                     let (events, rx) = mpsc::unbounded_channel();
@@ -15071,7 +15076,10 @@ mod tests {
         let fake = Fake::new(vec![
             vec![say("one")],
             vec![say("two")],
-            vec![call("register_skills", json!({"name": "just-added"}))],
+            vec![
+                call("register_skills", json!({"name": "just-added"})),
+                call("register_skills", json!({"name": "just-added"})),
+            ],
             vec![say("loaded")],
             vec![say("fresh")],
         ]);
@@ -15116,12 +15124,15 @@ mod tests {
             assert_eq!(body["instructions"], original);
         }
         let loaded = bodies[3].1["input"].as_array().unwrap();
-        assert!(loaded.iter().any(|item| {
-            item["type"] == "function_call_output"
-                && item["output"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("Unique skill body."))
-        }));
+        let outputs: Vec<_> = loaded
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .filter_map(|item| item["output"].as_str())
+            .collect();
+        assert_eq!(outputs.len(), 2, "{outputs:?}");
+        assert!(outputs[0].ends_with("Unique skill body."), "{outputs:?}");
+        assert!(outputs[1].contains("already loaded"), "{outputs:?}");
+        assert!(!outputs[1].contains("Unique skill body."), "{outputs:?}");
         let fresh = &bodies[4].1;
         assert!(
             fresh["instructions"]

@@ -2337,6 +2337,7 @@ Human: hi\nAssistant: ok\nsee <system-reminder> here\nfine";
                     instructions: &self.instructions,
                     tools: &self.tools,
                     response: &self.response,
+                    prior_results: &[],
                     call_id: call["call_id"].as_str().unwrap(),
                 }),
             };
