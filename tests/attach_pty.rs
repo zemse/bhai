@@ -215,7 +215,7 @@ impl OnPty {
 }
 
 #[test]
-fn startup_draws_before_terminal_queries_and_backend_preflight() {
+fn startup_edits_a_draft_without_waiting_for_terminal_replies_or_backend() {
     use std::io::{BufRead as _, BufReader};
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -243,19 +243,34 @@ fn startup_draws_before_terminal_queries_and_backend_preflight() {
         let body = r#"{"models":[{"name":"startup-test:latest"}]}"#;
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
-    let mut command = scratch.command(&["--model", "ollama:startup-test"]);
+    let mut command = scratch.command(&["--model", "ollama:startup-test", "--mode", "ask"]);
     command.env("BHAI_OLLAMA_URL", url);
+    let start = Instant::now();
     let terminal = OnPty::spawn(command, 120, 40);
-    terminal.wait_for("Starting session...", Duration::from_secs(10));
+    terminal.wait_for("submits", Duration::from_secs(10));
+    eprintln!("editable prompt observed after {:?}", start.elapsed());
     request.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Press Enter before the session is ready, then keep editing the same draft.
+    terminal.send(b"\x1b[200~early-draft\x1b[201~\r!");
+    terminal.wait_for("early-draft", Duration::from_secs(10));
+    terminal.wait_for("!", Duration::from_secs(10));
     let boot = terminal.text();
-    assert!(boot.find("Starting session...").unwrap() < boot.find("\x1b]11;?").unwrap());
     assert!(
         !boot.contains("for commands"),
         "ready before preflight: {boot}"
     );
+    let release_at = Instant::now();
     release.send(()).unwrap();
     terminal.wait_for("for commands", Duration::from_secs(10));
+    eprintln!(
+        "ready prompt observed {:?} after preflight was released",
+        release_at.elapsed()
+    );
+    let output = terminal.text();
+    assert!(
+        output[boot.len()..].contains("early-draft!"),
+        "lost draft at handoff: {output}"
+    );
     assert!(
         !terminal.text().contains("\x1b[?u"),
         "queried keyboard support"

@@ -42,6 +42,9 @@ const EXIT: u8 = 9;
 const DETACH: u8 = 10;
 const WATCH: u8 = 11;
 const LIFECYCLE: u8 = 12;
+const BACKDROP: u8 = 13;
+const GET_BACKDROP: u8 = 14;
+const BACKDROP_WINDOW: Duration = Duration::from_secs(1);
 const BUSY: &[u8] = b"terminal is already attached";
 const MAX_FRAME: usize = 65536;
 type Frame = (u8, Vec<u8>);
@@ -285,8 +288,6 @@ fn create_terminal_directory() -> Result<PathBuf> {
 /// Show the startup view before starting the worker that will take over the screen.
 pub async fn launch(args: Vec<String>) -> Result<Ended> {
     let frontend = Frontend::open(true)?;
-    // Only the frontend has the real terminal to ask for its background.
-    let light = crate::backdrop::detect();
     let directory = create_terminal_directory()?;
     let path = directory.join(format!(
         "{}.sock",
@@ -301,9 +302,6 @@ pub async fn launch(args: Vec<String>) -> Result<Ended> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(light) = light {
-        command.env(crate::backdrop::ENV, crate::backdrop::value(light));
-    }
     // SAFETY: the closure only invokes async-signal-safe process setup functions.
     unsafe {
         command.pre_exec(|| {
@@ -718,6 +716,8 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
     let mut pending_output: Option<Vec<u8>> = None;
     let mut bytes = [0; 8192];
     let mut pty_open = true;
+    let mut backdrop: Option<u8> = None;
+    let mut backdrop_waiter: Option<(u64, mpsc::Sender<Frame>)> = None;
     loop {
         let sender = attached.as_ref().map(|(_, tx)| tx.clone());
         let mut detached = DetachReason::ConnectionClosed;
@@ -799,6 +799,19 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
                     ATTACH => { let _ = reply.try_send((ERROR, BUSY.to_vec())); }
                     STATUS => { let _ = reply.try_send((STATUS, serde_json::to_vec(&Status { attached: attached.is_some() })?)); }
                     WATCH if !owns => lifecycle.watch(id, reply, data == [1]),
+                    BACKDROP if owns && backdrop.is_none() && matches!(data.as_slice(), [0] | [1]) => {
+                        backdrop = data.first().copied();
+                        if let Some((_, waiter)) = backdrop_waiter.take() {
+                            let _ = waiter.try_send((BACKDROP, data));
+                        }
+                    }
+                    GET_BACKDROP if !owns && data.is_empty() => {
+                        if let Some(light) = backdrop {
+                            let _ = reply.try_send((BACKDROP, vec![light]));
+                        } else {
+                            backdrop_waiter = Some((id, reply));
+                        }
+                    }
                     MINIMISE => {
                         detached = DetachReason::Minimise;
                         if let Some((_, tx)) = attached.take() { let _ = tx.try_send((MINIMISE, vec![])); }
@@ -825,6 +838,9 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
                     0 if lifecycle.watcher.as_ref().is_some_and(|(current, _)| *current == id) => {
                         lifecycle.watcher = None;
                     }
+                    0 if backdrop_waiter.as_ref().is_some_and(|(current, _)| *current == id) => {
+                        backdrop_waiter = None;
+                    }
                     0 => {}
                     _ => { let _ = reply.try_send((ERROR, b"invalid terminal request".to_vec())); }
                 }
@@ -841,6 +857,7 @@ async fn host_inner(path: PathBuf, mut command: Command, wait_for_terminal: bool
     }
     drop(attached);
     drop(lifecycle);
+    drop(backdrop_waiter);
     drop(incoming);
     drop(requests);
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
@@ -946,6 +963,26 @@ pub(crate) fn lifecycle_report(path: &Path) -> String {
             }
         })
         .collect()
+}
+
+/// Wait for the initial native frontend's background (`true` for light), or return
+/// `None` if the frontend did not answer. Poll this concurrently with startup and
+/// drawing, never as a prerequisite for either. The host caches an early answer.
+pub async fn initial_backdrop(socket: &Path) -> Option<bool> {
+    tokio::time::timeout(BACKDROP_WINDOW + Duration::from_millis(250), async {
+        let mut stream = connect(socket).await.ok()?;
+        write_frame(&mut stream, &(GET_BACKDROP, vec![]))
+            .await
+            .ok()?;
+        match read_frame(&mut stream).await.ok()? {
+            (BACKDROP, data) if data == [0] => Some(false),
+            (BACKDROP, data) if data == [1] => Some(true),
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub async fn minimise() -> Result<()> {
@@ -1147,7 +1184,16 @@ async fn run_frontend(frontend: Frontend, stream: UnixStream) -> Result<Ended> {
     io::stdout().write_all(
         b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[=1u",
     )?;
+    // The worker is already running. Only this reader sees the real terminal reply.
+    let mut backdrop =
+        (starting && crate::backdrop::light(false).is_none() && crate::backdrop::can_query())
+            .then(crate::backdrop::Filter::default);
+    if backdrop.is_some() {
+        io::stdout().write_all(crate::backdrop::QUERY)?;
+    }
     io::stdout().flush()?;
+    let backdrop_end = tokio::time::Instant::now() + BACKDROP_WINDOW;
+    let mut backdrop_deadline = backdrop_end;
     let mut resized =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let (mut reader, mut writer) = stream.into_split();
@@ -1195,7 +1241,34 @@ async fn run_frontend(frontend: Frontend, stream: UnixStream) -> Result<Ended> {
                 let Some(bytes) = bytes else { break Some(DetachReason::InputClosed); };
                 let bytes = bytes?;
                 if bytes.is_empty() { break Some(DetachReason::InputClosed); }
-                write_frame(&mut writer, &(INPUT, bytes)).await?;
+                let (bytes, light) = match &mut backdrop {
+                    Some(filter) => filter.push(bytes),
+                    None => (bytes, None),
+                };
+                if !bytes.is_empty() {
+                    write_frame(&mut writer, &(INPUT, bytes)).await?;
+                }
+                if let Some(light) = light {
+                    backdrop = None;
+                    write_frame(&mut writer, &(BACKDROP, vec![u8::from(light)])).await?;
+                } else if let Some(filter) = &backdrop {
+                    // Standalone Escape is a key, not a reply unless more bytes follow.
+                    backdrop_deadline = if filter.has_ambiguous_suffix() {
+                        backdrop_end.min(tokio::time::Instant::now() + Duration::from_millis(25))
+                    } else {
+                        backdrop_end
+                    };
+                }
+            }
+            _ = tokio::time::sleep_until(backdrop_deadline), if backdrop.is_some() => {
+                let bytes = backdrop.as_mut().map(|filter| filter.flush()).unwrap_or_default();
+                if !bytes.is_empty() {
+                    write_frame(&mut writer, &(INPUT, bytes)).await?;
+                }
+                if tokio::time::Instant::now() >= backdrop_end {
+                    backdrop = None;
+                }
+                backdrop_deadline = backdrop_end;
             }
             _ = resized.recv() => { write_frame(&mut writer, &(RESIZE, size_bytes()?)).await?; }
             _ = hangup.recv() => break Some(DetachReason::Hangup),

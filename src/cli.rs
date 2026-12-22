@@ -10,6 +10,9 @@ use crate::{
 
 #[path = "cli_args.rs"]
 mod arguments;
+#[path = "startup_editor.rs"]
+mod startup_editor;
+use startup_editor::StartupEditor;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -303,6 +306,12 @@ async fn command(
             .error(clap::error::ErrorKind::InvalidValue, error.to_string())
             .exit()
     });
+    let editable_startup = native_socket.is_some() && native_session(&args);
+    let mut startup_editor = if editable_startup && !args.pick {
+        Some(StartupEditor::start(input::Editor::default())?)
+    } else {
+        None
+    };
     let cwd = std::env::current_dir()?;
     let dir = cwd.join(sessions::DIR);
     let resume = match args.pick {
@@ -312,6 +321,9 @@ async fn command(
         },
         false => args.resume.clone(),
     };
+    if editable_startup && args.pick {
+        startup_editor = Some(StartupEditor::start(input::Editor::default())?);
+    }
     let resumed = match &resume {
         Some(id) => Some(sessions::find(&dir, id.as_deref())?),
         None => None,
@@ -339,10 +351,26 @@ async fn command(
     let interactive = !args.headless && args.workflow.is_none() && args.exec.is_none();
     use std::io::IsTerminal as _;
     let can_pick = interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    // Only what the tui draws is coloured, so only it asks the terminal.
-    if interactive && let Some(light) = crate::backdrop::light(!native_child) {
-        syntax::set_light(light);
-    }
+    let backdrop_ready = if interactive {
+        if let Some(light) = crate::backdrop::light(!native_child) {
+            syntax::set_light(light);
+            None
+        } else {
+            native_socket.clone().map(|socket| {
+                let changed = Arc::new(tokio::sync::Notify::new());
+                let ready = Arc::clone(&changed);
+                tokio::spawn(async move {
+                    if let Some(light) = crate::terminal_host::initial_backdrop(&socket).await {
+                        syntax::set_light(light);
+                        ready.notify_one();
+                    }
+                });
+                changed
+            })
+        }
+    } else {
+        None
+    };
     let Setup {
         session: _,
         prompt,
@@ -384,7 +412,7 @@ async fn command(
             .as_deref()
             .or(identity.effort.as_deref())
             .unwrap_or(client.effort());
-        match startup_model(client.ollama_url(), effort, can_pick).await {
+        match startup_model(client.ollama_url(), effort, can_pick, &mut startup_editor).await {
             Ok(Some((model, effort))) => client = client.with_overrides(Some(model), effort),
             other => {
                 shutdown(hub).await;
@@ -426,6 +454,7 @@ async fn command(
     if let Err(e) = client.preflight().await {
         shutdown(hub).await;
         if can_pick && client.provider() == client::Provider::Codex {
+            drop(startup_editor.take());
             models::pick_startup(
                 models::Catalogue {
                     models: Vec::new(),
@@ -785,7 +814,16 @@ allow it.",
         return result;
     }
 
-    let (terminal, modes) = match take_terminal() {
+    let prompts = input::History::load(
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/bhai/history.jsonl")),
+    );
+    let ready_terminal = match startup_editor {
+        Some(editor) => editor.finish(),
+        None => {
+            take_terminal().map(|(terminal, modes)| (terminal, modes, input::Editor::default()))
+        }
+    };
+    let (terminal, modes, draft) = match ready_terminal {
         Ok(terminal) => terminal,
         Err(error) => {
             session.end(session::END_WITHIN).await;
@@ -810,9 +848,6 @@ allow it.",
             eprint!("{hint}");
         }
     }));
-    let prompts = input::History::load(
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/bhai/history.jsonl")),
-    );
     // ctrl+c is a key here, so an interrupt comes from outside and still kills.
     let signals = shutdown::take_ending(false);
     let held = Arc::clone(&session);
@@ -829,6 +864,7 @@ allow it.",
         hub.clone(),
         &history,
         prompts,
+        draft,
         workflows,
         trust_gate,
         ollama_url,
@@ -842,6 +878,7 @@ allow it.",
         None,
         rc_pairing,
         Some(remote_control),
+        backdrop_ready,
         native_socket.is_some(),
     )
     .await;
@@ -1068,6 +1105,7 @@ async fn attach(
         None,
         &[],
         prompts,
+        input::Editor::default(),
         workflow::Found::default(),
         None,
         ollama::DEFAULT_URL.to_string(),
@@ -1079,6 +1117,7 @@ async fn attach(
         None,
         None,
         Some(attached.resync),
+        None,
         None,
         None,
         false,
@@ -1497,6 +1536,7 @@ async fn startup_model(
     ollama_url: &str,
     effort: &str,
     interactive: bool,
+    startup_editor: &mut Option<StartupEditor>,
 ) -> Result<Option<(String, Option<String>)>> {
     let mut found = match models::startup(ollama_url, interactive).await {
         Ok(model) => return Ok(Some((model, None))),
@@ -1518,8 +1558,17 @@ async fn startup_model(
             "To use OpenAI models, run `codex login` in your terminal and restart bhai.".into(),
         );
     }
+    let draft = startup_editor
+        .take()
+        .map(StartupEditor::release)
+        .transpose()?;
     match models::pick_startup(found, effort)? {
-        models::Choice::Picked { model, effort, .. } => Ok(Some((model, Some(effort)))),
+        models::Choice::Picked { model, effort, .. } => {
+            if let Some(draft) = draft {
+                *startup_editor = Some(StartupEditor::start(draft)?);
+            }
+            Ok(Some((model, Some(effort))))
+        }
         _ => Ok(None),
     }
 }
@@ -2313,6 +2362,7 @@ async fn run(
     hub: Option<Arc<mcp::Hub>>,
     history: &[serde_json::Value],
     prompts: input::History,
+    draft: input::Editor,
     workflows: workflow::Found,
     trust_gate: Option<app::TrustGate>,
     ollama_url: String,
@@ -2326,6 +2376,7 @@ async fn run(
     resync: Option<mpsc::UnboundedReceiver<()>>,
     rc_pairing: Option<(String, Vec<String>)>,
     mut remote_control: Option<crate::relay::Controller>,
+    backdrop_ready: Option<Arc<tokio::sync::Notify>>,
     native_terminal: bool,
 ) -> Result<Option<i32>> {
     let (tx_event, mut rx_event) = mpsc::unbounded_channel::<Event>();
@@ -2428,6 +2479,7 @@ async fn run(
     app.mcp = hub;
     app.workflows = workflows;
     app.history = prompts;
+    app.input = draft;
     app.trust_gate = trust_gate;
     app.ollama_url = ollama_url;
     app.session_id = session_id;
@@ -2529,6 +2581,15 @@ async fn run(
                 entered?;
                 cleared?;
                 tab.redraw();
+                dirty = true;
+                continue;
+            }
+            _ = async {
+                match &backdrop_ready {
+                    Some(changed) => changed.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 dirty = true;
                 continue;
             }

@@ -6,6 +6,7 @@ carries the shape of what is there.
 
 ## 2026-12-22
 
+- Bhai lets you edit a draft while a terminal session starts, carries it into the ready prompt, and no longer waits for the terminal's background reply.
 - Bhai lists API-supported Codex models even when Codex marks them hidden in its picker, including `gpt-5.6-sol`.
 - Bhai draws its startup view before querying the terminal or loading the session. It enables enhanced keyboard input without waiting for a terminal reply.
 

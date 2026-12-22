@@ -1,7 +1,5 @@
-//! Whether the terminal's background is light, asked of the terminal with OSC 11.
-//! The query is followed by a primary device attributes request (DA1), which every
-//! terminal answers, so one that ignores OSC 11 ends the wait at once instead of at the
-//! timeout, and no late reply is left to be read as typed input.
+//! Detect a light terminal background with OSC 11. The native frontend filters the
+//! reply out of its input stream; direct terminals can use the synchronous probe.
 #![allow(unsafe_code)]
 
 use std::fs::{File, OpenOptions};
@@ -10,34 +8,33 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::time::{Duration, Instant};
 
-/// Carries the answer from the frontend, which owns the real terminal, to the session it
-/// starts on a pty of its own: `light` or `dark`.
-pub const ENV: &str = "BHAI_BACKGROUND";
+/// Explicit override for the background: `light` or `dark`.
+const ENV: &str = "BHAI_BACKGROUND";
 
 /// Long enough for a terminal over ssh; only one that answers neither query waits it out.
 const TIMEOUT: Duration = Duration::from_millis(250);
 
-const QUERY: &[u8] = b"\x1b]11;?\x1b\\\x1b[c";
+pub(crate) const QUERY: &[u8] = b"\x1b]11;?\x1b\\";
+const REPLY_PREFIX: &[u8] = b"\x1b]11;rgb:";
 
-/// The background as the frontend passed it down, else, when `ask`, as the terminal
-/// answers. `None` when nothing could be learned. A native session's child does not
-/// ask: its pty may have nothing attached, so the query would wait out the timeout and
-/// be left in the output the frontend replays.
+/// The explicit override, or, when `ask`, the direct terminal's answer. A native
+/// worker passes `false` and receives the real terminal's answer from the host.
 pub fn light(ask: bool) -> Option<bool> {
     match std::env::var(ENV).as_deref() {
-        Ok("light") => return Some(true),
-        Ok("dark") => return Some(false),
-        _ => {}
+        Ok("light") => Some(true),
+        Ok("dark") => Some(false),
+        _ => ask.then(detect).flatten(),
     }
-    ask.then(detect).flatten()
 }
 
-/// Ask the terminal, when there is one to ask.
-pub fn detect() -> Option<bool> {
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return None;
-    }
-    if std::env::var("TERM").is_ok_and(|term| term == "dumb") {
+pub(crate) fn can_query() -> bool {
+    std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && !std::env::var("TERM").is_ok_and(|term| term == "dumb")
+}
+
+fn detect() -> Option<bool> {
+    if !can_query() {
         return None;
     }
     let tty = OpenOptions::new()
@@ -50,9 +47,85 @@ pub fn detect() -> Option<bool> {
     parse(&reply).map(is_light)
 }
 
-/// `light` or `dark`, the value of `ENV`.
-pub fn value(light: bool) -> &'static str {
-    if light { "light" } else { "dark" }
+/// Filters a single OSC 11 reply, retaining only an incomplete candidate between reads.
+#[derive(Default)]
+pub(crate) struct Filter {
+    pending: Vec<u8>,
+}
+
+impl Filter {
+    /// Returns the bytes that are not the reply, and the background if found.
+    pub(crate) fn push(&mut self, bytes: Vec<u8>) -> (Vec<u8>, Option<bool>) {
+        let bytes = if self.pending.is_empty() {
+            bytes
+        } else {
+            let mut pending = self.flush();
+            pending.extend(bytes);
+            pending
+        };
+        let mut offset = 0;
+        while let Some(i) = bytes[offset..].iter().position(|&b| b == b'\x1b') {
+            let at = offset + i;
+            match candidate(&bytes[at..]) {
+                Candidate::Reply(len, light) => {
+                    let mut bytes = bytes;
+                    bytes.drain(at..at + len);
+                    return (bytes, Some(light));
+                }
+                Candidate::Incomplete => {
+                    let mut bytes = bytes;
+                    self.pending = bytes.split_off(at);
+                    return (bytes, None);
+                }
+                Candidate::Other => offset = at + 1,
+            }
+        }
+        (bytes, None)
+    }
+
+    /// An Escape key or the start of some other keyboard escape sequence.
+    pub(crate) fn has_ambiguous_suffix(&self) -> bool {
+        !self.pending.is_empty() && !self.pending.starts_with(REPLY_PREFIX)
+    }
+
+    pub(crate) fn flush(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+enum Candidate {
+    Incomplete,
+    Reply(usize, bool),
+    Other,
+}
+
+fn candidate(bytes: &[u8]) -> Candidate {
+    let Some(body) = bytes.strip_prefix(REPLY_PREFIX) else {
+        return if REPLY_PREFIX.starts_with(bytes) {
+            Candidate::Incomplete
+        } else {
+            Candidate::Other
+        };
+    };
+    // Three components of at most four hex digits, and two separators.
+    let color_len = body
+        .iter()
+        .take_while(|b| b.is_ascii_hexdigit() || **b == b'/')
+        .count();
+    if color_len > 14 {
+        return Candidate::Other;
+    }
+    let len = match &body[color_len..] {
+        [] | [b'\x1b'] => return Candidate::Incomplete,
+        [b'\x07', ..] => 1,
+        [b'\x1b', b'\\', ..] => 2,
+        _ => return Candidate::Other,
+    };
+    let len = REPLY_PREFIX.len() + color_len + len;
+    match parse(&bytes[..len]) {
+        Some(rgb) => Candidate::Reply(len, is_light(rgb)),
+        None => Candidate::Other,
+    }
 }
 
 /// Send the queries with the tty raw, so the reply is neither echoed nor held for a
@@ -81,6 +154,8 @@ fn ask(tty: &File) -> Option<Vec<u8>> {
 
 fn exchange(mut tty: &File) -> Option<Vec<u8>> {
     tty.write_all(QUERY).ok()?;
+    // DA1 ends the synchronous probe early if this terminal ignores OSC 11.
+    tty.write_all(b"\x1b[c").ok()?;
     tty.flush().ok()?;
     let deadline = Instant::now() + TIMEOUT;
     let mut reply = Vec::new();
