@@ -2054,6 +2054,7 @@ fn render_children(frame: &mut Frame, area: Rect, app: &mut App, children: &[Chi
     frame.render_widget(block, area);
 
     let width = inner.width as usize;
+    let session = app.session().clone();
     let lines: Vec<Line> = children
         .iter()
         .enumerate()
@@ -2066,7 +2067,15 @@ fn render_children(frame: &mut Frame, area: Rect, app: &mut App, children: &[Chi
                 ..inner
             };
             app.child_rows.push((row, child.id.clone()));
-            child_row(child, width, app.spinner, open == Some(&child.id))
+            let context = session.child_entries(&child.id).and_then(|entries| {
+                let usage = entries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_usage?;
+                let window = crate::compact::Limits::default().window(&child.model);
+                Some(100.0 * usage.input as f64 / window as f64)
+            });
+            child_row(child, width, app.spinner, open == Some(&child.id), context)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
@@ -2096,13 +2105,20 @@ fn quiet(child: &ChildRow) -> String {
     }
 }
 
-fn child_row(child: &ChildRow, width: usize, spinner: usize, open: bool) -> Line<'static> {
+fn child_row(
+    child: &ChildRow,
+    width: usize,
+    spinner: usize,
+    open: bool,
+    context: Option<f64>,
+) -> Line<'static> {
     let (mark, colour) = match child.state {
         ChildState::Running => (SPINNER[spinner % SPINNER.len()], Color::Yellow),
         ChildState::Done => ("✓", Color::Green),
         ChildState::Failed => ("✗", Color::Red),
     };
-    let head = format!(" {mark} {} ", child.id);
+    let context = context.map_or_else(String::new, |percent| format!(" ctx:{percent:.0}%"));
+    let head = format!(" {mark} {}{context} ", child.id);
     let mut timing = String::new();
     if child.state == ChildState::Running {
         let secs = child.started.elapsed().as_secs();
@@ -3377,7 +3393,7 @@ mod tests {
         };
         for (secs, expected) in [(7, "7s"), (125, "2m5s"), (3725, "1h2m5s")] {
             child.started = now - Duration::from_secs(secs);
-            let shown = child_row(&child, 60, 0, false).to_string();
+            let shown = child_row(&child, 60, 0, false, None).to_string();
             assert!(
                 shown.ends_with(&format!(" · running {expected}")),
                 "{shown}"
@@ -3385,12 +3401,12 @@ mod tests {
             assert!(!shown.contains(&child.description), "{shown}");
         }
         child.last = now - Duration::from_secs(25);
-        let shown = child_row(&child, 80, 0, true).to_string();
+        let shown = child_row(&child, 80, 0, true, None).to_string();
         assert!(shown.contains(" · running 1h2m5s · quiet 25s"), "{shown}");
         assert!(shown.ends_with(CLOSE), "{shown}");
         for state in [ChildState::Done, ChildState::Failed] {
             child.state = state;
-            let shown = child_row(&child, 80, 0, false).to_string();
+            let shown = child_row(&child, 80, 0, false, None).to_string();
             assert!(!shown.contains("running"), "{shown}");
             assert!(!shown.contains("quiet"), "{shown}");
         }
@@ -5432,7 +5448,7 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_follows_the_open_child() {
+    fn context_follows_the_open_child_in_the_status_bar_and_panel() {
         for template in [None, Some("$model · ctx:$ctx")] {
             let mut app = App::detached();
             app.statusline = template.map(|text| crate::statusline::Template::parse(text).unwrap());
@@ -5455,6 +5471,7 @@ mod tests {
             let bar = status(&terminal);
             assert!(bar.contains("gpt-5.5"), "{bar}");
             assert!(!bar.contains("82%"), "no child usage yet: {bar}");
+            assert!(!screen(&terminal).contains("a1 ctx:"));
             let window = crate::compact::Limits::default().window("gpt-5.5");
             for percent in [50, 90] {
                 app.session().publish(Event::Child {
@@ -5464,6 +5481,8 @@ mod tests {
                 terminal.draw(|frame| render(frame, &mut app)).unwrap();
                 let bar = status(&terminal);
                 assert!(bar.contains(&format!("ctx:{percent}%")), "{bar}");
+                let view = screen(&terminal);
+                assert!(view.contains(&format!("a1 ctx:{percent}%")), "{view}");
             }
             app.session().publish(Event::ChildEnded {
                 id: "a1".to_string(),
