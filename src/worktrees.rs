@@ -75,10 +75,13 @@ impl Place {
     /// Held across every read-modify-write of the registry, by children of this process
     /// and other bhai processes in the project alike.
     fn lock(&self) -> Result<Lock, String> {
+        Lock::take(self.lock_file()?, "the worktree registry")
+    }
+
+    fn lock_file(&self) -> Result<std::fs::File, String> {
         crate::sessions::private_dir(&self.bhai).map_err(|e| e.to_string())?;
-        let file = crate::sessions::private_append(&self.bhai.join(LOCK))
-            .map_err(|e| format!("could not open the worktree lock: {e}"))?;
-        Lock::take(file, "the worktree registry")
+        crate::sessions::private_append(&self.bhai.join(LOCK))
+            .map_err(|e| format!("could not open the worktree lock: {e}"))
     }
 
     /// The registry's rows as written, each checked by [`Place::checked`] before use: a
@@ -334,6 +337,10 @@ impl Place {
     /// entry bhai could have written is left as it is and said.
     fn sweep(&self, pick: impl Fn(&Entry) -> bool) -> Result<Swept, String> {
         let _lock = self.lock()?;
+        self.sweep_locked(pick)
+    }
+
+    fn sweep_locked(&self, pick: impl Fn(&Entry) -> bool) -> Result<Swept, String> {
         let rows = self.load()?;
         // Taken once, before any prune, so a worktree pruned for one entry still shows
         // whose it was for the next.
@@ -517,14 +524,28 @@ the branch is left as it is",
         lines
     }
 
-    /// When the session quits: settle every worktree this process made, and say what
-    /// was kept.
+    /// When the session quits: settle its worktrees without waiting for the registry.
     pub fn quit(&self) -> Vec<String> {
         if !self.registry().exists() {
             return Vec::new();
         }
+        let lock = match self.lock_file() {
+            Ok(file) => file,
+            Err(e) => return vec![format!("worktrees: {e}")],
+        };
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return vec!["worktrees: registry is busy; cleanup deferred".into()];
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return vec![format!(
+                    "worktrees: could not lock the worktree registry: {e}"
+                )];
+            }
+        }
         let own = std::process::id();
-        match self.sweep(|e| e.pid == own) {
+        match self.sweep_locked(|e| e.pid == own) {
             Ok(swept) => swept
                 .settled
                 .iter()

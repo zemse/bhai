@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-23
+
+- `/exit` no longer waits for a busy worktree registry. It leaves cleanup for later and tells you why.
+
 ## 2026-12-22
 
 - Bhai lets you edit a draft while a terminal session starts, carries it into the ready prompt, and no longer waits for the terminal's background reply.

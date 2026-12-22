@@ -295,6 +295,37 @@ fn direct_tui_does_not_query_keyboard_support() {
 }
 
 #[test]
+fn exit_does_not_wait_for_the_worktree_registry() {
+    let scratch = Scratch::new();
+    let terminal = OnPty::spawn(scratch.command(&["--mode", "ask"]), 120, 40);
+    terminal.wait_for("for commands", Duration::from_secs(10));
+
+    let dir = scratch.home().join("proj/.bhai");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = File::create(dir.join("worktrees.lock")).unwrap();
+    lock.lock().unwrap();
+    let registry = dir.join("worktrees.json");
+    let rows = "[ ]\n";
+    std::fs::write(&registry, rows).unwrap();
+
+    terminal.send(b"\x1b[200~/exit\x1b[201~\r");
+    let output = Arc::clone(&terminal.output);
+    let status = terminal.exit(Duration::from_secs(5));
+    let output = output.lock().unwrap();
+    let output = String::from_utf8_lossy(&output);
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "{status:?}: {output}"
+    );
+    assert!(
+        output.contains("registry is busy; cleanup deferred"),
+        "{output}"
+    );
+    assert_eq!(std::fs::read_to_string(registry).unwrap(), rows);
+    drop(lock);
+}
+
+#[test]
 fn failed_attaches_leave_the_session_running_minimised() {
     let scratch = Scratch::new();
     // The first terminal never answers the background query either.
