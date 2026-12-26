@@ -4,6 +4,10 @@ What has landed, newest first. Add an entry when you land something: one line pe
 grouped under the day. The commit message carries the reasoning and the verification; this
 carries the shape of what is there.
 
+## 2026-12-26
+
+- Direct shell input previews matching file and directory paths in grey and fills them in with Tab.
+
 ## 2026-12-23
 
 - The subagents pane shows each agent's context usage as a percentage after its first model response.

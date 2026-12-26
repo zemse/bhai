@@ -5110,6 +5110,36 @@ mod tests {
     }
 
     #[test]
+    fn shell_path_completion_previews_in_grey_and_tab_fills_it_in() {
+        let mut app = App::detached();
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        for c in "$cat Cargo.to".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let (area, ..) = app.input_area.unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(screen(&terminal).contains("$ cat Cargo.toml"));
+        assert_eq!(buffer[(area.x - 2, area.y)].fg, Color::Yellow);
+        assert_eq!(buffer[(area.x + 11, area.y)].fg, Color::Reset);
+        assert_eq!(buffer[(area.x + 12, area.y)].fg, Color::DarkGray);
+        assert_eq!(terminal.get_cursor_position().unwrap().x, area.x + 12);
+        assert_eq!(app.input.value(), "$cat Cargo.to");
+        assert!(app.menu_items().is_empty());
+        let entries = app.entries().list.len();
+
+        key(&mut app, KeyCode::Left);
+        assert!(app.suggestion().is_empty());
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.value(), "$cat Cargo.to");
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.value(), "$cat Cargo.toml");
+        assert!(app.suggestion().is_empty());
+        assert_eq!(app.entries().list.len(), entries);
+    }
+
+    #[test]
     fn direct_shell_status_offers_backgrounding_only_after_the_delay() {
         let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
         let mut shell = crate::session::ShellRow {

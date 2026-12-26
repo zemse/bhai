@@ -261,6 +261,7 @@ pub struct App {
     pub copied: Option<Copied>,
     pub input: Editor,
     pub input_expanded: bool,
+    shell_completion: crate::shell_completion::Completion,
     /// Images pasted into the prompt, sent with it.
     attachments: Attachments,
     /// The `/` menu's highlighted row, while the menu is open.
@@ -509,6 +510,7 @@ impl App {
             copied: None,
             input: Editor::default(),
             input_expanded: false,
+            shell_completion: Default::default(),
             attachments: Attachments::default(),
             menu: None,
             files: crate::files::Finder::new(std::env::current_dir().unwrap_or_default()),
@@ -752,6 +754,18 @@ impl App {
                 }
             }
             return;
+        }
+
+        if shell_command(self.input.value()).is_some() {
+            if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+                let suffix = self.suggestion();
+                if !suffix.is_empty() {
+                    self.input.insert(&suffix);
+                    self.session.typing();
+                }
+                return;
+            }
+            self.menu = None;
         }
 
         // The `/` menu takes the keys that move and accept a row; everything else goes
@@ -1008,6 +1022,9 @@ impl App {
     /// The rows the word at the cursor would offer: commands and skills for a `/word`,
     /// files for an `@path`. A word starts with one or the other, never both.
     fn offered(&self) -> Vec<Item> {
+        if shell_command(self.input.value()).is_some() {
+            return Vec::new();
+        }
         match self.finding() {
             Some(typed) => self.files.matches(typed),
             None => commands::matches(self.input.before(), &self.skills),
@@ -1016,15 +1033,23 @@ impl App {
 
     /// The path being typed after an `@`, when it is.
     fn finding(&self) -> Option<&str> {
+        if shell_command(self.input.value()).is_some() {
+            return None;
+        }
         crate::files::typing(self.input.before())
     }
 
-    /// The tail of the highlighted row, drawn grey from the cursor on and filled in by
-    /// `tab`. Only with the cursor at the end of what is typed, so grey text never sits
-    /// in the middle of the prompt.
-    pub fn suggestion(&self) -> String {
+    /// The suffix that `tab` would fill in, drawn grey only at the end of the prompt.
+    pub fn suggestion(&mut self) -> String {
         if self.input.cursor() != self.input.value().chars().count() {
             return String::new();
+        }
+        if let Some(command) = shell_command(self.input.value()) {
+            return if self.input.selection().is_none() {
+                self.shell_completion.suffix(command)
+            } else {
+                String::new()
+            };
         }
         let items = self.menu_items();
         self.menu
